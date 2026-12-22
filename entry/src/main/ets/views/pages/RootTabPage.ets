@@ -144,8 +144,6 @@ enum RootSheet {
 
 @Component
 export struct RootTabPage {
-  @State private redEnvelopeResumeTick: number = 0;
-  @State private creditHistoryResumeTick: number = 0;
   // 单一 bindSheet:同一组件链多个 bindSheet 只有最后一个生效,会导致登录 sheet 不显示。
   @State private isSheetVisible: boolean = false;
   @State private activeSheet: RootSheet = RootSheet.NONE;
@@ -1421,52 +1419,34 @@ export struct RootTabPage {
       .hideTitleBar(true)
       .backgroundColor($r('app.color.page_bg'))
     } else if (name === AppRouteName.RED_ENVELOPE && isRedEnvelopeRouteParam(param)) {
-      NavDestination() {
-        RedEnvelopePage({
-          envelopeId: (param as RedEnvelopeRouteParam).id,
-          resumeTick: this.redEnvelopeResumeTick,
-          onBack: () => { this.popNavigation(); },
-          onOpenWeb: (url: string) => { this.openWebPage(url, 'LDC 红包'); }
-        })
-      }
-      .hideTitleBar(true)
-      .onShown(() => { this.redEnvelopeResumeTick++; })
-      .backgroundColor($r('app.color.page_bg'))
+      RedEnvelopePage({
+        envelopeId: (param as RedEnvelopeRouteParam).id,
+        onBack: () => { this.popNavigation(); },
+        onOpenWeb: (url: string) => { this.openWebPage(url, 'LDC 红包'); }
+      })
     } else if (name === AppRouteName.CREDIT_HISTORY) {
-      NavDestination() {
-        CreditHistoryPage({
-          resumeTick: this.creditHistoryResumeTick,
-          onBack: () => { this.popNavigation(); },
-          onOpenEnvelope: (id: string) => {
-            if (RedEnvelopeLink.isValidId(id)) {
-              this.navPathStack.pushPath(new NavPathInfo(AppRouteName.RED_ENVELOPE, buildRedEnvelopeRouteParam(id)));
-            }
-          },
-          onLogin: () => {
-            this.navPathStack.pushPath(new NavPathInfo(AppRouteName.LDC_CREDIT, buildLdcCreditRouteParam(true)));
+      CreditHistoryPage({
+        onBack: () => { this.popNavigation(); },
+        onOpenEnvelope: (id: string) => {
+          if (RedEnvelopeLink.isValidId(id)) {
+            this.navPathStack.pushPath(new NavPathInfo(AppRouteName.RED_ENVELOPE, buildRedEnvelopeRouteParam(id)));
           }
-        })
-      }
-      .hideTitleBar(true)
-      .onShown(() => { this.creditHistoryResumeTick++; })
-      .backgroundColor($r('app.color.page_bg'))
+        },
+        onLogin: () => {
+          this.navPathStack.pushPath(new NavPathInfo(AppRouteName.LDC_CREDIT, buildLdcCreditRouteParam(true)));
+        }
+      })
     } else if (name === AppRouteName.LDC_CREDIT && isLdcCreditRouteParam(param)) {
-      NavDestination() {
-        LdcCreditPage({
-          startLogin: (param as LdcCreditRouteParam).startLogin,
-          scroller: this.ldcCreditScroller,
-          onOpenHistory: () => {
-            this.navPathStack.pushPath(new NavPathInfo(AppRouteName.CREDIT_HISTORY, undefined));
-          },
-          onBack: () => {
-            this.popNavigation();
-          }
-        })
-      }
-      .hideTitleBar(true)
-      // NavDestination 自身背景默认铺满含状态栏区域;统一为 page_bg,让各二级页顶部状态栏
-      // 与页内头部/导航栏同色(否则暗色下露出默认浅底,与内容不一致)。
-      .backgroundColor($r('app.color.page_bg'))
+      LdcCreditPage({
+        startLogin: (param as LdcCreditRouteParam).startLogin,
+        scroller: this.ldcCreditScroller,
+        onOpenHistory: () => {
+          this.navPathStack.pushPath(new NavPathInfo(AppRouteName.CREDIT_HISTORY, undefined));
+        },
+        onBack: () => {
+          this.popNavigation();
+        }
+      })
     } else {
       NavDestination() {
         Column() {
@@ -1701,13 +1681,13 @@ export struct RootTabPage {
     this.openWebPage(target.url);
   }
 
-  // 旧订阅可能仍投递其他论坛通知；拒绝它们，不能把同 ID 帖子误开成主站内容。
+  // 推送/深链只接受主站的 HTTPS 精确来源；普通正文外链仍由 handleOpenLink/openWebPage 处理。
   private redirectPushRouteToItsForum(route: PushNotificationRoute): boolean {
-    if (route.siteHost === 'linux.do') {
+    if (route.siteHost === 'linux.do' && /^https:\/\/linux\.do(?:[/?#]|$)/i.test(route.url)) {
       return false;
     }
     PushNotificationNavigationEventBus.clearPending(route.id);
-    this.showToast('已忽略非 Linux.DO 的旧通知');
+    this.showToast('已忽略非 Linux.DO HTTPS 来源的通知或链接');
     return true;
   }
 

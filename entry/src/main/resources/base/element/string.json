@@ -2,11 +2,11 @@
   "string": [
     {
       "name": "module_desc",
-      "value": "module description"
+      "value": "Linux.DO 非官方客户端的原生浏览与互动功能"
     },
     {
       "name": "EntryAbility_desc",
-      "value": "description"
+      "value": "Linux.DO 非官方第三方原生客户端"
     },
     {
       "name": "EntryAbility_label",

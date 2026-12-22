@@ -39,7 +39,7 @@ const OFFICIAL_SITE_URL: string = 'https://arkdo.app';
 
 // 与个人中心同款鸿蒙设置页式卡片分组:灰底 + 无描边圆角卡片。
 //
-// 设置页:顶层只保留高频项(外观)+ 分类入口(通知 / 网络与连接 / 我的站点)+ 关于。
+// 设置页:顶层只保留高频项(外观)+ 分类入口(通知 / 网络与连接)+ 关于。
 // 各分类的繁重配置收进独立子页,由个人中心右上角齿轮入口 push 进入。
 //
 // 原先这里还有一组「首页内容入口」,用来勾选并拖动排序抽屉里露出哪几个 feed。首页筛选改成
@@ -659,7 +659,7 @@ export struct SettingsPage {
         this.aboutDialogController.open();
       })
       this.HairlineInset()
-      // 免责声明:应用是通用客户端、内容来自用户自己添加的站点。审核会翻这里,用户也该看得到。
+      // 与当前单站产品保持一致,明确非官方定位和社区内容来源。
       this.SettingCell($r('sys.symbol.doc_text'), '免责声明', '', () => {
         this.disclaimerDialogController.open();
       })
@@ -750,9 +750,7 @@ export struct SettingsPage {
   }
 }
 
-// 免责声明。刻意一个品牌都不提:它要说的是「内容不是我们的」,这句话不需要点名任何论坛
-// 或论坛程序。功能层面的「支持基于 Discourse 搭建的站点」属于产品说明,放应用市场描述里,
-// 与本声明分开 —— 免责声明里出现他人商标,容易被误读成需要授权。
+// 产品来源说明,不是隐私政策或用户协议,也不替代发布前的品牌与内容合规核对。
 @CustomDialog
 struct DisclaimerDialog {
   controller?: CustomDialogController;
@@ -768,10 +766,10 @@ struct DisclaimerDialog {
         .margin({ top: 22, bottom: 16 })
 
       Scroll() {
-        Text('本应用是第三方论坛客户端，不提供、不托管、不审核任何内容。\n\n' +
-          '应用内显示的全部内容均来自你自行添加的第三方站点，由该站点及其运营方负责。' +
-          '你选择访问哪些站点，完全由你自己决定。\n\n' +
-          '本应用与任何论坛站点及其运营方之间，不存在隶属、合作或授权关系。')
+        Text('本应用是 Linux.DO 的非官方第三方客户端，与 Linux.DO 官方无隶属关系，也不代表社区立场。\n\n' +
+          '应用展示的社区内容来自 Linux.DO，内容权利归相关权利人所有。请遵守社区规则及适用法律，' +
+          '内容问题可通过社区提供的举报或反馈渠道处理。\n\n' +
+          'Credit、Connect 及帖子中的外部链接由对应网站提供服务，相关登录和操作遵循该网站规则。')
           .fontSize(14)
           .lineHeight(22)
           .fontColor($r('app.color.text_secondary'))
@@ -860,9 +858,8 @@ struct AboutDialog {
         .fontWeight(FontWeight.Bold)
         .fontColor($r('app.color.text_primary'))
 
-      // 副标题说清「支持什么」而不是「是谁的客户端」——后者容易被读成与某个具体论坛有隶属关系,
-      // 上架审核正是据此认定本应用与 Linux.DO 相关。措辞与应用市场描述保持同一套。
-      Text('支持基于 Discourse（开源论坛程序）搭建的站点')
+      // 直接说明实际产品范围,不以通用客户端措辞掩盖社区来源。
+      Text('Linux.DO 非官方第三方原生客户端')
         .fontSize(13)
         .lineHeight(19)
         .fontColor($r('app.color.text_secondary'))

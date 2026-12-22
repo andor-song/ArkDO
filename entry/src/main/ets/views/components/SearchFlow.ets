@@ -55,7 +55,6 @@ const SEARCH_FLOW_FOLLOW_LIST: string = 'searchFollowList';
 
 @Component
 export struct SearchFlow {
-  @State private redEnvelopeResumeTick: number = 0;
   bridge: ArkWebNetworkBridge = new ArkWebNetworkBridge();
   @Prop isArkWebReady: boolean = false;
   @Prop currentUser: User = { id: 0, username: '' };
@@ -282,19 +281,14 @@ export struct SearchFlow {
       .hideTitleBar(true)
       .backgroundColor($r('app.color.page_bg'))
     } else if (name === SEARCH_FLOW_RED_ENVELOPE && isRedEnvelopeRouteParam(param)) {
-      NavDestination() {
-        RedEnvelopePage({
-          envelopeId: (param as RedEnvelopeRouteParam).id,
-          resumeTick: this.redEnvelopeResumeTick,
-          onBack: () => { this.consumeBack(); },
-          onOpenWeb: (url: string) => {
-            this.navPathStack.pushPath(new NavPathInfo(SEARCH_FLOW_WEB, buildWebRouteParam(url, 'LDC 红包')));
-          }
-        })
-      }
-      .hideTitleBar(true)
-      .onShown(() => { this.redEnvelopeResumeTick++; })
-      .backgroundColor($r('app.color.page_bg'))
+      RedEnvelopePage({
+        envelopeId: (param as RedEnvelopeRouteParam).id,
+        searchHost: true,
+        onBack: () => { this.consumeBack(); },
+        onOpenWeb: (url: string) => {
+          this.navPathStack.pushPath(new NavPathInfo(SEARCH_FLOW_WEB, buildWebRouteParam(url, 'LDC 红包')));
+        }
+      })
     } else if (name === SEARCH_FLOW_WEB && isWebRouteParam(param)) {
       NavDestination() {
         WebViewPage({

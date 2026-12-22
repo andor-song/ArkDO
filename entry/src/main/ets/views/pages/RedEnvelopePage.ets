@@ -1,8 +1,11 @@
 import { LinuxDoConstants } from '../../common/constants/AppConstants';
 import { SYS_TOP_INSET_KEY, SYS_BOTTOM_INSET_KEY } from '../../common/utils/ImmersiveWindow';
 import { CARD_RADIUS, PAGE_MARGIN } from '../../common/theme/Metrics';
+import { IMAGE_VIEWER_VISIBLE_KEY, SEARCH_OVERLAY_VISIBLE_KEY } from '../../common/constants/StorageKeys';
 import { RedEnvelopeClaim, RedEnvelopeDetail } from '../../models/RedEnvelope';
 import { ArkWebNetworkBridge } from '../../services/network/ArkWebNetworkBridge';
+import { ChallengeState } from '../../services/network/NetworkTypes';
+import { CreditReadLifecycle } from '../../services/credit/CreditReadLifecycle';
 import { RedEnvelopeController, RedEnvelopePhase } from '../../services/credit/RedEnvelopeController';
 import { RedEnvelopeLink } from '../../services/credit/RedEnvelopeLink';
 import { RedEnvelopeService } from '../../services/credit/RedEnvelopeService';
@@ -14,11 +17,14 @@ import { LdcCreditWebHost } from '../components/LdcCreditWebHost';
 @Component
 export struct RedEnvelopePage {
   envelopeId: string = '';
-  @Prop @Watch('onResume') resumeTick: number = 0;
+  // 由搜索独立 Navigation 创建时，只有搜索浮层可见才读取；不依赖导航子树中的动态 Prop。
+  searchHost: boolean = false;
   onBack: () => void = () => {};
   onOpenWeb: (url: string) => void = () => {};
   @StorageProp(SYS_TOP_INSET_KEY) private topInset: number = 0;
   @StorageProp(SYS_BOTTOM_INSET_KEY) private bottomInset: number = 0;
+  @StorageProp(SEARCH_OVERLAY_VISIBLE_KEY) @Watch('onOverlayChanged') private searchOverlayVisible: boolean = false;
+  @StorageProp(IMAGE_VIEWER_VISIBLE_KEY) @Watch('onOverlayChanged') private imageViewerVisible: boolean = false;
   @State private phase: RedEnvelopePhase = RedEnvelopePhase.LOADING;
   @State private detail?: RedEnvelopeDetail = undefined;
   @State private amount: string = '';
@@ -34,6 +40,7 @@ export struct RedEnvelopePage {
   @State private navTarget: string = '';
   @State private visibleClaims: number = 20;
   private bridge: ArkWebNetworkBridge = new ArkWebNetworkBridge();
+  private lifecycle: CreditReadLifecycle = new CreditReadLifecycle();
   private flow?: RedEnvelopeController;
   private currentDocument: string = '';
   private active: boolean = false;
@@ -49,21 +56,31 @@ export struct RedEnvelopePage {
     this.active = true;
     this.flow = new RedEnvelopeController(this.envelopeId, new RedEnvelopeService(this.bridge));
     this.flow.onChange = () => this.sync();
-    // 只刷新本地有效期展示，不轮询抢红包。
-    this.statusTimer = setInterval(() => this.sync(), 1000);
+    this.onOverlayChanged();
+    this.lifecycle.start(() => this.onResume(), () => this.onPause());
   }
 
   aboutToDisappear(): void {
     this.active = false;
-    this.loginGeneration++;
-    this.stopLoginPolling();
-    if (this.statusTimer >= 0) {
-      clearInterval(this.statusTimer);
-    }
+    this.lifecycle.destroy();
+    this.onPause();
     this.flow?.dispose();
   }
 
+  private onPause(): void {
+    this.loginGeneration++;
+    this.loginChecking = false;
+    this.stopLoginPolling();
+    if (this.statusTimer >= 0) {
+      clearInterval(this.statusTimer);
+      this.statusTimer = -1;
+    }
+    // 不取消已发出的 POST 的全局落盘结果，只撤销本页的读结果和领取资格。
+    this.flow?.invalidateRead();
+  }
+
   build() {
+    NavDestination() {
     Stack({ alignContent: Alignment.TopStart }) {
       // Web 必须在底层；登录时才接受触摸。顶部和底部给导航/手势栏留出空间。
       Column() {
@@ -75,7 +92,7 @@ export struct RedEnvelopePage {
           onPageStarted: () => { this.onDocumentStarted(); },
           onPageSettled: (url: string) => { this.onDocumentReady(url); },
           onReady: () => {
-            if (!this.active) { return; }
+            if (!this.active || this.hostReady) { return; }
             this.hostReady = true;
             this.hostLoading = false;
             this.hostError = '';
@@ -152,6 +169,11 @@ export struct RedEnvelopePage {
     .height('100%')
     .backgroundColor($r('app.color.page_bg_gray'))
     .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])
+    }
+    .hideTitleBar(true)
+    .backgroundColor($r('app.color.page_bg'))
+    .onShown(() => this.lifecycle.setShown(true))
+    .onHidden(() => this.lifecycle.setShown(false))
   }
 
   @Builder
@@ -336,6 +358,7 @@ export struct RedEnvelopePage {
   }
 
   private performAction(): void {
+    if (!this.lifecycle.canRead()) { return; }
     if (this.needsVerification || this.phase === RedEnvelopePhase.LOGIN) {
       this.beginLogin();
     } else if (this.hostError.length > 0 || this.phase === RedEnvelopePhase.ERROR || this.status === 'uncertain') {
@@ -346,7 +369,7 @@ export struct RedEnvelopePage {
   }
 
   private sync(): void {
-    if (!this.active || !this.flow) { return; }
+    if (!this.lifecycle.canRead() || !this.flow) { return; }
     this.phase = this.flow.phase;
     this.detail = this.flow.detail;
     this.amount = this.flow.amount();
@@ -359,7 +382,7 @@ export struct RedEnvelopePage {
   }
 
   private refresh(): void {
-    if (this.claiming || this.loading) { return; }
+    if (!this.lifecycle.canRead() || this.claiming || this.loading) { return; }
     if (this.hostError.length > 0 || !this.hostReady) {
       this.navigate(LinuxDoConstants.CREDIT_BOOTSTRAP_URL);
     } else {
@@ -383,6 +406,11 @@ export struct RedEnvelopePage {
     this.navigate(LinuxDoConstants.CREDIT_HOME_URL);
     this.stopLoginPolling();
     this.loginPolls = 0;
+    this.startLoginPolling();
+  }
+
+  private startLoginPolling(): void {
+    if (!this.lifecycle.canRead() || this.loginTimer >= 0 || this.loginPolls >= 90) { return; }
     this.loginTimer = setInterval(() => {
       this.loginPolls++;
       this.checkLogin();
@@ -408,14 +436,14 @@ export struct RedEnvelopePage {
   }
 
   private async checkLogin(): Promise<void> {
-    if (!this.active || !this.hostReady || !this.bridge.canFetch() || this.loginChecking) { return; }
+    if (!this.lifecycle.canRead() || !this.hostReady || !this.bridge.canFetch() || this.loginChecking) { return; }
     this.loginChecking = true;
     const generation: number = this.loginGeneration;
     const version: number = LdcCreditSession.getVersion();
     const revision: number = LdcCreditSession.getRevision();
     // 登录是否完成由账号接口证实，红包 404/关闭/领完都不能把用户困在登录页。
     const result = await new LdcCreditService(this.bridge).getUserInfo();
-    if (!this.active || generation !== this.loginGeneration) { return; }
+    if (!this.lifecycle.canRead() || generation !== this.loginGeneration) { return; }
     this.loginChecking = false;
     if (version !== LdcCreditSession.getVersion() || revision !== LdcCreditSession.getRevision()) {
       this.hostError = 'Credit 状态已变化，请刷新后继续';
@@ -429,7 +457,7 @@ export struct RedEnvelopePage {
       this.flow?.setOwner(result.data.username, LdcCreditSession.getVersion());
       await this.flow?.load();
     } else {
-      if (result.statusCode === 401 && !result.error?.requiresChallenge) {
+      if (result.statusCode === 401 && result.challengeState === ChallengeState.NONE && !result.error?.requiresChallenge) {
         LdcCreditSession.clearCache();
         LdcCreditEventBus.notifyCreditChanged();
       }
@@ -450,8 +478,20 @@ export struct RedEnvelopePage {
   }
 
   private onResume(): void {
-    if (!this.active || this.interactive || this.hostLoading || this.claiming) { return; }
-    this.refresh();
+    // 只刷新本地有效期展示，不轮询抢红包。暂停/恢复从不调用 claim。
+    if (this.statusTimer < 0) {
+      this.statusTimer = setInterval(() => {
+        // 账号验证失败由页面持有恢复入口；有效期时钟不能用 controller 的重置态覆盖它。
+        if (this.lifecycle.canRead() && this.flow) { this.status = this.flow.status(); }
+      }, 1000);
+    }
+    if (this.interactive) { this.startLoginPolling(); }
+    this.checkLogin();
+  }
+
+  private onOverlayChanged(): void {
+    this.lifecycle.setAvailable(!this.imageViewerVisible &&
+      (this.searchHost ? this.searchOverlayVisible : !this.searchOverlayVisible));
   }
 
   private stopLoginPolling(): void {

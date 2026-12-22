@@ -37,6 +37,10 @@ export class CreditHistoryController {
     this.reset();
   }
 
+  hasVerifiedOwner(): boolean {
+    return !this.disposed && this.owner.length > 0 && this.isVerifiedOwner();
+  }
+
   selectTab(tab: CreditHistoryTab): void {
     if (tab === this.tab || !isCreditHistoryRequest(tab, 1)) { return; }
     this.tab = tab;

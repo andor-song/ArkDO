@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { readEts, method, lower, uiFixture } from './helpers/arkui-vm.mjs';
+import { creditPageFixture, creditOk, creditUser, flushCredit } from './helpers/credit-page-vm.mjs';
 const deferred = () => { let resolve; const promise = new Promise(r => { resolve = r; }); return { promise, resolve }; };
 const user = (username = 'alice') => ({ username, availableBalance: '10.00' });
 function fixture(file, names) {
@@ -13,35 +14,28 @@ function fixture(file, names) {
   const Page=f.run(`${phase}\nclass Page {${names.map(n=>lower(method(source,n))).join('\n')}}; Page`);
   return {...f,page:new Page(),Session:f.run('LdcCreditSession')};
 }
-const redMethods=['aboutToAppear','aboutToDisappear','build','onDocumentStarted','onDocumentReady','checkLogin','refresh','onResume','sync','stopLoginPolling'];
 function redFixture() {
-  const f=fixture('RedEnvelopePage',redMethods), wait=deferred(),owners=[],loads=[];
-  const flow={phase:'loading',setOwner:(...args)=>owners.push(args),load:async()=>loads.push(1),invalidateRead(){owners.push(['']);},dispose(){},amount:()=>'',status:()=> 'unknown'};
-  f.context.RedEnvelopeController=class{constructor(){return flow;}};f.context.RedEnvelopeService=class{};
-  f.context.LdcCreditService=class{getUserInfo(){return wait.promise;}};f.context.LdcCreditWebHost=f.component('LdcCreditWebHost');
-  Object.assign(f.page,{active:false,flow,bridge:{canFetch:()=>true},envelopeId:'123',hostLoading:true,hostError:'',message:'',interactive:false,loginGeneration:0,loginChecking:false,
-    currentDocument:'',loginTimer:-1,statusTimer:-1,visibleClaims:20,TitleBar(){},EmptyState(){},ActionBar(){},getUIContext:()=>({}),navigate(){throw new Error('unexpected navigation');}});
-  f.page.aboutToAppear();
-  return {...f,wait,owners,loads,flow};
+  const wait=deferred(),f=creditPageFixture('RedEnvelopePage',{userInfo:()=>wait.promise});
+  f.page.envelopeId='123';f.mount();return {...f,wait};
 }
 test('envelope host settled URL alone cannot authorize reads; onReady verifies user-info first',async()=>{
- const f=redFixture();f.page.build();const host=f.nodes.find(n=>n.name==='LdcCreditWebHost').args[0];
+ const f=redFixture();const host=f.nodes.find(n=>n.name==='LdcCreditWebHost').args[0];
  host.onPageSettled?.('https://credit.linux.do/api/v1/oauth/user-info');
- assert.equal(f.loads.length,0);
- assert.equal(typeof host.onReady,'function');host.onReady();assert.equal(f.loads.length,0);
- f.wait.resolve({success:true,data:user()});await new Promise(resolve=>setImmediate(resolve));
- assert.equal(f.owners.at(-1)[0],'alice');assert.equal(f.owners.at(-1)[1],f.Session.getVersion());assert.equal(f.loads.length,1);
+ assert.equal(f.reads(),0);assert.equal(f.detailReads(),0);
+ assert.equal(typeof host.onReady,'function');host.onReady();assert.equal(f.reads(),1);assert.equal(f.detailReads(),0);
+ f.wait.resolve(creditOk(creditUser()));await flushCredit();
+ assert.equal(f.Session.getVerifiedUsername(),'alice');assert.equal(f.detailReads(),1);assert.equal(f.posts(),0);
 });
 test('leaving or navigating during envelope identity verification cannot restore old account',async()=>{
  for(const invalidate of ['onDocumentStarted','aboutToDisappear']){
-  const f=redFixture();f.page.interactive=true;f.page.currentDocument='https://credit.linux.do/home';f.page.hostReady=true;
-  const pending=f.page.checkLogin();f.page[invalidate]();f.wait.resolve({success:true,data:user()});await pending;
-  assert.equal(f.Session.getCachedInfo(),undefined);assert.equal(f.loads.length,0);
+  const f=redFixture();f.ready();f.page[invalidate]();f.wait.resolve(creditOk(creditUser()));await flushCredit();
+  assert.equal(f.Session.getCachedInfo(),undefined);assert.equal(f.detailReads(),0);
  }
 });
 test('envelope resume re-verifies once instead of trusting cached username or replaying a claim',async()=>{
- const f=redFixture();Object.assign(f.page,{hostLoading:false,hostReady:true,currentDocument:'https://credit.linux.do/home',claiming:false,loading:false});
- f.page.onResume();assert.equal(f.loads.length,0);f.wait.resolve({success:true,data:user()});await new Promise(resolve=>setImmediate(resolve));assert.equal(f.loads.length,1);
+ const f=redFixture();f.ready();f.hide();f.show();assert.equal(f.detailReads(),0);assert.equal(f.reads(),2);
+ f.wait.resolve(creditOk(creditUser()));await flushCredit();f.show();f.appState.notifyForegroundChanged(true);await flushCredit();
+ assert.equal(f.detailReads(),1);assert.equal(f.reads(),2);assert.equal(f.posts(),0);
 });
 test('confirmed envelope records have a separate read-only retry even when the claim button is disabled',()=>{
  const f=fixture('RedEnvelopePage',['ClaimsCard','dateLabel']);let reads=0,posts=0;

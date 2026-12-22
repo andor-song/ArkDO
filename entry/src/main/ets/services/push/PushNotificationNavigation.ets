@@ -2,7 +2,7 @@ import { AppConstants } from '../../common/constants/AppConstants';
 
 export const ARKDO_PUSH_URL_KEY: string = 'arkdo_url';
 export const ARKDO_PUSH_TITLE_KEY: string = 'arkdo_title';
-// 通知所属站点。中继按订阅记录里的站点写入,客户端据此决定要不要先切论坛。
+// 通知所属站点。保留旧订阅的来源，Linux.DO 发行入口据此拒绝外站，而不是误开同 ID 话题。
 export const ARKDO_PUSH_SITE_HOST_KEY: string = 'arkdo_site_host';
 export const ARKDO_PUSH_DATA_KEY: string = 'arkdo_push_data';
 
@@ -13,8 +13,8 @@ export interface PushNotificationRoute {
   source: string;
   createdAt: number;
   /**
-   * 这条通知属于哪个论坛(host)。空串 = 中继没给(老服务端),按当前论坛处理。
-   * 与当前论坛不一致时,消费方须先切过去再跳,否则会拿另一个论坛的地址去开这个 topicId。
+   * 这条通知所属的来源(host)。老服务端未声明时由目标 URL 派生。
+   * 解析器保留旧格式兼容；消费方须同时校验来源和 URL，不能只取 topicId。
    */
   siteHost: string;
 }
@@ -84,19 +84,17 @@ export function parsePushNotificationRouteFromParameters(parameters: Object | un
     return direct;
   }
 
-  return parseClickData(source.arkdo_push_data) ??
-    parseClickData(source.data) ??
-    parseClickData(source.pushData) ??
-    parseClickData(source.notificationData);
+  return parseClickData(source.arkdo_push_data, source.arkdo_site_host) ??
+    parseClickData(source.data, source.arkdo_site_host) ??
+    parseClickData(source.pushData, source.arkdo_site_host) ??
+    parseClickData(source.notificationData, source.arkdo_site_host);
 }
 
 /**
  * 把推送里的地址解析成可跳转的绝对 URL。
  *
- * declaredHost 是中继声明的「这条通知属于哪个论坛」。原先这里只认与当前论坛同源的地址,
- * 跨站一律返回空串 —— 那在单站时代是对的安全兜底,多站之后却导致「切到 B 站时收到 A 站的
- * 通知,点了毫无反应」。现在放宽为:**目标 host 与中继声明的站点一致即接受**,由消费方
- * 负责先切到那个论坛再跳。校验并没有放弃 —— 仍然拒绝声明之外的任何第三方地址。
+ * declaredHost 是中继声明的来源。底层保留旧多站通知的解析能力，不能把外站相对路径
+ * 改成 Linux.DO 地址；当前发行入口只消费 HTTPS Linux.DO 的来源与目标，其余忽略。
  */
 export function resolveDiscoursePushUrl(rawUrl: string | undefined, baseUrl?: string, declaredHost?: string): string {
   const raw: string = rawUrl ? rawUrl.trim() : '';
@@ -127,7 +125,7 @@ export function describePushNotificationRoute(route: PushNotificationRoute): str
   return route.url.replace(/^https?:\/\/[^\/?#]+/i, '').replace(/[?#].*$/, '');
 }
 
-function parseClickData(value: string | Object | undefined): PushNotificationRoute | undefined {
+function parseClickData(value: string | Object | undefined, outerSiteHost?: string): PushNotificationRoute | undefined {
   if (!value) {
     return undefined;
   }
@@ -138,21 +136,26 @@ function parseClickData(value: string | Object | undefined): PushNotificationRou
     }
     try {
       const parsed: PushClickData = JSON.parse(value) as PushClickData;
-      return routeFromClickData(parsed);
+      return routeFromClickData(parsed, outerSiteHost);
     } catch (err) {
-      return buildRoute(value, undefined, undefined, 'want-data');
+      return buildRoute(value, undefined, undefined, 'want-data', outerSiteHost);
     }
   }
 
-  return routeFromClickData(value as PushClickData);
+  return routeFromClickData(value as PushClickData, outerSiteHost);
 }
 
-function routeFromClickData(data: PushClickData): PushNotificationRoute | undefined {
+function routeFromClickData(data: PushClickData, outerSiteHost?: string): PushNotificationRoute | undefined {
+  const outer: string = outerSiteHost ? outerSiteHost.trim().toLowerCase() : '';
+  const inner: string = data.arkdo_site_host ? data.arkdo_site_host.trim().toLowerCase() : '';
+  // 两层都有来源时必须一致；任意挑一层都会把冲突的外站通知误认成主站。
+  if (outer.length > 0 && inner.length > 0 && outer !== inner) { return undefined; }
   return buildRoute(
     firstNonEmpty(data.arkdo_url, data.url),
     firstNonEmpty(data.arkdo_title, data.title),
     undefined,
-    'want-data'
+    'want-data',
+    inner || outer
   );
 }
 
@@ -203,13 +206,13 @@ function hostOf(url: string): string {
 // 深链(URL scheme arkdo://)
 //
 // App 对外暴露的自定义 scheme。可从浏览器 / 其它 App 唤起,支持四类目标:
-//  1. 站内帖子:  arkdo://t/<topicId>[/<postNumber>]            (同站,按当前论坛取)
+//  1. 站内帖子:  arkdo://t/<topicId>[/<postNumber>]            (Linux.DO)
 //  2. 站内用户:  arkdo://u/<username>
-//  3. 指定论坛:  arkdo://<host>/…                               (host 是论坛域名,如 arkdo://linux.do/t/123 → /t/123)
-//  4. 通用站点:  arkdo://browse?url=<urlencoded 绝对链接>        (任意已订阅论坛的链接)
+//  3. 显式来源:  arkdo://<host>/…                             (保留解析，发行入口拒绝非主站)
+//  4. 站内网页:  arkdo://browse?url=<urlencoded HTTPS Linux.DO 链接>
 //
 // 解析只出一件事:把它规整成一条 PushNotificationRoute 交回既有的推送导航通路——
-// 冷启动 pending、跨站先切论坛、LinkRouter 原生/Web 分流,全部免费复用,不另起炉灶。
+// 冷启动 pending、Linux.DO 来源校验、LinkRouter 原生/Web 分流复用同一通路。
 // 这也是为什么 source 用 'deeplink' 而结构完全一致:消费方不关心它来自推送还是深链。
 // ---------------------------------------------------------------------------
 const ARKDO_SCHEME: string = 'arkdo://';

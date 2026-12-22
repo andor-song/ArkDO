@@ -24,10 +24,14 @@ function fixture(){
  });
  function load(file,names,host=false){let source=read(file).replace(/^import\s+[\s\S]*?\s+from\s+['"][^'"]+['"];\s*$/gm,'').replace(/^export /gm,'');if(host)source=source.replace(/^@Component\s*$/gm,'').replace(/@Prop\s*/g,'').replace(/@Watch\('[^']+'\)\s*/g,'').replace('struct LdcCreditWebHost','class LdcCreditWebHost');Object.assign(context,vm.runInContext(stripTypeScriptTypes(`(()=>{${source}\nreturn{${names.join(',')}};})()`,{mode:'transform'}),context));}
  load('services/network/NetworkTypes.ets',['ChallengeState','NetworkErrorCode','NetworkFailureKind']);load('services/network/ArkWebNetworkBridge.ets',['ArkWebNetworkBridge']);load('views/components/LdcCreditWebHost.ets',['LdcCreditWebHost'],true);
+ load('services/session/AppStateEventBus.ets',['AppStateEventBus']);load('services/credit/CreditReadLifecycle.ets',['CreditReadLifecycle']);
  const source=read('views/pages/LdcCreditPage.ets');const phases=source.match(/enum LdcPhase \{[\s\S]*?\n\}/)[0];
- vm.runInContext(stripTypeScriptTypes(`${phases}\nclass CreditPage{${['retry','loadAll','onHostReady','onHostLoadFailed','settleLoginIfSessionExists'].map(n=>method(source,n)).join('\n')}}`,{mode:'transform'}),context);
+ vm.runInContext(stripTypeScriptTypes(`${phases}\nclass CreditPage{${['retry','loadAll','onHostReady','onHostLoadFailed','invalidateReads','settleLoginIfSessionExists'].map(n=>method(source,n)).join('\n')}}`,{mode:'transform'}),context);
  const page=vm.runInContext('new CreditPage()',context),phase=vm.runInContext('LdcPhase',context),host=new context.LdcCreditWebHost();
- Object.assign(page,{phase:phase.LOADING,hostActive:true,isHostReady:false,isLoading:false,errorMessage:'',bridge:host.bridge,stopLoginPolling(){},loadUserInfo(){reads++;},loadDailyStats(){reads++;}});
+ Object.assign(page,{active:true,readGeneration:0,phase:phase.LOADING,hostActive:true,isHostReady:false,isLoading:false,errorMessage:'',bridge:host.bridge,stopLoginPolling(){},async loadUserInfo(){reads++;this.isLoading=false;this.phase=phase.READY;return true;},loadDailyStats(){reads++;}});
+ // Network-host contract tests run in a visible foreground destination; the
+ // separate full-page lifecycle tests cover visibility changes and cleanup.
+ page.lifecycle=new context.CreditReadLifecycle();page.lifecycle.start(()=>{},()=>{});page.lifecycle.setShown(true);
  host.onReady=()=>{ready++;page.onHostReady();};host.onLoadFailed=()=>{failed++;page.onHostLoadFailed();};host.onPageStarted=()=>{page.isHostReady=false;};
  host.aboutToAppear();host.build();events.onControllerAttached();
  return{host,page,phase,loads,events,controller,bridge:host.bridge,ready:()=>ready,failed:()=>failed,reads:()=>reads,
@@ -68,7 +72,7 @@ test('old Credit document completion does not unlock a newer retry',async()=>{
 });
 
 test('retry of an HTTP data failure reuses a valid Credit host',async()=>{
- const f=fixture();f.document(f.loads.at(-1));await f.end();f.page.isLoading=false;f.page.phase=f.phase.ERROR;f.page.retry();assert.equal(f.loads.length,1);assert.equal(f.reads(),4);
+ const f=fixture();f.document(f.loads.at(-1));await f.end();f.page.isLoading=false;f.page.phase=f.phase.ERROR;f.page.retry();await flush();assert.equal(f.loads.length,1);assert.equal(f.reads(),4);
 });
 
 test('cookie polling before OAuth document completion must not invalidate that completion',async()=>{
@@ -77,11 +81,14 @@ test('cookie polling before OAuth document completion must not invalidate that c
  f.host.navTarget='https://credit.linux.do/';f.host.onNavTargetChanged();f.events.onPageBegin();
  // The callback response sets the cookie before its redirected document finishes loading.
  f.document('https://credit.linux.do/');
- assert.equal(f.page.settleLoginIfSessionExists(),true);
+ assert.equal(f.page.settleLoginIfSessionExists(),false);
+ assert.equal(f.page.phase,f.phase.LOGGING_IN,'Cookie cannot finish OAuth before user-info');
+ assert.equal(f.reads(),0);
  f.host.interactive=f.page.phase===f.phase.LOGGING_IN;
  await f.end();
  assert.equal(f.bridge.canFetch(),true,'authenticated Credit document must open the host gate');
  assert.equal(f.reads(),2);
+ assert.equal(f.page.phase,f.phase.READY,'verified user-info can finish OAuth after the real host gate');
 });
 
 test('a new noninteractive retry reinstates the Credit navigation marker requirement after OAuth',async()=>{

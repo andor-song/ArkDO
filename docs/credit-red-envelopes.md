@@ -1,32 +1,82 @@
-# Credit 红包接入
+# Credit 与红包中心
+
+## 当前范围（2026-12-23）
 
 协议依据是 [linux-do/credit](https://github.com/linux-do/credit) 的提交
-`a57867678d030718748f8b89f67a5d0a9c3d5f0d`（2026-10-22）。实现仅支持查看和用户手动领取。
+`7cae0143000a12cea0a62a67abcf861e46732133`。本批实现：
+
+- Credit 账户余额、最近七日统计、独立登录与访问验证。
+- 官方红包分享链接识别、原生详情、显式手动领取、到账金额和领取记录。
+- Credit 页进入“红包中心”，原生“已发红包 / 已领红包 / 红包流水”分页、刷新和重试。
+- “前往官网发红包”外开 `https://credit.linux.do/trade`，提示“活动 → 积分红包 → 发红包”。
+  浏览器或关联应用的登录独立，不向外导入 App Cookie，不收集支付密码，不调用创建红包或 `pay_key` 接口。
 
 分享地址为 `https://credit.linux.do/redenvelope/<id>`。ID 是 uint64 字符串，金额为十进制字符串，
 客户端不把它们转成 JS number。普通正文中的链接保留上下文；独立链接和 onebox 提升为红包卡片。
 
+## 固定接口与数据语义
+
 | 操作 | 接口 | 请求／响应 |
 | --- | --- | --- |
 | 查看详情 | `GET /api/v1/redenvelope/{id}` | `data: {red_envelope, claims, user_claimed?}` |
-| 领取 | `POST /api/v1/redenvelope/claim` | `{"id":"…"}` → `data: {amount, red_envelope}` |
+| 手动领取 | `POST /api/v1/redenvelope/claim` | `{"id":"…"}` → `data: {amount, red_envelope}` |
+| 已发 / 已领列表 | `POST /api/v1/redenvelope/list` | `{"page":1,"page_size":20,"type":"sent"}`，或 `type:"received"` |
+| 红包流水 | `POST /api/v1/order/transactions` | `{"page":1,"page_size":20,"types":["red_envelope_send","red_envelope_receive","red_envelope_refund"]}` |
 
-响应外层是 `{error_msg, data}`，非空 `error_msg` 不当成成功。字段定义见官方
-`frontend/lib/services/redenvelope/types.ts`，端点逻辑见 `internal/apps/redenvelope/routers.go`。
+列表接口虽然使用 POST，但只读取记录，不创建或领取红包。页码从 1 开始，每页固定 20 条。
+桥只提供这些固定请求，不接受任意 URL 或任意 POST body。响应外层是 `{error_msg, data}`，
+非空 `error_msg`、错误结构或不符合契约的数据不能当成功或空列表。
+
+- 已领列表的 `total_amount` 是红包总额，不是本人到账额；`created_at` 是红包创建时间，不是领取时间。
+- 只有红包列表的红包 ID 可以打开详情；流水订单 ID 不能当红包 ID。
+- 发放支出包含手续费，过期退款不含手续费。未发生交易的 Go 零值时间不能展示成已成交。
+- tab、账号、刷新代次和销毁状态隔离迟到响应；分页按业务 ID 去重，失败保留可重试状态。
+
+主要实现：`CreditHistoryParser/Service/Controller.ets`、`CreditHistoryPage.ets`、
+`RedEnvelopeParser/Service/Controller.ets`，以及 `ArkWebFetchScriptFactory` / `ArkWebNetworkBridge` 的专用方法。
+
+## 会话、领取与生命周期
 
 Credit 使用自己的 `linux_do_credit_session_id` Cookie。`LdcCreditWebHost` 加载 Credit 同源页面，
 独立桥只在 `window.location.origin === 'https://credit.linux.do'` 时发送红包请求，携带同源 Cookie、
 `X-Requested-With: XMLHttpRequest` 和 JSON body；不使用论坛 `/session/csrf.json` 或论坛登录头。
 请求禁止自动跟随重定向，Credit 的访问验证由本页处理，不触发论坛的验证页。
 
-进入详情、刷新、登录完成都只读。点击领取后，在途按钮锁定；成功金额以服务端响应为准。
-断网、超时、5xx 或无法解析成功响应时可能已完成领取，只读复查 `user_claimed`。仍未确认时
-保留“查询领取结果”，不自动补发 POST。`expires_at` 与服务端状态共同决定是否可领取。
+Cookie 存在只是连接提示，登录必须经 `user-info` 成功确认。余额失效保留已验证身份、标为待刷新；
+七日统计有自己的错误、旧数据提示和重试入口，不把网络或访问验证失败当作零记录或退出。
+明确的非挑战 401 才撤销身份，迟到的旧身份响应不能覆盖新账号。
 
-验证入口是 `entry/src/test/RedEnvelope.test.ets` 与 `ArkWebNetworkBridge.test.ets`，注册在
-`List.test.ets`。本地测试使用假网络响应；编译成功不等于 ArkWeb OAuth、触摸与实际领取已真机验证。
+领取前按“已验证 Credit 用户名 + 红包 ID”持久化意图并等待 flush；存储失败不提交。
+进入详情、刷新、登录完成和恢复可见都只读，不自动领取。点击领取后在途按钮锁定，成功金额以服务端为准。
+断网、超时、5xx 或无法解析成功响应时可能已领取，只读复查 `user_claimed`；仍未确认时，
+跨页面、进程重启保留“查询领取结果”，不自动补发 POST，也不提供清空未知结果后重领的入口。
+明确未提交或服务端明确拒绝才可解除待确认锁。`expires_at` 与服务端状态共同决定是否可领取。
 
-2026-11-05 离线验证：18 套相关测试共 193/193 通过（包含草稿清理、论坛 CSRF、登录、正文解析与路由
-回归）；生成的 Credit 请求脚本用假 fetch 实际执行，12/12 场景通过。`assembleHap` 成功，签名包
-`entry/build/default/outputs/default/entry-default-signed.hap` 内的版本为 `1.0.17 / 1000017`。
-设备列表为空，未进行真实领取、发帖、回帖或其他线上写测试。
+到账已确认与领取记录加载分开：记录失败不抹掉到账金额，显示“记录尚未更新”并提供仅查询重试。
+离页后晚到的成功仍保存全局领取结果并使余额过期，但不写已失效页面。
+
+`CreditReadLifecycle.ets` 同时检查页面挂载、NavDestination 可见、宿主可用及 App 前台状态；
+搜索和图片浮层覆盖时暂停读取与登录轮询。恢复只做有界的账号验证和读取，不重发领取；
+只有显式重新登录才重置登录探测预算。
+
+红包的每秒状态时钟仅更新本地过期状态，不覆盖账号验证失败后的登录 / 验证 / 重试入口。
+历史页未验证当前账号时禁用记录标签并保留恢复提示；验证成功后恢复切换。列表自身的网络失败
+不撤销已验证身份，仍可切换标签读取其他记录，不把身份验证失败显示成“暂无记录”。
+
+## 验证与尚未验收的边界
+
+Node 入口为 `tools/tests/credit-*.test.mjs`、`linux-credit-retry-runtime.test.mjs`、
+`linux-only-ui.test.mjs` 等，执行真实 parser、controller、session、preferences 锁与页面方法；
+网络和系统边界使用假响应，生成的固定 Credit 脚本使用假 fetch 执行。
+设备侧测试入口仍保留 `entry/src/test/RedEnvelope.test.ets` 与 `ArkWebNetworkBridge.test.ets`。
+
+2026-12-23 当前离线结果与 Release 构建记录见 [发布准备](appgallery-release-readiness.md#构建与验证记录)。
+本批未连接或安装设备，未真实领取、发放红包或发布社区内容。VM 不能证明 ArkUI 真机事件顺序、
+实际 OAuth、Cookie 恢复和持久化 flush 的平台行为；这些仍须在获准的账号 / 环境完成验收。
+
+### 历史记录（不是当前发行包证据）
+
+2026-11-05 当时按 `a57867678d030718748f8b89f67a5d0a9c3d5f0d` 协议仅实现详情和手动领取。
+18 套相关离线测试共 193/193 通过（包含草稿清理、论坛 CSRF、登录、正文解析与路由回归）；
+Credit 请求脚本用假 fetch 执行，12/12 通过。`assembleHap` 成功，当时签名 HAP 版本为
+`1.0.17 / 1000017`。当时设备列表为空，未做真实领取、发帖、回帖或其他线上写测试。

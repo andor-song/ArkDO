@@ -21,7 +21,7 @@ function closing(source, start, open, close) {
 }
 export function lower(source) {
   const edits = [];
-  for (const match of source.matchAll(/\b(?:Column|Row|Stack|Scroll|Button|NavDestination|List|ListItem|Refresh|Flex|RelativeContainer)\(/g)) {
+  for (const match of source.matchAll(/\b(?:Column|Row|Stack|Scroll|Button|NavDestination|List|ListItem|Refresh|Flex|RelativeContainer|HdsNavigation)\(/g)) {
     const open = match.index + match[0].length - 1, end = closing(source, open, '(', ')');
     const block = end + 1 + source.slice(end + 1).match(/^\s*/)[0].length;
     if (source[block] !== '{') continue;

@@ -2,8 +2,10 @@ import { common } from '@kit.AbilityKit';
 import { LinuxDoConstants } from '../../common/constants/AppConstants';
 import { SYS_TOP_INSET_KEY, SYS_BOTTOM_INSET_KEY } from '../../common/utils/ImmersiveWindow';
 import { CARD_GAP, CARD_PADDING, CARD_RADIUS, PAGE_MARGIN } from '../../common/theme/Metrics';
+import { IMAGE_VIEWER_VISIBLE_KEY, SEARCH_OVERLAY_VISIBLE_KEY } from '../../common/constants/StorageKeys';
 import { CreditEnvelopeSummary, CreditHistoryTab, CreditTransaction } from '../../models/CreditHistory';
 import { CreditHistoryController } from '../../services/credit/CreditHistoryController';
+import { CreditReadLifecycle } from '../../services/credit/CreditReadLifecycle';
 import { CreditHistoryService } from '../../services/credit/CreditHistoryService';
 import { LdcCreditSession } from '../../services/credit/LdcCreditSession';
 import { LdcCreditService } from '../../services/credit/LdcCreditService';
@@ -16,12 +18,13 @@ import { LdcCreditWebHost } from '../components/LdcCreditWebHost';
 /** 历史页只读。发放由官网完成，不接受支付密码、不创建红包、不自动领取。 */
 @Component
 export struct CreditHistoryPage {
-  @Prop @Watch('onResume') resumeTick: number = 0;
   onBack: () => void = () => {};
   onLogin: () => void = () => {};
   onOpenEnvelope: (id: string) => void = () => {};
   @StorageProp(SYS_TOP_INSET_KEY) private topInset: number = 0;
   @StorageProp(SYS_BOTTOM_INSET_KEY) private bottomInset: number = 0;
+  @StorageProp(SEARCH_OVERLAY_VISIBLE_KEY) @Watch('onOverlayChanged') private searchOverlayVisible: boolean = false;
+  @StorageProp(IMAGE_VIEWER_VISIBLE_KEY) @Watch('onOverlayChanged') private imageViewerVisible: boolean = false;
   @State private tab: CreditHistoryTab = CreditHistoryTab.SENT;
   @State private envelopes: CreditEnvelopeSummary[] = [];
   @State private transactions: CreditTransaction[] = [];
@@ -34,6 +37,7 @@ export struct CreditHistoryPage {
   @State private needsLogin: boolean = false;
   @State private needsVerification: boolean = false;
   private bridge: ArkWebNetworkBridge = new ArkWebNetworkBridge();
+  private lifecycle: CreditReadLifecycle = new CreditReadLifecycle();
   private flow?: CreditHistoryController;
   private active: boolean = false;
   private readGeneration: number = 0;
@@ -43,15 +47,24 @@ export struct CreditHistoryPage {
     this.active = true;
     this.flow = new CreditHistoryController(new CreditHistoryService(this.bridge));
     this.flow.onChange = () => this.sync();
+    this.onOverlayChanged();
+    this.lifecycle.start(() => {
+      // 暂停时只清 controller、不会同步隐藏页面。恢复先接收清空结果，
+      // 不能让旧账号记录或已撤销的 loading 残留到下一次验证失败之后。
+      this.sync();
+      this.verifyOwner();
+    }, () => this.invalidateVerification());
   }
 
   aboutToDisappear(): void {
     this.active = false;
+    this.lifecycle.destroy();
     this.readGeneration++;
     this.flow?.dispose();
   }
 
   build() {
+    NavDestination() {
     Stack({ alignContent: Alignment.TopStart }) {
       LdcCreditWebHost({
         bridge: this.bridge,
@@ -62,6 +75,7 @@ export struct CreditHistoryPage {
           this.invalidateVerification();
         },
         onReady: () => {
+          if (!this.active || this.hostReady) { return; }
           this.hostReady = true;
           this.hostLoading = false;
           this.verifyOwner();
@@ -122,6 +136,11 @@ export struct CreditHistoryPage {
     }
     .width('100%').height('100%')
     .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])
+    }
+    .hideTitleBar(true)
+    .backgroundColor($r('app.color.page_bg'))
+    .onShown(() => this.lifecycle.setShown(true))
+    .onHidden(() => this.lifecycle.setShown(false))
   }
 
   @Builder
@@ -172,7 +191,13 @@ export struct CreditHistoryPage {
       .layoutWeight(1).height(44).borderRadius(12).fontSize(14)
       .fontColor(this.tab === tab ? Color.White : $r('app.color.text_primary'))
       .backgroundColor(this.tab === tab ? $r('app.color.ld_accent') : $r('app.color.surface_card'))
-      .onClick(() => { this.flow?.selectTab(tab); this.flow?.load(); })
+      .enabled(!this.checking && !this.hostLoading && this.flow?.hasVerifiedOwner() === true)
+      .onClick(() => {
+        // 未验证时保留页面的登录/重试提示，不能让切 tab 的 reset 伪造成功空态。
+        if (!this.lifecycle.canRead() || this.checking || this.hostLoading || !this.flow?.hasVerifiedOwner()) { return; }
+        this.flow.selectTab(tab);
+        this.flow.load();
+      })
   }
 
   @Builder
@@ -257,16 +282,20 @@ export struct CreditHistoryPage {
   }
 
   private async verifyOwner(): Promise<void> {
-    if (!this.active || this.checking) { return; }
+    if (!this.lifecycle.canRead() || !this.hostReady || this.checking) { return; }
     const generation: number = this.readGeneration;
     const version: number = LdcCreditSession.getVersion();
     const revision: number = LdcCreditSession.getRevision();
     this.checking = true;
     const result = await new LdcCreditService(this.bridge).getUserInfo();
-    if (!this.active || generation !== this.readGeneration) { return; }
+    if (!this.lifecycle.canRead() || generation !== this.readGeneration) { return; }
     this.checking = false;
-    if (version !== LdcCreditSession.getVersion() || revision !== LdcCreditSession.getRevision()) { return; }
-    const needsLogin: boolean = result.statusCode === 401 && result.challengeState === ChallengeState.NONE;
+    if (version !== LdcCreditSession.getVersion() || revision !== LdcCreditSession.getRevision()) {
+      this.flow?.setOwner('', generation);
+      this.error = 'Credit 状态已变化，请刷新后继续';
+      return;
+    }
+    const needsLogin: boolean = result.statusCode === 401 && result.challengeState === ChallengeState.NONE && !result.error?.requiresChallenge;
     const needsVerification: boolean = result.error?.requiresChallenge === true;
     if (result.success && result.data && result.data.username.length > 0) {
       if (!LdcCreditSession.setCachedInfo(result.data, version, revision)) { return; }
@@ -286,7 +315,7 @@ export struct CreditHistoryPage {
   }
 
   private sync(): void {
-    if (!this.active || !this.flow) { return; }
+    if (!this.lifecycle.canRead() || !this.flow) { return; }
     this.tab = this.flow.tab;
     this.envelopes = this.flow.envelopes.slice();
     this.transactions = this.flow.transactions.slice();
@@ -304,7 +333,7 @@ export struct CreditHistoryPage {
   }
 
   private retry(): void {
-    if (this.checking || this.loading || this.hostLoading) { return; }
+    if (!this.lifecycle.canRead() || this.checking || this.loading || this.hostLoading) { return; }
     if (this.hostReady && !this.needsLogin && !this.needsVerification &&
       this.envelopes.length + this.transactions.length > 0) {
       this.flow?.load();
@@ -314,7 +343,7 @@ export struct CreditHistoryPage {
   }
 
   private refresh(): void {
-    if (this.checking || this.loading || this.hostLoading) { return; }
+    if (!this.lifecycle.canRead() || this.checking || this.loading || this.hostLoading) { return; }
     if (!this.hostReady) {
       this.hostLoading = this.bridge.reloadHost();
       if (!this.hostLoading) { this.error = '暂时无法连接 Credit，请返回后重试'; }
@@ -324,9 +353,7 @@ export struct CreditHistoryPage {
     }
   }
 
-  private onResume(): void {
-    if (!this.active || !this.hostReady || this.hostLoading) { return; }
-    this.invalidateVerification();
-    this.verifyOwner();
+  private onOverlayChanged(): void {
+    this.lifecycle.setAvailable(!this.searchOverlayVisible && !this.imageViewerVisible);
   }
 }

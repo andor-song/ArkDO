@@ -70,7 +70,9 @@ export class LinkRouter {
         }
       }
 
-      const match: RegExpMatchArray | null = path.match(/^\/t\/(?:[^\/]+\/)?(\d+)(?:\/(\d+))?/);
+      // 先匹配无 slug 的形式，否则 /t/42/7 会被贪婪的可选 slug 误读成 topicId=7。
+      const match: RegExpMatchArray | null = path.match(/^\/t\/(\d+)(?:\/(\d+))?(?:\/|$)/) ??
+        path.match(/^\/t\/[^\/]+\/(\d+)(?:\/(\d+))?(?:\/|$)/);
       if (match) {
         const topicId: number = parseInt(match[1], 10);
         if (!isNaN(topicId) && topicId > 0) {
