@@ -1,6 +1,8 @@
 /node_modules
 /oh_modules
 /local.properties
+# Personal app signing material is loaded by the root Hvigor plugin, never committed.
+/signing-config.local.json
 /.idea
 **/build
 /.hvigor

@@ -42,16 +42,18 @@ function fixture(persisted = new Map()) {
     SessionEventBus: { notifySessionChanged: () => events.push('session-changed') },
     PushNotificationNavigationEventBus: { takePending: () => undefined }
   });
-  function load(file, names) {
+  function load(file, names, optionalNames = []) {
     const source = read(file)
       .replace(/^import\s+[\s\S]*?\s+from\s+['"][^'"]+['"];\s*$/gm, '')
       .replace(/^export /gm, '');
-    const script = stripTypeScriptTypes(`(() => {\n${source}\nreturn { ${names.join(', ')} };\n})()`, { mode: 'transform' });
+    const exports = [...names, ...optionalNames.map(name =>
+      `${name}: typeof ${name} === 'undefined' ? undefined : ${name}`)];
+    const script = stripTypeScriptTypes(`(() => {\n${source}\nreturn { ${exports.join(', ')} };\n})()`, { mode: 'transform' });
     Object.assign(context, vm.runInContext(script, context));
   }
   load('services/site/SiteUrl.ets', ['SiteUrl']);
   load('services/site/ForumProvider.ets', ['ForumProvider']);
-  load('services/site/ForumPrefs.ets', ['ForumPrefs']);
+  load('services/site/ForumPrefs.ets', ['ForumPrefs', 'FORUM_SUGGESTIONS'], ['getOnboardingForumSuggestions']);
   load('services/site/CurrentSite.ets', ['CurrentSite']);
   load('services/site/SiteSwitchCoordinator.ets', ['SiteSwitchCoordinator']);
 
@@ -120,6 +122,19 @@ test('native provider matching does not accept lookalike hosts, userinfo or nons
   }
   assert.equal(provider.normalize(''), '');
   assert.equal(provider.normalize('not-a-domain'), '');
+});
+
+test('first-run suggestions prioritize Linux.DO and keep alternate forums behind an explicit expansion', () => {
+  const f = fixture();
+  assert.equal(typeof f.getOnboardingForumSuggestions, 'function', 'provide first-run suggestion selection');
+  const initial = f.getOnboardingForumSuggestions(false);
+  assert.deepEqual(plain(initial).map(item => item.baseUrl), ['https://linux.do']);
+
+  const expanded = f.getOnboardingForumSuggestions(true);
+  assert.equal(expanded[0].baseUrl, 'https://linux.do');
+  assert.equal(plain(expanded).length, plain(f.FORUM_SUGGESTIONS).length);
+  assert.deepEqual(plain(expanded).map(item => item.baseUrl),
+    plain(f.FORUM_SUGGESTIONS).map(item => item.baseUrl));
 });
 
 test('adding alternate known-site URLs deduplicates by canonical host and uses the site display name', () => {

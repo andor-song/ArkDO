@@ -1,0 +1,23 @@
+{
+  "signingConfigs": [
+    {
+      "name": "default",
+      "type": "HarmonyOS",
+      "material": {
+        "certpath": "/path/to/your/release.cer",
+        "profile": "/path/to/your/release.p7b",
+        "storeFile": "/path/to/your/release.p12",
+        "keyAlias": "your-key-alias",
+        "keyPassword": "your-local-key-password",
+        "storePassword": "your-local-store-password",
+        "signAlg": "SHA256withECDSA"
+      }
+    }
+  ],
+  "products": [
+    {
+      "name": "default",
+      "signingConfig": "default"
+    }
+  ]
+}

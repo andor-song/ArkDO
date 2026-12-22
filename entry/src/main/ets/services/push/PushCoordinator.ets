@@ -8,6 +8,7 @@ import {
 } from './PushNotificationPermissionService';
 import {
   PushRegistrationResult,
+  PushRelayClient,
   PushRelayRegistration,
   PushRelayUser,
   PushStatusResult,
@@ -15,7 +16,7 @@ import {
 } from './PushSubscriptionService';
 import { HarmonyPushTokenProvider } from './HarmonyPushTokenProvider';
 import { HttpPushRelayClient } from './PushRelayClient';
-import { isPushRelayConfigured, PushRelayConfig, resolvePushRelayConfig } from './PushRelayConfig';
+import { needsRelayConsent, PushRelayConfig, resolvePushRelayConfig } from './PushRelayConfig';
 import { PushSubscriptionStore, StoredPushSubscription } from './PushSubscriptionStore';
 import { SiteScope } from '../site/SiteScope';
 
@@ -28,6 +29,32 @@ const PUSH_RECONCILE_MAX_ATTEMPTS: number = 3;
 export type ContextFn = () => common.UIAbilityContext | undefined;
 export type CurrentUserFn = () => User | undefined;
 export type BridgeFn = () => JsonNetworkClient;
+
+// Token 获取也有异步边界：在真正外发前再次核对同意与中继身份，而不是只在入口检查。
+// 退订不受此门限制，撤回同意后仍必须能清理既有订阅。
+class ConsentCheckedRelayClient implements PushRelayClient {
+  private relay: PushRelayClient;
+  private checkAccess: () => void;
+
+  constructor(relay: PushRelayClient, checkAccess: () => void) {
+    this.relay = relay;
+    this.checkAccess = checkAccess;
+  }
+
+  ensure(deviceToken: string, user: PushRelayUser, existingSubId?: string): Promise<PushRelayRegistration> {
+    this.checkAccess();
+    return this.relay.ensure(deviceToken, user, existingSubId);
+  }
+
+  disable(registration: PushRelayRegistration, user?: PushRelayUser): Promise<void> {
+    return this.relay.disable(registration, user);
+  }
+
+  sendTest(registration: PushRelayRegistration, user: PushRelayUser, deviceToken: string): Promise<void> {
+    this.checkAccess();
+    return this.relay.sendTest(registration, user, deviceToken);
+  }
+}
 
 // 系统推送的开关/状态/自愈/登出清理。
 //
@@ -103,10 +130,19 @@ export class PushCoordinator {
     }
     // 中继地址来自随包配置(不进版本控制)或用户自填。自行编译且没配的话推送不可用,
     // 这里明确说清楚,免得用户以为是网络或账号问题。
-    if (!isPushRelayConfigured(context)) {
+    const config: PushRelayConfig = resolvePushRelayConfig(context);
+    if (config.baseUrl.length === 0) {
       return {
         success: false,
         message: '未配置推送中继，请在设置中填写中继地址'
+      };
+    }
+    // 所有登记入口共用此门，包括后台自愈和测试推送。用户清空自填中继后可能回落到
+    // 随包中继，不能因为以前开过推送就跳过告知；拒绝时保留其开关意向，也不申请系统权限。
+    if (needsRelayConsent(context)) {
+      return {
+        success: false,
+        message: '请先在设置中阅读并同意推送中继说明'
       };
     }
 
@@ -119,13 +155,17 @@ export class PushCoordinator {
         message: permission.message
       };
     }
+    const accessError: string = this.relayAccessError(context, config);
+    if (accessError.length > 0) {
+      return { success: false, message: accessError };
+    }
 
     const stored: StoredPushSubscription = PushSubscriptionStore.get(context, user.id);
     const relayUser: PushRelayUser = {
       userId: user.id,
       username: user.username
     };
-    const result: PushRegistrationResult = await this.serviceRef(context).enable(relayUser, stored.subId);
+    const result: PushRegistrationResult = await this.serviceRef(context, config).enable(relayUser, stored.subId);
     if (result.success && result.endpoint !== undefined && result.p256dh !== undefined && result.auth !== undefined) {
       PushSubscriptionStore.saveEnabled(context, user.id, {
         subId: result.subId,
@@ -221,14 +261,29 @@ export class PushCoordinator {
   }
 
   // 服务依赖惰性构造:this.getBridge() 是父注入的 prop,字段初始化器里取到的是空壳,须调用时再读。
-  // 中继地址/密钥每次都重新解析:用户可能刚在设置页改过自建地址,缓存住会用错服务器。
-  serviceRef(context: common.Context): PushSubscriptionService {
-    const config: PushRelayConfig = resolvePushRelayConfig(context);
+  // 每次操作固定一份中继配置，不跨 await 悄悄换服务器；真正外发时还会核对其仍获准使用。
+  serviceRef(context: common.Context, config: PushRelayConfig = resolvePushRelayConfig(context)): PushSubscriptionService {
     return new PushSubscriptionService(
       this.getBridge(),
       new HarmonyPushTokenProvider(),
-      new HttpPushRelayClient(config.baseUrl, config.apiKey)
+      new ConsentCheckedRelayClient(new HttpPushRelayClient(config.baseUrl, config.apiKey), () => {
+        const accessError: string = this.relayAccessError(context, config);
+        if (accessError.length > 0) {
+          throw new Error(accessError);
+        }
+      })
     );
+  }
+
+  private relayAccessError(context: common.Context, expected: PushRelayConfig): string {
+    if (needsRelayConsent(context)) {
+      return '请先在设置中阅读并同意推送中继说明';
+    }
+    const current: PushRelayConfig = resolvePushRelayConfig(context);
+    if (current.baseUrl !== expected.baseUrl || current.apiKey !== expected.apiKey) {
+      return '推送中继配置已变更，请重试';
+    }
+    return '';
   }
 
   // 登出前清理系统推送。必须在 AuthService.logout 之前跑完:linux.do 退订要带登录 cookie,
@@ -269,12 +324,17 @@ export class PushCoordinator {
       return { enabled: false, message: '请先登录论坛账号' };
     }
 
+    const config: PushRelayConfig = resolvePushRelayConfig(context);
     const ensureResult: PushRegistrationResult = await this.ensure(false);
     if (!ensureResult.success) {
       return {
         enabled: false,
         message: ensureResult.message
       };
+    }
+    const accessError: string = this.relayAccessError(context, config);
+    if (accessError.length > 0) {
+      return { enabled: false, message: accessError };
     }
 
     const stored: StoredPushSubscription = PushSubscriptionStore.get(context, user.id);
@@ -287,7 +347,7 @@ export class PushCoordinator {
       userId: user.id,
       username: user.username
     };
-    return this.serviceRef(context).sendTest(registration, relayUser);
+    return this.serviceRef(context, config).sendTest(registration, relayUser);
   }
 
   // 登出/换号时清掉自愈基准,让下一个账号登录时重新兑现自己的订阅

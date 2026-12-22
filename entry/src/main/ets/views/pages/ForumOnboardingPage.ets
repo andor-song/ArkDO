@@ -1,5 +1,5 @@
 import { CurrentSite } from '../../services/site/CurrentSite';
-import { FORUM_SUGGESTIONS, ForumDef, ForumPrefs, ForumSuggestion } from '../../services/site/ForumPrefs';
+import { ForumDef, ForumPrefs, ForumSuggestion, getOnboardingForumSuggestions } from '../../services/site/ForumPrefs';
 import { Log } from '../../services/logging/Log';
 import { SiteUrl } from '../../services/site/SiteUrl';
 import { showToast as promptToast } from '../../common/utils/Toast';
@@ -13,20 +13,21 @@ const LOG_TAG: string = '[ArkDO][Onboarding]';
  * 一个论坛都没有时由 Index 顶替 RootTabPage 全屏显示 —— 不是路由页,因为此时整个
  * App 还没有可用的站点地址,进不了主界面的任何一屏。
  *
- * 刻意不预置任何站点:ArkDO 是通用 Discourse 客户端,内容来自用户自己添加的论坛。
- * 下面那几个候选只是「示例」,点一下等于替用户省掉打字,不代表与这些站点有任何关系。
+ * 刻意不自动添加站点：首屏推荐 Linux.DO，其他建议由用户主动展开。
+ * 点击推荐只替用户省去输入，不代表与站点存在官方关系。
  */
 @Component
 export struct ForumOnboardingPage {
   @State private urlInput: string = '';
   @State private adding: boolean = false;
+  @State private showOtherForums: boolean = false;
 
   build() {
     Scroll() {
       Column() {
         this.Header()
-        this.InputCard()
         this.SuggestionCard()
+        this.InputCard()
         this.Disclaimer()
       }
       .width('100%')
@@ -47,12 +48,12 @@ export struct ForumOnboardingPage {
         .height(72)
         .margin({ bottom: 18 })
 
-      Text('先添加一个论坛')
+      Text('从 Linux.DO 开始')
         .fontSize(24)
         .fontWeight(FontWeight.Bold)
         .fontColor($r('app.color.text_primary'))
 
-      Text('支持 Discourse 论坛、不可躺（TangPT）和吾爱破解。选择或添加论坛后，主界面会显示该站点的内容。')
+      Text('选择 Linux.DO，浏览技术话题、参与社区讨论。也可以手动添加其他论坛。')
         .fontSize(14)
         .lineHeight(21)
         .fontColor($r('app.color.text_secondary'))
@@ -66,7 +67,7 @@ export struct ForumOnboardingPage {
   @Builder
   private InputCard() {
     Column() {
-      TextInput({ placeholder: '论坛地址，如 meta.discourse.org', text: this.urlInput })
+      TextInput({ placeholder: '手动输入论坛地址，如 linux.do', text: this.urlInput })
         .fontSize(15)
         .height(48)
         .backgroundColor($r('app.color.surface_muted'))
@@ -100,14 +101,14 @@ export struct ForumOnboardingPage {
   @Builder
   private SuggestionCard() {
     Column() {
-      Text('或从这些公开论坛试起')
+      Text(this.showOtherForums ? '选择一个论坛' : '推荐社区')
         .fontSize(13)
         .fontColor($r('app.color.text_faint'))
         .width('100%')
-        .margin({ top: 30, bottom: 10 })
+        .margin({ bottom: 10 })
 
       Column() {
-        ForEach(FORUM_SUGGESTIONS, (item: ForumSuggestion, index: number) => {
+        ForEach(getOnboardingForumSuggestions(this.showOtherForums), (item: ForumSuggestion, index: number) => {
           Row() {
             Column() {
               Text(item.name)
@@ -132,7 +133,7 @@ export struct ForumOnboardingPage {
             this.addAndEnter(item.baseUrl, item.name);
           })
 
-          if (index < FORUM_SUGGESTIONS.length - 1) {
+          if (index < getOnboardingForumSuggestions(this.showOtherForums).length - 1) {
             Divider()
               .strokeWidth(0.5)
               .color($r('app.color.border'))
@@ -143,13 +144,25 @@ export struct ForumOnboardingPage {
       .width('100%')
       .backgroundColor($r('app.color.surface_muted'))
       .borderRadius(16)
+
+      Button(this.showOtherForums ? '收起其他论坛' : '查看其他论坛')
+        .type(ButtonType.Normal)
+        .fontSize(14)
+        .fontColor($r('app.color.ld_accent'))
+        .backgroundColor(Color.Transparent)
+        .width('100%')
+        .height(44)
+        .margin({ top: 4, bottom: 16 })
+        .onClick(() => {
+          this.showOtherForums = !this.showOtherForums;
+        })
     }
     .width('100%')
   }
 
   @Builder
   private Disclaimer() {
-    Text('本应用不提供、不托管、不审核任何内容。所有内容均来自你自行添加的第三方站点，由该站点及其运营方负责。本应用与任何论坛站点及其运营方无隶属、合作或授权关系。')
+    Text('ArkDO 是非官方第三方客户端，与 Linux.DO 及其他论坛运营方无隶属、合作或授权关系。内容来自你选择的站点，使用时请遵守对应站点的规则。')
       .fontSize(11)
       .lineHeight(17)
       .fontColor($r('app.color.text_faint'))

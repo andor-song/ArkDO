@@ -56,7 +56,7 @@ ArkDO 是 LINUX DO 社区的**非官方**第三方客户端，由社区成员 [@
 - 引用卡与被引用楼层按需展开、跨帖跳转
 - 采纳答案面板、话题摘要卡、按帖子 ID 直跳
 - 站内搜索：话题 / 用户两类结果，配分类、标签、@用户、时间、范围、排序等高级筛选
-- 多论坛与换站：站点全部由用户添加（首启引导给了几个候选，含 LINUX DO），可随时切换；属于某个论坛的数据（搜索历史、推送订阅等）按 host 分键，不跨站串味
+- Linux.DO 优先首启：默认只推荐 LINUX DO，点击后才添加；其他论坛需主动展开，也保留手动输入地址。已有站点和数据不受影响，搜索历史、推送订阅等按 host 分键
 - 不可躺与吾爱破解：从「设置 → 论坛」切换为主站，使用原生手机列表、正文、图片与分页；支持切回及重启恢复。登录/验证与未适配操作保留网页入口。见 [原生主站适配](docs/native-forums.md)。
 - `arkdo://` 深链：`arkdo://t/<主题 id>`、`arkdo://u/<用户名>`、`arkdo://browse?url=…`，也能直接打开站内网页链接
 - 草稿箱：正文与新建主题写到一半自动存草稿，回来可续写、编辑、删除
@@ -183,18 +183,33 @@ server/              推送中继（Python，部署在自己的服务器上）
 - DevEco Studio（HarmonyOS SDK 26.0.0 / API 26+）
 - 设备：HarmonyOS 7（26.0.0）及以上，手机 / 平板
 
-工程按 `targetSdkVersion` / `compatibleSdkVersion` = `26.0.0` 构建（见 `build-profile.json5`）。自 1.0.0 起就是鸿蒙 7 / API 26 版本体系下的正式版本。
+工程按 `targetSdkVersion` / `compatibleSdkVersion` = `26.0.0` 构建（见 `build-profile.json5`）。可编译不代表可上架；送审前仍需确认所用 SDK / DevEco Studio 为华为正式发布版本及应用市场支持范围。
+
+本次准备核验发现本机工具链和产物的 SDK 通道为 **Beta1**，现有本机签名 profile 为 **debug**。因此即使 Release 构建成功，也不能将当前 signed 包当成已就绪的上架包，详见[发布阻塞项](docs/appgallery-release-readiness.md#4-签名工具链与凭据处理)。
 
 **步骤**
 1. 克隆仓库后用 DevEco Studio 打开
-2. 在 `File → Project Structure → Signing Configs` 配置你自己的签名
-3. 连接设备，Run
+2. 如需本地签名，将根目录 `signing-config.example.json` 复制为 `signing-config.local.json`，填写你自己的证书、profile、keystore 路径和密码；不要将真实材料填入示例或 `build-profile.json5`
+3. 按需连接设备运行；应用市场发布另需核对发布证书、AGC 应用和包名
 
-命令行构建：
+```bash
+cp signing-config.example.json signing-config.local.json
+chmod 600 signing-config.local.json
+```
+
+本地文件已加入 `.gitignore`。根 Hvigor 插件只合并签名定义和产品签名映射，不允许它覆盖 SDK 等公共构建选项。材料的相对路径以项目根目录为基准，也支持绝对路径。**没有本地文件时不注入签名，仍可构建 unsigned 产物**；文件存在但无效时构建失败，加载器不输出凭据或私有路径。DevEco 的签名配置界面可能改写公共配置，使用后请检查 Git 差异，勿把密码、私钥或个人路径提交入库。
+
+命令行构建（`hvigorw` 指向本机已安装的 HarmonyOS 命令行工具）：
 
 ```bash
 hvigorw assembleHap --mode module -p product=default
+
+# 应用级 Release 包，附带构建脚本类型检查
+hvigorw assembleApp -m project -p product=default -p buildMode=release \
+  --type-check --no-daemon --no-incremental
 ```
+
+应用级产物在 `build/outputs/default/ArkDO-default-unsigned.app`，配置有效签名时另有 `ArkDO-default-signed.app`。不要把调试签名产物当成上架包。华为文档说明 SDK 26.0.0 起支持上传时重新签名，可按工具链支持情况选择 AGC 云管理证书或自有证书；这不代替包名、应用归属和最终发布签名核对。详见[上架准备清单](docs/appgallery-release-readiness.md)。
 
 ## 常见问题
 

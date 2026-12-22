@@ -41,14 +41,19 @@ export interface ForumSuggestion {
 }
 
 export const FORUM_SUGGESTIONS: ForumSuggestion[] = [
+  { name: 'Linux.DO', baseUrl: 'https://linux.do', desc: '中文技术社区' },
   { name: '不可躺', baseUrl: 'https://www.tangpt.top', desc: 'TangPT 首页、种子与论坛' },
   { name: '吾爱破解', baseUrl: 'https://www.52pojie.cn', desc: '软件安全与技术交流社区' },
   { name: 'Discourse Meta', baseUrl: 'https://meta.discourse.org', desc: 'Discourse 官方社区' },
   { name: 'Python 官方论坛', baseUrl: 'https://discuss.python.org', desc: 'Python 语言官方讨论区' },
   { name: 'Home Assistant', baseUrl: 'https://community.home-assistant.io', desc: '智能家居社区' },
-  { name: 'Obsidian Forum', baseUrl: 'https://forum.obsidian.md', desc: 'Obsidian 笔记社区' },
-  { name: 'Linux.DO', baseUrl: 'https://linux.do', desc: '中文技术社区' }
+  { name: 'Obsidian Forum', baseUrl: 'https://forum.obsidian.md', desc: 'Obsidian 笔记社区' }
 ];
+
+/** 首启默认聚焦 Linux.DO；其他建议须由用户主动展开，不改变已添加论坛。 */
+export function getOnboardingForumSuggestions(expanded: boolean): ForumSuggestion[] {
+  return FORUM_SUGGESTIONS.filter((item: ForumSuggestion) => expanded || item.baseUrl === 'https://linux.do');
+}
 
 /**
  * 论坛列表与「当前论坛」的持久化读写。只管存取与校验,不持有运行时状态
