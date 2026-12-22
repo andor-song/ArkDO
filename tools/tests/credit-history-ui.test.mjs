@@ -3,7 +3,7 @@ import test from 'node:test';
 import {readEts, method, lower, uiFixture} from './helpers/arkui-vm.mjs';
 function fixture(names) {
   const f=uiFixture({PAGE_MARGIN:16,CARD_RADIUS:16,CARD_GAP:12,CARD_PADDING:16, LinuxDoConstants:{CREDIT_BASE_URL:'https://credit.linux.do'}});
-  f.load('models/CreditHistory');
+  f.load('models/CreditHistory');f.load('services/credit/LdcCreditSession');f.load('services/credit/LdcCreditEventBus');f.context.ChallengeState={NONE:'none'};
   const source=readEts('views/pages/CreditHistoryPage');
   const Page=f.run(`class Page {${names.map(n=>lower(method(source,n))).join('\n')}}; Page`);
   return {...f,page:new Page()};
@@ -48,7 +48,7 @@ test('official sending uses the fixed external trade link, never the internal ro
 });
 test('history only loads after user-info verification and ignores stale document verification',async()=>{
  const f=fixture(['verifyOwner']),owners=[],loads=[];let resolve;f.context.LdcCreditService=class{getUserInfo(){return new Promise(r=>resolve=r);}};
- f.context.LdcCreditSession={setCachedInfo(){},clearCache(){},getVersion:()=>1};f.context.LdcCreditEventBus={notifyCreditChanged(){}};f.context.friendlyFailure=()=> '重试';
+ f.context.LdcCreditEventBus={notifyCreditChanged(){}};f.context.friendlyFailure=()=> '重试';
  Object.assign(f.page,{active:true,checking:false,readGeneration:1,flow:{setOwner:(...x)=>owners.push(x),refresh:async()=>loads.push(1)},bridge:{}});
  const pending=f.page.verifyOwner();assert.equal(loads.length,0);f.page.readGeneration++;resolve({success:true,data:{username:'old'}});await pending;assert.equal(loads.length,0);
  f.page.checking=false;const current=f.page.verifyOwner();resolve({success:true,data:{username:'alice'}});await current;assert.equal(loads.length,1);assert.equal(owners.at(-1)[0],'alice');
@@ -56,7 +56,7 @@ test('history only loads after user-info verification and ignores stale document
 test('failed owner verification keeps the actionable login or verification state after clearing old rows',async()=>{
  const f=fixture(['verifyOwner']);f.context.ChallengeState={NONE:'none'};
  let result;f.context.LdcCreditService=class{async getUserInfo(){return result;}};
- f.context.LdcCreditSession={clearCache(){}};f.context.LdcCreditEventBus={notifyCreditChanged(){}};f.context.friendlyFailure=()=> '请重试';
+ f.context.LdcCreditEventBus={notifyCreditChanged(){}};f.context.friendlyFailure=()=> '请重试';
  Object.assign(f.page,{active:true,checking:false,readGeneration:1,flow:{setOwner(){f.page.needsLogin=false;f.page.needsVerification=false;}},bridge:{}});
  result={success:false,statusCode:401,challengeState:'none'};await f.page.verifyOwner();assert.equal(f.page.needsLogin,true);
  result={success:false,statusCode:403,challengeState:'required',error:{requiresChallenge:true}};await f.page.verifyOwner();assert.equal(f.page.needsVerification,true);assert.equal(f.page.needsLogin,false);
@@ -65,4 +65,18 @@ test('pagination retry preserves visible rows and retries load rather than resta
  const f=fixture(['retry']);let loads=0;
  Object.assign(f.page,{checking:false,loading:false,hostLoading:false,hostReady:true,envelopes:[{}],transactions:[],needsLogin:false,needsVerification:false,error:'重试',flow:{load(){loads++;}},invalidateVerification(){throw new Error('must preserve pagination');},verifyOwner(){throw new Error('must preserve pagination');}});
  f.page.retry();assert.equal(loads,1);assert.equal(f.page.envelopes.length,1);
+});
+
+test('history verification uses global identity version and cannot restore a stale balance or logged-out owner',async()=>{
+ for(const change of ['invalidate','clearCache']){
+  const f=fixture(['verifyOwner']),Session=f.run('LdcCreditSession'),owners=[],loads=[];let resolve;
+  Session.setCachedInfo({username:'alice',availableBalance:'10'});f.context.LdcCreditService=class{getUserInfo(){return new Promise(r=>resolve=r);}};
+  Object.assign(f.page,{active:true,checking:false,readGeneration:99,flow:{setOwner:(...x)=>owners.push(x),refresh:async()=>loads.push(1)},bridge:{}});
+  const pending=f.page.verifyOwner();Session[change]();resolve({success:true,data:{username:'alice',availableBalance:'1'}});await pending;
+  assert.notEqual(Session.getCachedInfo()?.availableBalance,'1');assert.equal(loads.length,0);
+ }
+ const f=fixture(['verifyOwner']),Session=f.run('LdcCreditSession'),owners=[];
+ f.context.LdcCreditService=class{async getUserInfo(){return {success:true,data:{username:'alice',availableBalance:'10'}};}};
+ Object.assign(f.page,{active:true,checking:false,readGeneration:99,flow:{setOwner:(...x)=>owners.push(x),refresh:async()=>{}},bridge:{}});
+ await f.page.verifyOwner();assert.equal(owners.at(-1)[1],Session.getVersion());
 });

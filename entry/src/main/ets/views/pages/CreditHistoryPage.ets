@@ -259,15 +259,19 @@ export struct CreditHistoryPage {
   private async verifyOwner(): Promise<void> {
     if (!this.active || this.checking) { return; }
     const generation: number = this.readGeneration;
+    const version: number = LdcCreditSession.getVersion();
+    const revision: number = LdcCreditSession.getRevision();
     this.checking = true;
     const result = await new LdcCreditService(this.bridge).getUserInfo();
     if (!this.active || generation !== this.readGeneration) { return; }
     this.checking = false;
+    if (version !== LdcCreditSession.getVersion() || revision !== LdcCreditSession.getRevision()) { return; }
     const needsLogin: boolean = result.statusCode === 401 && result.challengeState === ChallengeState.NONE;
     const needsVerification: boolean = result.error?.requiresChallenge === true;
     if (result.success && result.data && result.data.username.length > 0) {
-      LdcCreditSession.setCachedInfo(result.data);
-      this.flow?.setOwner(result.data.username, generation);
+      if (!LdcCreditSession.setCachedInfo(result.data, version, revision)) { return; }
+      LdcCreditEventBus.notifyCreditChanged();
+      this.flow?.setOwner(result.data.username, LdcCreditSession.getVersion());
       await this.flow?.refresh();
     } else {
       if (needsLogin) {

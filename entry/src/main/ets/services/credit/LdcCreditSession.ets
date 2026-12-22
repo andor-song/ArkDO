@@ -9,13 +9,14 @@ const CACHE_TTL_MS: number = 5 * 60 * 1000;
 /**
  * credit.linux.do 的登录态与余额缓存。
  *
- * 登录态就是 linux_do_credit_session_id 这枚 cookie 的存在性——值一律不读、不存、不打日志,
- * 全部交给 webview 的 cookie 仓管理。判定用 credit 自己的 URL 查:cookie 仓按域隔离,
- * 拿 linux.do 去查这枚 cookie 永远查不到。
+ * Cookie 只作是否值得连接宿主的提示，身份必须由 user-info 证实。
+ * 不读取、保存或记录 Cookie 值。身份版本独立于论坛会话；余额失效不会撤销已验证身份。
  */
 export class LdcCreditSession {
   private static cachedInfo?: LdcUserInfo = undefined;
   private static cachedAt: number = 0;
+  private static version: number = 0;
+  private static revision: number = 0;
 
   static hasSession(): boolean {
     return WebSessionManager.hasCookieForUrl(LinuxDoConstants.CREDIT_BASE_URL, LinuxDoConstants.CREDIT_SESSION_COOKIE);
@@ -28,18 +29,40 @@ export class LdcCreditSession {
 
   // 缓存是否还在有效期内。为真时可以跳过这次网络请求(连带跳过起 webview)。
   static isCacheFresh(): boolean {
-    return LdcCreditSession.cachedInfo !== undefined &&
+    return LdcCreditSession.cachedInfo !== undefined && LdcCreditSession.cachedAt > 0 &&
       Date.now() - LdcCreditSession.cachedAt < CACHE_TTL_MS;
   }
 
-  static setCachedInfo(info: LdcUserInfo): void {
+  static getVerifiedUsername(): string {
+    return LdcCreditSession.cachedInfo?.username || '';
+  }
+
+  static getVersion(): number { return LdcCreditSession.version; }
+  static getRevision(): number { return LdcCreditSession.revision; }
+
+  // 读请求携带启动快照，防止迟到余额覆盖领取后的余额或另一个已验证账号。
+  static setCachedInfo(info: LdcUserInfo, expectedVersion?: number, expectedRevision?: number): boolean {
+    if (!info.username || (expectedVersion !== undefined && expectedVersion !== LdcCreditSession.version) ||
+      (expectedRevision !== undefined && expectedRevision !== LdcCreditSession.revision)) { return false; }
+    if (LdcCreditSession.getVerifiedUsername().toLowerCase() !== info.username.toLowerCase()) {
+      LdcCreditSession.version++;
+    }
     LdcCreditSession.cachedInfo = info;
     LdcCreditSession.cachedAt = Date.now();
+    LdcCreditSession.revision++;
+    return true;
+  }
+
+  static invalidate(): void {
+    LdcCreditSession.cachedAt = 0;
+    LdcCreditSession.revision++;
   }
 
   // 登出 credit / 请求判定为未登录时清掉,避免个人中心继续显示一个已经不属于当前会话的余额。
   static clearCache(): void {
     LdcCreditSession.cachedInfo = undefined;
     LdcCreditSession.cachedAt = 0;
+    LdcCreditSession.version++;
+    LdcCreditSession.revision++;
   }
 }

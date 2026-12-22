@@ -27,6 +27,7 @@ export struct RedEnvelopePage {
   @State private loading: boolean = false;
   @State private claiming: boolean = false;
   @State private needsVerification: boolean = false;
+  @State private recordsStale: boolean = false;
   @State private interactive: boolean = false;
   @State private hostLoading: boolean = true;
   @State private hostError: string = '';
@@ -36,6 +37,7 @@ export struct RedEnvelopePage {
   private flow?: RedEnvelopeController;
   private currentDocument: string = '';
   private active: boolean = false;
+  private hostReady: boolean = false;
   private loginTimer: number = -1;
   private statusTimer: number = -1;
   private loginPolls: number = 0;
@@ -47,16 +49,13 @@ export struct RedEnvelopePage {
     this.active = true;
     this.flow = new RedEnvelopeController(this.envelopeId, new RedEnvelopeService(this.bridge));
     this.flow.onChange = () => this.sync();
-    this.flow.onClaimed = () => {
-      LdcCreditSession.clearCache();
-      LdcCreditEventBus.notifyCreditChanged();
-    };
     // 只刷新本地有效期展示，不轮询抢红包。
     this.statusTimer = setInterval(() => this.sync(), 1000);
   }
 
   aboutToDisappear(): void {
     this.active = false;
+    this.loginGeneration++;
     this.stopLoginPolling();
     if (this.statusTimer >= 0) {
       clearInterval(this.statusTimer);
@@ -75,8 +74,16 @@ export struct RedEnvelopePage {
           interactive: this.interactive,
           onPageStarted: () => { this.onDocumentStarted(); },
           onPageSettled: (url: string) => { this.onDocumentReady(url); },
+          onReady: () => {
+            if (!this.active) { return; }
+            this.hostReady = true;
+            this.hostLoading = false;
+            this.hostError = '';
+            this.checkLogin();
+          },
           onLoadFailed: () => {
             if (this.active) {
+              this.onDocumentStarted();
               this.hostLoading = false;
               this.hostError = '连接 Credit 失败，请检查网络后重试';
             }
@@ -221,6 +228,13 @@ export struct RedEnvelopePage {
       Text(`领取记录 · ${detail.claims.length}`)
         .fontSize(16).fontWeight(FontWeight.Bold)
         .fontColor($r('app.color.text_primary')).width('100%')
+      if (this.recordsStale) {
+        Text('到账已确认，以下记录可能尚未更新')
+          .fontSize(13).fontColor($r('app.color.text_secondary')).width('100%')
+        Button('重试记录（仅查询）', { type: ButtonType.Normal })
+          .fontColor($r('app.color.ld_accent')).backgroundColor(Color.Transparent)
+          .enabled(!this.loading && !this.claiming).onClick(() => this.flow?.load())
+      }
       if (detail.claims.length === 0) {
         Text('还没有领取记录')
           .fontSize(14).fontColor($r('app.color.text_secondary')).width('100%')
@@ -311,13 +325,14 @@ export struct RedEnvelopePage {
     if (this.status === 'claimed') { return '已领取'; }
     if (this.status === 'expired') { return '已过期'; }
     if (this.status === 'finished') { return '已领完'; }
+    if (!this.flow?.canClaim()) { return '仅查看红包'; }
     return '领取红包';
   }
 
   private actionEnabled(): boolean {
     return !this.hostLoading && !this.loading && !this.claiming &&
       (this.phase !== RedEnvelopePhase.READY || this.needsVerification || this.hostError.length > 0 ||
-        this.status === 'active' || this.status === 'uncertain');
+        (this.status === 'active' && this.flow?.canClaim() === true) || this.status === 'uncertain');
   }
 
   private performAction(): void {
@@ -340,14 +355,18 @@ export struct RedEnvelopePage {
     this.loading = this.flow.loading;
     this.claiming = this.flow.claiming;
     this.needsVerification = this.flow.needsVerification;
+    this.recordsStale = this.flow.recordsStale;
   }
 
   private refresh(): void {
     if (this.claiming || this.loading) { return; }
-    if (this.hostError.length > 0 || !RedEnvelopeLink.isCreditDocument(this.currentDocument)) {
+    if (this.hostError.length > 0 || !this.hostReady) {
       this.navigate(LinuxDoConstants.CREDIT_BOOTSTRAP_URL);
     } else {
-      this.flow?.load();
+      this.loginGeneration++;
+      this.loginChecking = false;
+      this.flow?.invalidateRead();
+      this.checkLogin();
     }
   }
 
@@ -381,38 +400,50 @@ export struct RedEnvelopePage {
   private onDocumentReady(url: string): void {
     if (!this.active) { return; }
     this.currentDocument = url;
-    this.hostLoading = false;
-    this.hostError = '';
-    if (this.interactive) {
-      this.checkLogin();
-    } else if (RedEnvelopeLink.isCreditDocument(url)) {
-      this.flow?.load();
-    } else {
+    // URL 通知不是完整同源文档验证。只有宿主 onReady 才能启动账号/红包读取。
+    if (!RedEnvelopeLink.isCreditDocument(url) && !this.interactive) {
       this.hostError = '请登录 Credit 后继续查看红包';
       this.phase = RedEnvelopePhase.LOGIN;
     }
   }
 
   private async checkLogin(): Promise<void> {
-    if (!this.active || !this.interactive || this.loginChecking ||
-      !RedEnvelopeLink.isCreditDocument(this.currentDocument)) { return; }
+    if (!this.active || !this.hostReady || !this.bridge.canFetch() || this.loginChecking) { return; }
     this.loginChecking = true;
     const generation: number = this.loginGeneration;
+    const version: number = LdcCreditSession.getVersion();
+    const revision: number = LdcCreditSession.getRevision();
     // 登录是否完成由账号接口证实，红包 404/关闭/领完都不能把用户困在登录页。
     const result = await new LdcCreditService(this.bridge).getUserInfo();
     if (!this.active || generation !== this.loginGeneration) { return; }
     this.loginChecking = false;
-    if (this.interactive && result.success && result.data && result.data.username.length > 0) {
-      LdcCreditSession.setCachedInfo(result.data);
+    if (version !== LdcCreditSession.getVersion() || revision !== LdcCreditSession.getRevision()) {
+      this.hostError = 'Credit 状态已变化，请刷新后继续';
+      return;
+    }
+    if (result.success && result.data && result.data.username.length > 0 &&
+      LdcCreditSession.setCachedInfo(result.data, version, revision)) {
       LdcCreditEventBus.notifyCreditChanged();
       this.interactive = false;
       this.stopLoginPolling();
-      this.flow?.load();
+      this.flow?.setOwner(result.data.username, LdcCreditSession.getVersion());
+      await this.flow?.load();
+    } else {
+      if (result.statusCode === 401 && !result.error?.requiresChallenge) {
+        LdcCreditSession.clearCache();
+        LdcCreditEventBus.notifyCreditChanged();
+      }
+      this.flow?.setOwner('', LdcCreditSession.getVersion());
+      this.needsVerification = result.error?.requiresChallenge === true;
+      this.phase = result.statusCode === 401 ? RedEnvelopePhase.LOGIN : RedEnvelopePhase.ERROR;
+      this.message = result.statusCode === 401 ? '登录 Credit 后继续查看红包' : '暂时无法验证 Credit 账号，请刷新后重试';
     }
   }
 
   private onDocumentStarted(): void {
     this.currentDocument = '';
+    this.hostReady = false;
+    this.hostLoading = true;
     this.loginGeneration++;
     this.loginChecking = false;
     this.flow?.invalidateRead();
@@ -420,7 +451,6 @@ export struct RedEnvelopePage {
 
   private onResume(): void {
     if (!this.active || this.interactive || this.hostLoading || this.claiming) { return; }
-    this.flow?.invalidateRead();
     this.refresh();
   }
 

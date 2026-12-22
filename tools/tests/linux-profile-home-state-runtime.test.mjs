@@ -38,7 +38,8 @@ function method(source, name) {
 function load(name, names, globals) {
   const context = vm.createContext({ Log: { i() {}, w() {}, e() {} }, LOG_TAG: '', DIAG_TAG: '', clearTimeout() {}, ...globals });
   const moduleState = sources[name].match(/^(?:let|const) privateComposerOwner\w*: number = \d+;/gm) || [];
-  const code = `${moduleState.join('\n')}\nclass Page {${names.map(n => method(sources[name], n)).join('\n')}}; Page`;
+  const enums = sources[name].match(/enum LdcEntryPhase \{[\s\S]*?\n\}/)?.[0] || '';
+  const code = `${enums}\n${moduleState.join('\n')}\nclass Page {${names.map(n => method(sources[name], n)).join('\n')}}; Page`;
   return { context, Page: vm.runInContext(stripTypeScriptTypes(code, { mode: 'transform' }), context) };
 }
 
@@ -149,7 +150,7 @@ function profileFixture(name = 'UserProfilePage') {
     service[method] = username => { const task = deferred(); calls.push({ method, username, ...task }); return task.promise; };
   }
   const { Page, context } = load(name, ['loadProfileData', 'loadDetail', 'loadSummary', 'loadActivity', 'ensureLikedLoaded',
-    'resetProfileData', 'aboutToDisappear', 'openPrivateMessage', 'closePrivateComposer', 'releasePrivateComposerOwner'], {
+    'resetProfileData', 'resetLdcEntry', 'aboutToDisappear', 'openPrivateMessage', 'closePrivateComposer', 'releasePrivateComposerOwner'], {
     UserProfileCache: { getDetail: () => undefined, getSummary: () => undefined, getActivity: () => undefined,
       setDetail: (u, v) => cache.set(`detail:${u}`, v), setSummary: (u, v) => cache.set(`summary:${u}`, v), setActivity: (u, v) => cache.set(`activity:${u}`, v) },
     UserProfileService: class { constructor() { return service; } }, UserRelationService: class {},

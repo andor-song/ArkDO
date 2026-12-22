@@ -11,9 +11,9 @@ const ok = data => ({ success: true, statusCode: 200, challengeState: 'none', da
 const bad = statusCode => ({ success: false, statusCode, challengeState: 'none', error: { requiresChallenge: false, message: 'internal' } });
 const deferred = () => { let resolve; const promise = new Promise(r => { resolve = r; }); return { promise, resolve }; };
 function fixture() {
-  const f = uiFixture({ LinuxDoConstants: { CREDIT_BASE_URL: 'https://credit.linux.do' }, friendlyFailure: () => '记录加载失败，请重试' });
-  for (const file of ['services/network/NetworkTypes', 'services/network/NetworkResults', 'services/credit/RedEnvelopeLink', 'services/credit/RedEnvelopeParser', 'models/CreditHistory', 'services/credit/CreditHistoryParser', 'services/credit/CreditHistoryService', 'services/credit/CreditHistoryController']) f.load(file);
-  return { ...f, parser: f.run('CreditHistoryParser'), Service: f.run('CreditHistoryService'), Controller: f.run('CreditHistoryController') };
+  const f = uiFixture({ LinuxDoConstants: { CREDIT_BASE_URL: 'https://credit.linux.do' }, WebSessionManager: {hasCookieForUrl:()=>true}, Log:{i(){}}, friendlyFailure: () => '记录加载失败，请重试' });
+  for (const file of ['services/credit/LdcCreditSession', 'services/credit/LdcCreditEventBus', 'services/network/NetworkTypes', 'services/network/NetworkResults', 'services/credit/RedEnvelopeLink', 'services/credit/RedEnvelopeParser', 'models/CreditHistory', 'services/credit/CreditHistoryParser', 'services/credit/CreditHistoryService', 'services/credit/CreditHistoryController']) f.load(file);
+  return { ...f, parser: f.run('CreditHistoryParser'), Service: f.run('CreditHistoryService'), Controller: f.run('CreditHistoryController'), Session:f.run('LdcCreditSession') };
 }
 test('history parser preserves uint64 IDs, decimal strings and creation times without inventing personal income', () => {
   const f = fixture(), result = f.parser.parse(body('received'), 'received');
@@ -63,12 +63,13 @@ test('history 401 requires independent Credit login, 403 challenge does not impe
 function flowFixture() {
   const f = fixture(), calls = [], waiting = [];
   const flow = new f.Controller(new f.Service({requestCreditHistory(tab, page) { const d = deferred(); calls.push([tab, page]); waiting.push(d); return d.promise; }}));
-  flow.setOwner('alice', 1);
-  return {...f, flow, calls, answer: (i, text) => waiting[i].resolve(ok(text)), fail: (i, status = 503) => waiting[i].resolve(bad(status))};
+  const verify=(name)=>{f.Session.setCachedInfo({username:name,availableBalance:'10'});flow.setOwner(name,f.Session.getVersion());};
+  verify('alice');
+  return {...f, flow, verify, calls, answer: (i, text) => waiting[i].resolve(ok(text)), fail: (i, status = 503) => waiting[i].resolve(bad(status))};
 }
 test('history is read-only, verifies owner before loading and ignores duplicate load taps', async () => {
   const f = flowFixture(); f.flow.setOwner('', 2); await f.flow.load(); assert.deepEqual(f.calls, []);
-  f.flow.setOwner('alice', 3); const p = f.flow.load(); await f.flow.load(); assert.equal(f.calls.length, 1); f.answer(0, body()); await p;
+  f.verify('alice'); const p = f.flow.load(); await f.flow.load(); assert.equal(f.calls.length, 1); f.answer(0, body()); await p;
   assert.equal(f.flow.envelopes[0].envelope.id, ID); assert.equal(f.flow.hasMore, false);
 });
 test('tab switches and refreshed generations discard late pages from old requests', async () => {
@@ -79,7 +80,7 @@ test('tab switches and refreshed generations discard late pages from old request
   f.answer(2, body('received', 1, [rawEnvelope('4')])); await stale; assert.equal(f.flow.envelopes[0].envelope.id, '3');
 });
 test('owner/version change and disposal cannot leak old account history into a new view', async () => {
-  const f = flowFixture(), old = f.flow.load(); f.flow.setOwner('bob', 2); const next = f.flow.load();
+  const f = flowFixture(), old = f.flow.load(); f.verify('bob'); const next = f.flow.load();
   f.answer(0, body()); await old; assert.equal(f.flow.envelopes.length, 0); assert.equal(f.flow.loading, true);
   f.flow.dispose(); f.answer(1, body('sent', 1, [rawEnvelope('2')])); await next; assert.equal(f.flow.envelopes.length, 0);
 });
@@ -99,7 +100,7 @@ test('401 revokes history reads until reverified and the same returning account 
   const second = f.flow.load(); f.fail(1, 401); await second;
   // 不为一次未经重新验证的 load() 构造响应，直接观察它不得向网络发起请求。
   const blocked = f.flow.load(); assert.equal(f.calls.length, 2); await blocked;
-  f.flow.setOwner('alice', 1); const restored = f.flow.load(); assert.deepEqual(f.calls[2], ['sent', 1]);
+  f.verify('alice'); const restored = f.flow.load(); assert.deepEqual(f.calls[2], ['sent', 1]);
   f.answer(2, body('sent', 1, [rawEnvelope('1')], 40)); await restored; assert.equal(f.flow.envelopes[0].envelope.id, '1');
 });
 function scripts() { const f = uiFixture({LinuxDoConstants: {CREDIT_BASE_URL: 'https://credit.linux.do'}}); f.load('models/CreditHistory'); f.load('services/network/ArkWebFetchScriptFactory'); return f; }
@@ -125,4 +126,17 @@ test('bridge exposes only fixed history requests independent of forum epoch', as
   const bridge = new Bridge(); bridge.execute = async (...args) => {calls.push(args); return ok('{}');};
   assert.equal((await bridge.requestCreditHistory('sent', 0)).error.failureKind, 'local_abort'); assert.equal(calls.length, 0);
   await bridge.requestCreditHistory('transactions', 1); assert.equal(calls[0][1], '/api/v1/order/transactions'); assert.equal(calls[0][2], 'POST'); assert.equal(calls[0][3](), 'transactions:1'); assert.equal(calls[0][4].notifyChallenge, false); assert.equal(calls[0][5], false);
+});
+
+test('global Credit account changes revoke in-flight history and clear old private rows', async () => {
+  const f=flowFixture(),first=f.flow.load();f.answer(0,body('sent',1,[rawEnvelope()],40));await first;
+  const pending=f.flow.load();f.Session.setCachedInfo({username:'bob',availableBalance:'1'});
+  f.answer(1,body('sent',2,[rawEnvelope('2')],40));await pending;
+  assert.equal(f.flow.envelopes.length,0);assert.equal(f.flow.loading,false);
+  await f.flow.load();assert.equal(f.calls.length,2);
+});
+test('history 401 clears global verified Credit identity, balance invalidation alone does not revoke reads', async () => {
+  const f=flowFixture();f.Session.invalidate();const first=f.flow.load();f.answer(0,body('sent',1,[rawEnvelope()],40));await first;
+  assert.equal(f.flow.envelopes.length,1);const pending=f.flow.load();f.fail(1,401);await pending;
+  assert.equal(f.Session.getVerifiedUsername(),'');assert.equal(f.flow.needsLogin,true);
 });

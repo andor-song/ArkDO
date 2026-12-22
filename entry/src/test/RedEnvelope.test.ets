@@ -4,8 +4,7 @@ import { RedEnvelopeParser } from '../main/ets/services/credit/RedEnvelopeParser
 import { LdcCreditParser } from '../main/ets/services/credit/LdcCreditParser';
 import { buildRedEnvelopeRouteParam, isRedEnvelopeRouteParam } from '../main/ets/navigation/AppRoutes';
 import { RedEnvelopeService, RedEnvelopeNetworkClient } from '../main/ets/services/credit/RedEnvelopeService';
-import { RedEnvelopeController, RedEnvelopePhase } from '../main/ets/services/credit/RedEnvelopeController';
-import { ChallengeState, NetworkErrorCode, NetworkFailureKind, NetworkResult } from '../main/ets/services/network/NetworkTypes';
+import { ChallengeState, NetworkResult } from '../main/ets/services/network/NetworkTypes';
 import { LinkRouter, LinkTargetKind } from '../main/ets/services/content/LinkRouter';
 import { CookedHtmlParser } from '../main/ets/services/content/CookedHtmlParser';
 import { RichBlockType } from '../main/ets/services/content/RichContentTypes';
@@ -128,145 +127,12 @@ export default function redEnvelopeTest() {
       expect((await service.claim(ID)).error?.userReason).assertEqual('红包已领完');
       client.detail = response('{"error_msg":"未登录","data":null}', 401);
       expect((await service.getDetail(ID)).notLoggedIn).assertTrue();
-      const controller = new RedEnvelopeController(ID, service);
-      await controller.load();
-      expect(controller.phase).assertEqual(RedEnvelopePhase.LOGIN);
       expect(client.writes).assertEqual(1);
     });
 
-    it('doesNotClaimOnLoadAndOnlySendsOneRequestForDoubleTap', 0, async () => {
-      const client = new FakeCreditClient();
-      const controller = new RedEnvelopeController(ID, new RedEnvelopeService(client));
-      await controller.load();
-      expect(client.writes).assertEqual(0);
-      let finish: (value: NetworkResult<string>) => void = () => {};
-      client.pendingClaim = new Promise<NetworkResult<string>>((resolve) => { finish = resolve; });
-      const first = controller.claim();
-      await controller.claim();
-      expect(client.writes).assertEqual(1);
-      expect(controller.claiming).assertTrue();
-      finish(client.claim);
-      await first;
-      expect(controller.amount()).assertEqual('9.50');
-      expect(controller.canClaim()).assertFalse();
-    });
-
-    it('reconcilesTimeoutWithReadOnlyRequestsAndNeverAutomaticallyReposts', 0, async () => {
-      const client = new FakeCreditClient();
-      const controller = new RedEnvelopeController(ID, new RedEnvelopeService(client));
-      await controller.load();
-      client.claim = { success: false, statusCode: 0, challengeState: ChallengeState.NONE,
-        error: { code: NetworkErrorCode.NETWORK_FAILURE, message: 'timeout', requiresChallenge: false } };
-      await controller.claim();
-      expect(client.writes).assertEqual(1);
-      expect(client.reads).assertEqual(2);
-      expect(controller.uncertain).assertTrue();
-      expect(controller.canClaim()).assertFalse();
-      await controller.claim();
-      await controller.load();
-      expect(client.writes).assertEqual(1);
-      client.detail = response(detailBody(true));
-      await controller.load();
-      expect(controller.amount()).assertEqual('9.50');
-      expect(controller.uncertain).assertFalse();
-    });
-
-    it('blocksExpiredFinishedAndPreviouslyClaimedEnvelopes', 0, async () => {
-      const variants: string[] = [detailBody().replace('2099-01-01', '2020-01-01'),
-        detailBody().replace('"remaining_count":9', '"remaining_count":0'), detailBody(true)];
-      for (let index: number = 0; index < variants.length; index++) {
-        const client = new FakeCreditClient();
-        client.detail = response(variants[index]);
-        const controller = new RedEnvelopeController(ID, new RedEnvelopeService(client));
-        await controller.load();
-        expect(controller.canClaim()).assertFalse();
-        await controller.claim();
-        expect(client.writes).assertEqual(0);
-      }
-    });
-
-    it('allowsAnotherManualAttemptAfterKnownUncommittedBusyResponse', 0, async () => {
-      const client = new FakeCreditClient();
-      const controller = new RedEnvelopeController(ID, new RedEnvelopeService(client));
-      await controller.load();
-      client.claim = response('{"error_msg":"太火爆啦，稍后再试试吧~","data":null}', 500);
-      await controller.claim();
-      expect(client.writes).assertEqual(1);
-      expect(controller.uncertain).assertFalse();
-      expect(controller.canClaim()).assertTrue();
-      expect(controller.message).assertEqual('太火爆啦，稍后再试试吧~');
-      await controller.claim();
-      expect(client.writes).assertEqual(2);
-    });
-
-    it('doesNotLockAnAttemptThatWasNeverSent', 0, async () => {
-      const client = new FakeCreditClient();
-      const controller = new RedEnvelopeController(ID, new RedEnvelopeService(client));
-      await controller.load();
-      client.claim = { success: false, statusCode: 0, challengeState: ChallengeState.NONE,
-        error: { code: NetworkErrorCode.NETWORK_FAILURE, message: 'origin unavailable', requiresChallenge: false,
-          failureKind: NetworkFailureKind.LOCAL_ABORT } };
-      await controller.claim();
-      expect(controller.uncertain).assertFalse();
-      expect(controller.canClaim()).assertTrue();
-      expect(client.writes).assertEqual(1);
-    });
-
-    it('clearsPreviousAccountsAmountAfterCreditSessionExpires', 0, async () => {
-      const client = new FakeCreditClient();
-      client.detail = response(detailBody(true));
-      const controller = new RedEnvelopeController(ID, new RedEnvelopeService(client));
-      await controller.load();
-      expect(controller.amount()).assertEqual('9.50');
-      client.detail = response('{"error_msg":"未登录","data":null}', 401);
-      await controller.load();
-      expect(controller.amount()).assertEqual('');
-      client.detail = response(detailBody());
-      await controller.load();
-      expect(controller.amount()).assertEqual('');
-      expect(controller.canClaim()).assertTrue();
-    });
-
-    it('ignoresLateCompletionAfterLeavingPage', 0, async () => {
-      const client = new FakeCreditClient();
-      const controller = new RedEnvelopeController(ID, new RedEnvelopeService(client));
-      await controller.load();
-      let finish: (value: NetworkResult<string>) => void = () => {};
-      client.pendingClaim = new Promise<NetworkResult<string>>((resolve) => { finish = resolve; });
-      const request = controller.claim();
-      controller.dispose();
-      finish(client.claim);
-      await request;
-      expect(controller.amount()).assertEqual('');
-      expect(client.reads).assertEqual(1);
-    });
-
-    it('discardsOldDocumentReadsAndLoadsImmediatelyAfterLoginNavigation', 0, async () => {
-      const client = new FakeCreditClient();
-      const controller = new RedEnvelopeController(ID, new RedEnvelopeService(client));
-      let finish: (value: NetworkResult<string>) => void = () => {};
-      client.pendingDetail = new Promise<NetworkResult<string>>((resolve) => { finish = resolve; });
-      const oldRead = controller.load();
-      controller.invalidateRead();
-      client.pendingDetail = undefined;
-      await controller.load();
-      expect(controller.phase).assertEqual(RedEnvelopePhase.READY);
-      finish(response('{"error_msg":"未登录","data":null}', 401));
-      await oldRead;
-      expect(controller.phase).assertEqual(RedEnvelopePhase.READY);
-      expect(controller.loading).assertFalse();
-      expect(client.writes).assertEqual(0);
-    });
-
-    it('usesLatestAccountDetailsAfterReturningFromWeb', 0, async () => {
-      const client = new FakeCreditClient();
-      client.detail = response(detailBody(true));
-      const controller = new RedEnvelopeController(ID, new RedEnvelopeService(client));
-      await controller.load();
-      client.detail = response(detailBody());
-      await controller.load();
-      expect(controller.amount()).assertEqual('');
-      expect(controller.canClaim()).assertTrue();
-    });
+    // Controller/Session/AttemptStore 生命周期测试已迁到可直接执行真实生产类的 Node VM：
+    // tools/tests/credit-claim-state-runtime.test.mjs（落盘前不 POST、双击、跨页面/进程、
+    // 账号切换、401、晚到成功、只读复查）。使用独立 memory/disk preferences 边界，
+    // 不在 Hypium 中清空或写入设备上的生产 credit_envelope_attempts 数据库。
   });
 }

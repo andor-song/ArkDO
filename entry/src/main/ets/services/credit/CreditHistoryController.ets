@@ -3,6 +3,8 @@ import { CreditEnvelopeSummary, CreditHistoryData, CreditHistoryTab, CreditTrans
 import { NetworkResult } from '../network/NetworkTypes';
 import { friendlyFailure } from '../network/UserFacingError';
 import { CreditHistoryService } from './CreditHistoryService';
+import { LdcCreditSession } from './LdcCreditSession';
+import { LdcCreditEventBus } from './LdcCreditEventBus';
 
 /** 每个列表页独享。账号、tab、刷新和销毁都撤销旧响应，不轮询也不发起领取。 */
 export class CreditHistoryController {
@@ -27,6 +29,8 @@ export class CreditHistoryController {
   }
 
   setOwner(owner: string, version: number): void {
+    if (this.disposed) { return; }
+    owner = owner.toLowerCase();
     if (this.owner === owner && this.ownerVersion === version) { return; }
     this.owner = owner;
     this.ownerVersion = version;
@@ -46,12 +50,14 @@ export class CreditHistoryController {
 
   async load(): Promise<void> {
     if (this.disposed || this.owner.length === 0 || this.loading || !this.hasMore) { return; }
+    if (!this.isVerifiedOwner()) { this.setOwner('', -1); return; }
     const generation: number = this.generation;
     this.loading = true;
     this.error = '';
     this.onChange();
     const result: NetworkResult<CreditHistoryData> = await this.service.load(this.tab, this.nextPage);
     if (this.disposed || generation !== this.generation) { return; }
+    if (!this.isVerifiedOwner()) { this.setOwner('', -1); return; }
     this.loading = false;
     this.needsVerification = result.error?.requiresChallenge === true;
     this.needsLogin = result.notLoggedIn === true;
@@ -71,11 +77,13 @@ export class CreditHistoryController {
       this.nextPage = data.page + 1;
     } else {
       if (this.needsLogin) {
+        LdcCreditSession.clearCache();
         this.owner = '';
         this.envelopes = [];
         this.transactions = [];
         this.nextPage = 1;
         this.hasMore = true;
+        LdcCreditEventBus.notifyCreditChanged();
       }
       this.error = friendlyFailure(result, { subject: '红包记录', action: '加载' });
     }
@@ -86,6 +94,11 @@ export class CreditHistoryController {
     this.disposed = true;
     this.generation++;
     this.onChange = () => {};
+  }
+
+  private isVerifiedOwner(): boolean {
+    return this.ownerVersion === LdcCreditSession.getVersion() &&
+      this.owner === LdcCreditSession.getVerifiedUsername().toLowerCase();
   }
 
   private reset(): void {

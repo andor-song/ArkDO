@@ -30,6 +30,7 @@ import { FabGlassPrefs } from '../common/ui/FabGlassPrefs';
 import { TopicListStylePrefs } from '../common/theme/TopicListStylePrefs';
 import { ReadingFontSizePrefs } from '../common/theme/ReadingFontSizePrefs';
 import { AnimatedAvatarPrefs } from '../services/avatar/AnimatedAvatarPrefs';
+import { RedEnvelopeAttemptStore } from '../services/credit/RedEnvelopeAttemptStore';
 import { VideoTranscoder } from '../services/upload/VideoTranscoder';
 import { parseQuickAction, stampQuickAction } from '../services/quickaction/QuickAction';
 import { QUICK_ACTION_KEY } from '../common/constants/StorageKeys';
@@ -84,6 +85,8 @@ export default class EntryAbility extends UIAbility {
     // 「动态头像」开关：读盘并种入 AppStorage 镜像，须早于任何列表挂载——UserAvatar 在
     // aboutToAppear 就要据此决定走原生 Image(可播动图)还是走桥取首帧(静态)。
     AnimatedAvatarPrefs.load(this.context);
+    // 领取意图必须在首次页面出现前具备持久化能力；初始化失败时领取流程保持只读。
+    RedEnvelopeAttemptStore.init(this.context);
     // setHttpDns 只有在 Web 引擎初始化之后才生效(引擎网络服务需先就绪),故须先显式
     // initializeWebEngine 再下发 DoH;且早于任何页面,确保宿主 webview 首次解析
     // linux.do 就走 DoH,规避被污染的系统 DNS。否则请求会以 useHttpDns:0 走系统 DNS 超时。

@@ -137,6 +137,10 @@ export struct ProfilePage {
   @State private ldcInfo?: LdcUserInfo = undefined;
   // credit 宿主的挂载开关:只在真要取数的那一小段时间挂上,取完即卸,不让个人中心常驻一个 webview。
   @State private ldcHostActive: boolean = false;
+  @State private ldcStale: boolean = false;
+  private ldcActive: boolean = false;
+  private ldcGeneration: number = 0;
+  private ldcLoading: boolean = false;
   private scroller: Scroller = new Scroller();
   // 当前请求绑定的账号；同账号只重试失败块，切换账号重新加载。
   private loadedProfileUsername: string = '';
@@ -147,6 +151,7 @@ export struct ProfilePage {
   private unsubscribeLdcChanged?: () => void = undefined;
 
   aboutToAppear(): void {
+    this.ldcActive = true;
     this.handleAccountChanged();
     // 详情页取到新余额后广播,本页压在它下面不会重新 appear,靠这条订阅刷新入口行的数字。
     if (!this.unsubscribeLdcChanged) {
@@ -157,6 +162,8 @@ export struct ProfilePage {
   }
 
   aboutToDisappear(): void {
+    this.ldcActive = false;
+    this.resetLdcEntry();
     this.profileEpoch++;
     this.loadedProfileUsername = '';
     if (this.unsubscribeLdcChanged) {
@@ -1057,16 +1064,16 @@ export struct ProfilePage {
   // 入口行的取数入口。三条捷径按代价从小到大:未登录 credit 直接给「去登录」(连 webview 都不起);
   // 缓存新鲜就用缓存;都不满足才挂宿主真发一次请求。
   private refreshLdcEntry(): void {
+    if (!this.ldcActive || this.ldcLoading) { return; }
     // 换站后连余额都不必去取:那是 credit.linux.do 的接口,请求本身就没有意义。
     if (!SiteCapabilities.ldcCredit) {
       this.ldcHostActive = false;
       return;
     }
     this.ldcInfo = LdcCreditSession.getCachedInfo();
+    this.ldcStale = this.ldcInfo !== undefined && !LdcCreditSession.isCacheFresh();
 
-    if (!LdcCreditSession.hasSession()) {
-      LdcCreditSession.clearCache();
-      this.ldcInfo = undefined;
+    if (!LdcCreditSession.hasSession() && !this.ldcInfo) {
       this.ldcPhase = LdcEntryPhase.ANON;
       this.ldcHostActive = false;
       return;
@@ -1077,11 +1084,14 @@ export struct ProfilePage {
       return;
     }
 
-    this.ldcPhase = LdcEntryPhase.LOADING;
+    this.ldcPhase = this.ldcInfo ? LdcEntryPhase.READY : LdcEntryPhase.LOADING;
     this.ldcHostActive = true;
   }
 
   private resetLdcEntry(): void {
+    this.ldcGeneration++;
+    this.ldcLoading = false;
+    this.ldcStale = false;
     this.ldcPhase = LdcEntryPhase.LOADING;
     this.ldcInfo = undefined;
     this.ldcHostActive = false;
@@ -1089,28 +1099,44 @@ export struct ProfilePage {
 
   // 详情页刷新过余额后经事件总线叫醒本页,直接读缓存对齐,不再自己发请求。
   private applyLdcCache(): void {
+    if (!this.ldcActive) { return; }
     const cached: LdcUserInfo | undefined = LdcCreditSession.getCachedInfo();
     this.ldcInfo = cached;
     this.ldcPhase = cached ? LdcEntryPhase.READY : LdcEntryPhase.ANON;
+    this.ldcStale = cached !== undefined && !LdcCreditSession.isCacheFresh();
   }
 
   private async loadLdcBalance(): Promise<void> {
+    if (!this.ldcActive || this.ldcLoading) { return; }
+    this.ldcLoading = true;
+    const generation: number = this.ldcGeneration;
+    const version: number = LdcCreditSession.getVersion();
+    const revision: number = LdcCreditSession.getRevision();
     const result: NetworkResult<LdcUserInfo> = await new LdcCreditService(this.ldcBridge).getUserInfo();
+    if (!this.ldcActive || generation !== this.ldcGeneration) { return; }
+    this.ldcLoading = false;
     // 请求已落地,宿主的使命完成:立刻卸载,不让个人中心常驻一个 credit webview。
     this.ldcHostActive = false;
+    if (version !== LdcCreditSession.getVersion() || revision !== LdcCreditSession.getRevision()) {
+      this.applyLdcCache();
+      return;
+    }
     if (result.success && result.data) {
       this.ldcInfo = result.data;
       this.ldcPhase = LdcEntryPhase.READY;
-      LdcCreditSession.setCachedInfo(result.data);
+      LdcCreditSession.setCachedInfo(result.data, version, revision);
+      this.ldcStale = false;
+      LdcCreditEventBus.notifyCreditChanged();
       Log.i(`${LOG_TAG} ldc balance loaded`);
       return;
     }
 
     // 401 = credit 会话过期(cookie 还在但已失效),回落到「去登录」而非报错。
-    if (result.statusCode === 401) {
+    if (result.statusCode === 401 && !result.error?.requiresChallenge) {
       LdcCreditSession.clearCache();
       this.ldcInfo = undefined;
       this.ldcPhase = LdcEntryPhase.ANON;
+      LdcCreditEventBus.notifyCreditChanged();
       return;
     }
 
@@ -1119,12 +1145,16 @@ export struct ProfilePage {
   }
 
   private settleLdcFailure(): void {
+    if (!this.ldcActive) { return; }
+    this.ldcLoading = false;
     this.ldcHostActive = false;
     // 有缓存就继续显示旧余额(标注不上新总比整行变成「重试」好);没有才让整行退化成可重试态。
     this.ldcPhase = this.ldcInfo ? LdcEntryPhase.READY : LdcEntryPhase.ERROR;
+    this.ldcStale = this.ldcInfo !== undefined;
   }
 
   private getLdcSubtitle(): string {
+    if (this.ldcInfo && this.ldcStale) { return '余额待刷新 · 查看 Credit 详情'; }
     if (this.ldcPhase === LdcEntryPhase.ANON) {
       return '使用 LINUX DO 账号登录后查看';
     }
