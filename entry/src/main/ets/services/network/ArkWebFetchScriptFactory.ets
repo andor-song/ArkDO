@@ -4,6 +4,7 @@
 import { buildCsrfScript } from './webscript/CsrfScriptTemplate';
 import { HttpHeaderEntry } from './NetworkTypes';
 import { LinuxDoConstants } from '../../common/constants/AppConstants';
+import { CREDIT_HISTORY_PAGE_SIZE, CreditHistoryTab, isCreditHistoryRequest } from '../../models/CreditHistory';
 
 // 脚本里的 requestId 占位符:执行器 run() 时用真实 id 替换(见 ArkWebNetworkBridge 的 WebviewJsonExecutor)。
 export const REQUEST_ID_TOKEN: string = '__ARKDO_REQUEST_ID__';
@@ -17,6 +18,18 @@ export function createRedEnvelopeScript(id: string, claim: boolean): string {
 
 export function createCreditSessionScript(): string {
   return createCreditRequestScript('/api/v1/oauth/user-info', '/home');
+}
+
+export function createCreditHistoryScript(tab: CreditHistoryTab, page: number): string {
+  if (!isCreditHistoryRequest(tab, page)) { throw new Error('Invalid Credit history request'); }
+  if (tab === CreditHistoryTab.TRANSACTIONS) {
+    return createCreditRequestScript('/api/v1/order/transactions', '/trade', JSON.stringify({
+      page: page, page_size: CREDIT_HISTORY_PAGE_SIZE,
+      types: ['red_envelope_send', 'red_envelope_receive', 'red_envelope_refund']
+    }));
+  }
+  return createCreditRequestScript('/api/v1/redenvelope/list', '/trade',
+    JSON.stringify({ page: page, page_size: CREDIT_HISTORY_PAGE_SIZE, type: tab }));
 }
 
 function createCreditRequestScript(requestPath: string, referrerPath: string, requestBody?: string): string {

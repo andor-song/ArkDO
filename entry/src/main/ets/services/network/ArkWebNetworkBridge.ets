@@ -13,10 +13,12 @@ import { ChallengeState, HttpHeaderEntry, JsonNetworkClient, JsonRequestOptions,
   NetworkFailureKind, NetworkResult } from './NetworkTypes';
 import { discourseErrorMessage } from './DiscourseErrors';
 import { buildMessageBusScript, buildMessageBusStopScript } from './webscript/MessageBusScriptTemplate';
-import { createCreditSessionScript, createFetchScript, createFormScript, createHeaderedFetchScript, createImageFetchScript, createPostJsonScript,
+import { createCreditHistoryScript, createCreditSessionScript, createFetchScript, createFormScript, createHeaderedFetchScript, createImageFetchScript, createPostJsonScript,
   createPutScript, createRedEnvelopeScript, createUploadScript, REQUEST_ID_TOKEN } from './ArkWebFetchScriptFactory';
 import { RedEnvelopeLink } from '../credit/RedEnvelopeLink';
 import { RedEnvelopeNetworkClient } from '../credit/RedEnvelopeService';
+import { CreditHistoryTab, isCreditHistoryRequest } from '../../models/CreditHistory';
+import { CreditHistoryClient } from '../credit/CreditHistoryService';
 import { unexpectedResponse } from './NetworkResults';
 import { extractMessageBusClientId, MessageBusEventBus, parseMessageBusEvent } from '../message/MessageBusEventBus';
 import { classifyCsrfFailure } from './CsrfFailurePolicy';
@@ -280,7 +282,7 @@ export interface ImageFetchResult {
   contentType: string;
 }
 
-export class ArkWebNetworkBridge implements JsonNetworkClient, RedEnvelopeNetworkClient {
+export class ArkWebNetworkBridge implements JsonNetworkClient, RedEnvelopeNetworkClient, CreditHistoryClient {
   private executor?: ArkWebJsonExecutor;
   private webviewExecutor?: WebviewJsonExecutor;
   // host webview 是否正在被 loadUrl 重载。重载期间注入的 fetch 会落在正被销毁的文档上,
@@ -922,6 +924,18 @@ export class ArkWebNetworkBridge implements JsonNetworkClient, RedEnvelopeNetwor
   async getCreditSession(): Promise<NetworkResult<string>> {
     return this.execute('GET(credit-session)', '/api/v1/oauth/user-info', 'GET',
       (): string => createCreditSessionScript(), { notifyChallenge: false }, false);
+  }
+
+  // 两个固定的只读查询端点（协议为 POST）；不用论坛 CSRF、论坛 epoch 或任意 URL。
+  async requestCreditHistory(tab: CreditHistoryTab, page: number): Promise<NetworkResult<string>> {
+    if (!isCreditHistoryRequest(tab, page)) {
+      return unexpectedResponse(0, ChallengeState.NONE, 'Invalid Credit history request',
+        '红包记录请求无效', NetworkFailureKind.LOCAL_ABORT);
+    }
+    const path: string = tab === CreditHistoryTab.TRANSACTIONS
+      ? '/api/v1/order/transactions' : '/api/v1/redenvelope/list';
+    return this.execute('POST(credit-history)', path, 'POST',
+      (): string => createCreditHistoryScript(tab, page), { notifyChallenge: false }, false);
   }
 
   /**

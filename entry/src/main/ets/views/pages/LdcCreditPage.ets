@@ -55,6 +55,7 @@ export struct LdcCreditPage {
   @Prop startLogin: boolean = false;
   scroller: Scroller = new Scroller();
   onBack: () => void = () => {};
+  onOpenHistory: () => void = () => {};
 
   @State private phase: LdcPhase = LdcPhase.LOADING;
   @State private info?: LdcUserInfo = undefined;
@@ -217,6 +218,7 @@ export struct LdcCreditPage {
 
         if (this.phase === LdcPhase.READY && this.info) {
           this.BalanceCard(this.info)
+          this.HistoryEntry()
           this.DailyCard()
           this.PoweredByFooter()
         } else if (this.phase === LdcPhase.ANON) {
@@ -241,6 +243,17 @@ export struct LdcCreditPage {
     .edgeEffect(EdgeEffect.Spring)
     .align(Alignment.Top)
     .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])
+  }
+
+  @Builder
+  private HistoryEntry() {
+    Button('红包中心', { type: ButtonType.Normal })
+      .width('100%').height(48)
+      .fontSize(16).fontColor($r('app.color.ld_accent'))
+      .backgroundColor($r('app.color.surface_card'))
+      .borderRadius(CARD_RADIUS)
+      .margin({ bottom: CARD_GAP })
+      .onClick(() => this.onOpenHistory())
   }
 
   @Builder

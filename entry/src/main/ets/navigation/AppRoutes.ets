@@ -51,6 +51,7 @@ export enum AppRouteName {
   PLACEHOLDER = 'placeholder',
   // LINUX DO Credit 页(credit.linux.do):余额与最近 7 天获取记录,入口在个人中心。
   LDC_CREDIT = 'ldcCredit',
+  CREDIT_HISTORY = 'creditHistory',
   RED_ENVELOPE = 'redEnvelope'
 }
 

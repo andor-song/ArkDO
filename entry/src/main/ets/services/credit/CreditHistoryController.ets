@@ -1,0 +1,103 @@
+import { CreditEnvelopeSummary, CreditHistoryData, CreditHistoryTab, CreditTransaction,
+  isCreditHistoryRequest } from '../../models/CreditHistory';
+import { NetworkResult } from '../network/NetworkTypes';
+import { friendlyFailure } from '../network/UserFacingError';
+import { CreditHistoryService } from './CreditHistoryService';
+
+/** 每个列表页独享。账号、tab、刷新和销毁都撤销旧响应，不轮询也不发起领取。 */
+export class CreditHistoryController {
+  tab: CreditHistoryTab = CreditHistoryTab.SENT;
+  envelopes: CreditEnvelopeSummary[] = [];
+  transactions: CreditTransaction[] = [];
+  loading: boolean = false;
+  hasMore: boolean = true;
+  error: string = '';
+  needsLogin: boolean = false;
+  needsVerification: boolean = false;
+  onChange: () => void = () => {};
+  private owner: string = '';
+  private ownerVersion: number = -1;
+  private generation: number = 0;
+  private nextPage: number = 1;
+  private disposed: boolean = false;
+  private service: CreditHistoryService;
+
+  constructor(service: CreditHistoryService) {
+    this.service = service;
+  }
+
+  setOwner(owner: string, version: number): void {
+    if (this.owner === owner && this.ownerVersion === version) { return; }
+    this.owner = owner;
+    this.ownerVersion = version;
+    this.reset();
+  }
+
+  selectTab(tab: CreditHistoryTab): void {
+    if (tab === this.tab || !isCreditHistoryRequest(tab, 1)) { return; }
+    this.tab = tab;
+    this.reset();
+  }
+
+  async refresh(): Promise<void> {
+    this.reset();
+    await this.load();
+  }
+
+  async load(): Promise<void> {
+    if (this.disposed || this.owner.length === 0 || this.loading || !this.hasMore) { return; }
+    const generation: number = this.generation;
+    this.loading = true;
+    this.error = '';
+    this.onChange();
+    const result: NetworkResult<CreditHistoryData> = await this.service.load(this.tab, this.nextPage);
+    if (this.disposed || generation !== this.generation) { return; }
+    this.loading = false;
+    this.needsVerification = result.error?.requiresChallenge === true;
+    this.needsLogin = result.notLoggedIn === true;
+    if (result.success && result.data) {
+      const data: CreditHistoryData = result.data;
+      const envelopeIds: Set<string> = new Set(this.envelopes.map((item: CreditEnvelopeSummary) => item.envelope.id));
+      const orderIds: Set<string> = new Set(this.transactions.map((item: CreditTransaction) => item.id));
+      for (let index: number = 0; index < data.envelopes.length; index++) {
+        const item: CreditEnvelopeSummary = data.envelopes[index];
+        if (!envelopeIds.has(item.envelope.id)) { this.envelopes.push(item); envelopeIds.add(item.envelope.id); }
+      }
+      for (let index: number = 0; index < data.transactions.length; index++) {
+        const item: CreditTransaction = data.transactions[index];
+        if (!orderIds.has(item.id)) { this.transactions.push(item); orderIds.add(item.id); }
+      }
+      this.hasMore = data.envelopes.length + data.transactions.length > 0 && data.page * data.pageSize < data.total;
+      this.nextPage = data.page + 1;
+    } else {
+      if (this.needsLogin) {
+        this.owner = '';
+        this.envelopes = [];
+        this.transactions = [];
+        this.nextPage = 1;
+        this.hasMore = true;
+      }
+      this.error = friendlyFailure(result, { subject: '红包记录', action: '加载' });
+    }
+    this.onChange();
+  }
+
+  dispose(): void {
+    this.disposed = true;
+    this.generation++;
+    this.onChange = () => {};
+  }
+
+  private reset(): void {
+    this.generation++;
+    this.loading = false;
+    this.envelopes = [];
+    this.transactions = [];
+    this.hasMore = true;
+    this.nextPage = 1;
+    this.error = '';
+    this.needsLogin = false;
+    this.needsVerification = false;
+    this.onChange();
+  }
+}

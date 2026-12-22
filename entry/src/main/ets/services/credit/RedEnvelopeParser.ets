@@ -1,7 +1,7 @@
 import { RedEnvelope, RedEnvelopeClaim, RedEnvelopeClaimResult, RedEnvelopeDetail } from '../../models/RedEnvelope';
 import { RedEnvelopeLink } from './RedEnvelopeLink';
 
-interface RawEnvelope {
+export interface RawEnvelope {
   id?: string;
   creator_username?: string;
   type?: string;
@@ -94,7 +94,7 @@ export class RedEnvelopeParser {
     return typeof value === 'string' && /^(?:0|[1-9][0-9]*)(?:\.[0-9]+)?$/.test(value);
   }
 
-  private static envelope(raw: RawEnvelope | undefined): RedEnvelope | null {
+  static envelope(raw: RawEnvelope | undefined): RedEnvelope | null {
     if (!raw || !RedEnvelopeLink.isValidId(raw.id ? raw.id : '') ||
       (raw.type !== 'fixed' && raw.type !== 'random') ||
       (raw.status !== 'active' && raw.status !== 'finished' && raw.status !== 'expired') ||

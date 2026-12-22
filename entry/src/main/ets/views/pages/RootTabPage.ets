@@ -75,8 +75,10 @@ import { LevelProgressPage } from './LevelProgressPage';
 import { ProfileEditPage } from './ProfileEditPage';
 import { LdcCreditPage } from './LdcCreditPage';
 import { RedEnvelopePage } from './RedEnvelopePage';
+import { CreditHistoryPage } from './CreditHistoryPage';
+import { RedEnvelopeLink } from '../../services/credit/RedEnvelopeLink';
 import { buildRedEnvelopeRouteParam, isRedEnvelopeRouteParam, RedEnvelopeRouteParam } from '../../navigation/AppRoutes';
-import { isLdcCreditRouteParam, LdcCreditRouteParam } from '../../navigation/AppRoutes';
+import { buildLdcCreditRouteParam, isLdcCreditRouteParam, LdcCreditRouteParam } from '../../navigation/AppRoutes';
 import { BookmarksPage } from './BookmarksPage';
 import { DraftsPage } from './DraftsPage';
 import { ActivityListPage } from './ActivityListPage';
@@ -143,6 +145,7 @@ enum RootSheet {
 @Component
 export struct RootTabPage {
   @State private redEnvelopeResumeTick: number = 0;
+  @State private creditHistoryResumeTick: number = 0;
   // 单一 bindSheet:同一组件链多个 bindSheet 只有最后一个生效,会导致登录 sheet 不显示。
   @State private isSheetVisible: boolean = false;
   @State private activeSheet: RootSheet = RootSheet.NONE;
@@ -1429,11 +1432,32 @@ export struct RootTabPage {
       .hideTitleBar(true)
       .onShown(() => { this.redEnvelopeResumeTick++; })
       .backgroundColor($r('app.color.page_bg'))
+    } else if (name === AppRouteName.CREDIT_HISTORY) {
+      NavDestination() {
+        CreditHistoryPage({
+          resumeTick: this.creditHistoryResumeTick,
+          onBack: () => { this.popNavigation(); },
+          onOpenEnvelope: (id: string) => {
+            if (RedEnvelopeLink.isValidId(id)) {
+              this.navPathStack.pushPath(new NavPathInfo(AppRouteName.RED_ENVELOPE, buildRedEnvelopeRouteParam(id)));
+            }
+          },
+          onLogin: () => {
+            this.navPathStack.pushPath(new NavPathInfo(AppRouteName.LDC_CREDIT, buildLdcCreditRouteParam(true)));
+          }
+        })
+      }
+      .hideTitleBar(true)
+      .onShown(() => { this.creditHistoryResumeTick++; })
+      .backgroundColor($r('app.color.page_bg'))
     } else if (name === AppRouteName.LDC_CREDIT && isLdcCreditRouteParam(param)) {
       NavDestination() {
         LdcCreditPage({
           startLogin: (param as LdcCreditRouteParam).startLogin,
           scroller: this.ldcCreditScroller,
+          onOpenHistory: () => {
+            this.navPathStack.pushPath(new NavPathInfo(AppRouteName.CREDIT_HISTORY, undefined));
+          },
           onBack: () => {
             this.popNavigation();
           }
