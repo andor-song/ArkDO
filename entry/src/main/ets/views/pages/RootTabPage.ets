@@ -3,7 +3,7 @@ import { AppConstants, LinuxDoConstants } from '../../common/constants/AppConsta
 import { APP_IS_WIDE_STORAGE_KEY, APP_SPLIT_NAV_BAR_WIDTH_STORAGE_KEY, BreakpointManager,
   SPLIT_NAV_BAR_MAX_WIDTH } from '../../common/utils/BreakpointManager';
 import { ActivityRouteParam, AppRouteName, BadgesRouteParam, BookmarksRouteParam, buildActivityRouteParam, buildBadgesRouteParam, buildBookmarksRouteParam, buildDraftsRouteParam, buildDohSettingsRouteParam, buildMuteSettingsRouteParam, isMuteSettingsRouteParam, MuteSettingsRouteParam, buildFollowingFeedRouteParam, isFollowingFeedRouteParam, FollowingFeedRouteParam, buildStorageSettingsRouteParam, buildPmComposeRouteParam, isPmComposeRouteParam, PmComposeRouteParam, buildPushSettingsRouteParam, buildNetworkSettingsRouteParam, buildDiagnosticsSettingsRouteParam, buildReadingFontSizeSettingsRouteParam,
-  buildTopicListStyleSettingsRouteParam, buildLevelProgressRouteParam, buildNotificationsRouteParam, buildProfileEditRouteParam, buildProfileRouteParam, buildReadTopicsRouteParam, buildSettingsRouteParam, buildForumsRouteParam, buildSitesRouteParam, buildSolvedRouteParam, buildTopicDetailRouteParam, buildTopicDetailDraftRouteParam, buildTopicDetailEditDraftRouteParam, buildUserHistoryRouteParam, buildUserProfileRouteParam, buildWebRouteParam, isActivityRouteParam, isBadgesRouteParam, isBookmarksRouteParam, isDraftsRouteParam, DraftsRouteParam, isProfileEditRouteParam, isSolvedRouteParam, isTopicDetailRouteParam, isUserHistoryRouteParam, isUserProfileRouteParam, isWebRouteParam, LevelProgressRouteParam, ProfileEditRouteParam, SolvedRouteParam, TopicDetailRouteParam, UserHistoryRouteParam, UserProfileRouteParam, WebRouteParam, FollowListRouteParam, buildFollowListRouteParam, isFollowListRouteParam, MessagesRouteParam, buildMessagesRouteParam, isMessagesRouteParam, ChatRouteParam, buildChatRouteParam, isChatRouteParam } from '../../navigation/AppRoutes';
+  buildTopicListStyleSettingsRouteParam, buildLevelProgressRouteParam, buildNotificationsRouteParam, buildProfileEditRouteParam, buildProfileRouteParam, buildReadTopicsRouteParam, buildSettingsRouteParam, buildSolvedRouteParam, buildTopicDetailRouteParam, buildTopicDetailDraftRouteParam, buildTopicDetailEditDraftRouteParam, buildUserHistoryRouteParam, buildUserProfileRouteParam, buildWebRouteParam, isActivityRouteParam, isBadgesRouteParam, isBookmarksRouteParam, isDraftsRouteParam, DraftsRouteParam, isProfileEditRouteParam, isSolvedRouteParam, isTopicDetailRouteParam, isUserHistoryRouteParam, isUserProfileRouteParam, isWebRouteParam, LevelProgressRouteParam, ProfileEditRouteParam, SolvedRouteParam, TopicDetailRouteParam, UserHistoryRouteParam, UserProfileRouteParam, WebRouteParam, FollowListRouteParam, buildFollowListRouteParam, isFollowListRouteParam, MessagesRouteParam, buildMessagesRouteParam, isMessagesRouteParam, ChatRouteParam, buildChatRouteParam, isChatRouteParam } from '../../navigation/AppRoutes';
 import { LinkRouter, LinkTarget, LinkTargetKind } from '../../services/content/LinkRouter';
 import { DownloadService } from '../../services/content/DownloadService';
 import { DownloadEventBus, DownloadResult } from '../../services/content/DownloadEventBus';
@@ -34,8 +34,6 @@ import { isPushRelayConfigured, PushRelayConfig, resolvePushRelayConfig } from '
 import { ArkWebNetworkBridge } from '../../services/network/ArkWebNetworkBridge';
 import { AvatarImageCache } from '../../services/network/AvatarImageCache';
 import { ContentImageCache } from '../../services/network/ContentImageCache';
-import { SiteIconStore } from '../../services/site/SiteIconStore';
-import { image } from '@kit.ImageKit';
 import { DohManager, DohResolveMode } from '../../services/network/DohManager';
 import { NetworkResult, NetworkErrorCode, ChallengeState } from '../../services/network/NetworkTypes';
 import { AppStateEventBus } from '../../services/session/AppStateEventBus';
@@ -71,12 +69,8 @@ import { ReadingFontSizeSettingsPage } from './ReadingFontSizeSettingsPage';
 import { DiagnosticsSettingsPage } from './DiagnosticsSettingsPage';
 import { CurrentSite } from '../../services/site/CurrentSite';
 import { ForumProvider } from '../../services/site/ForumProvider';
-import { ForumsPage } from './ForumsPage';
 import { EmojiCatalogService } from '../../services/content/EmojiCatalogService';
 import { SiteSwitchCoordinator } from '../../services/site/SiteSwitchCoordinator';
-import { ForumDef, ForumPrefs } from '../../services/site/ForumPrefs';
-import { SiteUrl } from '../../services/site/SiteUrl';
-import { SitesPage } from './SitesPage';
 import { LevelProgressPage } from './LevelProgressPage';
 import { ProfileEditPage } from './ProfileEditPage';
 import { LdcCreditPage } from './LdcCreditPage';
@@ -99,12 +93,10 @@ import { QUICK_ACTION_COMPOSE, QUICK_ACTION_NOTIFICATIONS, QUICK_ACTION_SEARCH, 
 import { bumpTick, COMPOSER_OVERLAY_BACK_TICK_KEY, COMPOSER_OVERLAY_VISIBLE_KEY, DRAFTS_COMPOSER_BACK_TICK_KEY,
   DRAFTS_COMPOSER_VISIBLE_KEY, DRAFTS_REFRESH_TICK_KEY, IMAGE_VIEWER_BACK_TICK_KEY, IMAGE_VIEWER_VISIBLE_KEY,
   HOME_COMPOSER_REQUEST_KEY, HOME_COMPOSER_VISIBLE_KEY, PROFILE_DRAFT_COUNT_KEY, PROFILE_PM_BACK_TICK_KEY, PROFILE_PM_VISIBLE_KEY,
-  QUICK_ACTION_KEY, SEARCH_OVERLAY_BACK_TICK_KEY, SEARCH_OVERLAY_VISIBLE_KEY, SETTINGS_DOH_TICK, SITES_TICK,
+  QUICK_ACTION_KEY, SEARCH_OVERLAY_BACK_TICK_KEY, SEARCH_OVERLAY_VISIBLE_KEY, SETTINGS_DOH_TICK,
   CATEGORY_SHEET_VISIBLE_KEY } from '../../common/constants/StorageKeys';
 import { DraftEventBus } from '../../services/draft/DraftEventBus';
 import { WebViewPage } from './WebViewPage';
-import { NexusSitePage } from './NexusSitePage';
-import { NexusSitePolicy } from '../../services/site/nexus/NexusSitePolicy';
 import { showToast as promptToast } from '../../common/utils/Toast';
 import { MATH_HOST_ACTIVE_KEY } from '../../services/content/MathRenderService';
 import { PushCoordinator } from '../../services/push/PushCoordinator';
@@ -798,39 +790,15 @@ export struct RootTabPage {
       // 否则页面转场期间会短暂露出默认 page_bg，浅色下形成白色闪边。
       .backgroundColor($r('app.color.topic_detail_page_bg'))
     } else if (name === AppRouteName.WEB && isWebRouteParam(param)) {
-      if ((param as WebRouteParam).siteId !== undefined &&
-        NexusSitePolicy.useNative((param as WebRouteParam).url, (param as WebRouteParam).native !== false)) {
-          NexusSitePage({
-            url: (param as WebRouteParam).url,
-            pageTitle: (param as WebRouteParam).title ?? 'TangPT',
-            onBack: () => { this.popNavigation(); },
-            onConsumeBack: () => this.consumeViewerBack(),
-            onOpenLink: (url: string) => { this.openWebPage(url); },
-            onOpenImages: (images: ViewerImage[], startIndex: number) => {
-              this.openImageViewer(images, startIndex);
-            },
-            onFaviconReceived: (favicon: image.PixelMap) => {
-              this.cacheSiteFavicon((param as WebRouteParam).siteId, favicon);
-            }
-          })
-      } else {
-        NavDestination() {
-          WebViewPage({
-            url: (param as WebRouteParam).url,
-            pageTitle: (param as WebRouteParam).title ?? '',
-            onBack: () => {
-              this.popNavigation();
-            },
-            // 只有「我的站点」打开的页面才留 favicon(带 siteId);帖子外链的图标直接丢弃。
-            onFaviconReceived: (favicon: image.PixelMap) => {
-              this.cacheSiteFavicon((param as WebRouteParam).siteId, favicon);
-            }
-          })
-        }
-        .hideTitleBar(true)
-        // NavDestination 自身背景默认铺满含状态栏区域;统一为 page_bg。
-        .backgroundColor($r('app.color.page_bg'))
+      NavDestination() {
+        WebViewPage({
+          url: (param as WebRouteParam).url,
+          pageTitle: (param as WebRouteParam).title ?? '',
+          onBack: () => { this.popNavigation(); }
+        })
       }
+      .hideTitleBar(true)
+      .backgroundColor($r('app.color.page_bg'))
     } else if (name === AppRouteName.NOTIFICATIONS) {
       NavDestination() {
         NotificationPage({
@@ -982,9 +950,6 @@ export struct RootTabPage {
             // 标题留空:详情页拉到帖子后自会填真实标题,不必在此硬编码一份易过期的副本。
             this.openTopicDetailById(LinuxDoConstants.FEEDBACK_TOPIC_ID);
           },
-          onOpenForums: () => {
-            this.navPathStack.pushPath(new NavPathInfo(AppRouteName.FORUMS, buildForumsRouteParam('settings')));
-          },
           onOpenPush: () => {
             this.navPathStack.pushPath(new NavPathInfo(AppRouteName.PUSH_SETTINGS, buildPushSettingsRouteParam('settings')));
           },
@@ -1013,11 +978,7 @@ export struct RootTabPage {
           onOpenDiagnostics: () => {
             this.navPathStack.pushPath(new NavPathInfo(AppRouteName.DIAGNOSTICS_SETTINGS, buildDiagnosticsSettingsRouteParam('settings')));
           },
-          // 与抽屉那条入口进的是同一个页面,只是来源标成 settings。
-          // 站点页里的「在侧边栏显示入口」开关能把抽屉那条藏掉,所以这条路必须存在。
-          onOpenSites: () => {
-            this.navPathStack.pushPath(new NavPathInfo(AppRouteName.SITES, buildSitesRouteParam('settings')));
-          }
+
         })
       }
       .hideTitleBar(true)
@@ -1157,35 +1118,6 @@ export struct RootTabPage {
         PrivateMessageComposePage({
           bridge: this.bridge,
           initialRecipient: (param as PmComposeRouteParam).recipient,
-          onBack: () => {
-            this.popNavigation();
-          }
-        })
-      }
-      .hideTitleBar(true)
-      .backgroundColor($r('app.color.page_bg'))
-    } else if (name === AppRouteName.SITES) {
-      NavDestination() {
-        SitesPage({
-          onBack: () => {
-            this.popNavigation();
-          },
-          onOpenSite: (url: string, title: string, siteId: string) => {
-            this.openWebPage(url, title, siteId);
-          }
-        })
-      }
-      .hideTitleBar(true)
-      // 从站点的 WEB 页 pop 回来时本页重新可见,自增计数让站点页重读——favicon 此刻可能刚落盘。
-      .onShown(() => {
-        bumpTick(SITES_TICK);
-      })
-      // NavDestination 自身背景默认铺满含状态栏区域;统一为 page_bg,让各二级页顶部状态栏
-      // 与页内头部/导航栏同色(否则暗色下露出默认浅底,与内容不一致)。
-      .backgroundColor($r('app.color.page_bg'))
-    } else if (name === AppRouteName.FORUMS) {
-      NavDestination() {
-        ForumsPage({
           onBack: () => {
             this.popNavigation();
           }
@@ -1618,12 +1550,7 @@ export struct RootTabPage {
       onOpenTopicAtPost: (topic: Topic, postNumber: number) => {
         this.selectTopicFromMaster(topic.id, topic.slug, topic.title, postNumber);
       },
-      onOpenSites: () => {
-        this.navPathStack.pushPath(new NavPathInfo(AppRouteName.SITES, buildSitesRouteParam('drawer')));
-      },
-      onOpenSite: (url: string, title: string, siteId: string) => {
-        this.openWebPage(url, title, siteId);
-      }
+
     })
     .width('100%')
     .height('100%')
@@ -1750,42 +1677,13 @@ export struct RootTabPage {
     this.openWebPage(target.url);
   }
 
-  /**
-   * 跨论坛的推送:先切到通知所属的论坛,再跳。
-   *
-   * 不切的话,route.url 带的是 A 站的 topicId,而全 app 的接口地址指向 B 站 —— 要么打开
-   * 一篇完全无关的帖子,要么 404。此前的行为是 resolveDiscoursePushUrl 直接把跨站地址判空、
-   * route 作废,表现成「点通知毫无反应」:安全但等于功能缺失。
-   *
-   * 只切**用户自己添加过**的论坛。通知里声明的 host 不在列表里就不动 —— 那意味着用户已经
-   * 把这个论坛删了(或订阅是别的设备留下的),擅自替他加回来不合适。
-   *
-   * 切站是异步的(要重建宿主 webview、清导航栈),所以这里不当场跳:把 route 留在 pending,
-   * 切完之后由既有的「宿主就绪 → 消费 pending」那条通路接手。返回 true 表示已交给切站流程。
-   */
+  // 旧订阅可能仍投递其他论坛通知；拒绝它们，不能把同 ID 帖子误开成主站内容。
   private redirectPushRouteToItsForum(route: PushNotificationRoute): boolean {
-    const host: string = route.siteHost;
-    if (host.length === 0 || host === AppConstants.HOST) {
+    if (route.siteHost === 'linux.do') {
       return false;
     }
-    const context: common.Context = this.hostContext();
-    const forums: ForumDef[] = ForumPrefs.getForums(context);
-    let target: ForumDef | undefined = undefined;
-    for (let index: number = 0; index < forums.length; index++) {
-      if (SiteUrl.hostOf(forums[index].baseUrl) === host) {
-        target = forums[index];
-        break;
-      }
-    }
-    if (!target) {
-      Log.i(`${LOG_TAG} push route dropped: forum not in list host=${host}`);
-      PushNotificationNavigationEventBus.clearPending(route.id);
-      this.showToast(`通知来自 ${host}，该论坛已不在列表中`);
-      return true;
-    }
-    Log.i(`${LOG_TAG} push route needs forum switch ${AppConstants.HOST} → ${host}`);
-    // 不 clearPending:切站后要靠它把这次跳转接上。
-    CurrentSite.switchTo(context, target);
+    PushNotificationNavigationEventBus.clearPending(route.id);
+    this.showToast('已忽略非 Linux.DO 的旧通知');
     return true;
   }
 
@@ -1854,12 +1752,12 @@ export struct RootTabPage {
     promptToast(this.getUIContext(), message);
   }
 
-  private openWebPage(url: string, title?: string, siteId?: string, native?: boolean): void {
+  private openWebPage(url: string, title?: string): void {
     if (!url || url.length === 0) {
       return;
     }
     Log.i(`${LOG_TAG} open web page host=${url.replace(/^https?:\/\/([^\/?#]+).*$/i, '$1')}`);
-    this.navPathStack.pushPath(new NavPathInfo(AppRouteName.WEB, buildWebRouteParam(url, title, siteId, native)));
+    this.navPathStack.pushPath(new NavPathInfo(AppRouteName.WEB, buildWebRouteParam(url, title)));
   }
 
   // 打开原生聊天页(直聊频道)。channelId 为 /chat/api/me/channels 的直聊频道 id。
@@ -1878,16 +1776,6 @@ export struct RootTabPage {
   // 当前登录者(用于聊天页渲染「自己/对方」气泡)。未登录时回 undefined(聊天页按匿名处理)。
   private chatCurrentUser(): User | undefined {
     return this.currentUser ?? undefined;
-  }
-
-  // 缓存站点 favicon:仅对「我的站点」打开的页面(带 siteId)落盘,其余一律丢弃。
-  // 引擎每次加载都会回调,故站点换 logo 后下次打开即自动更新。失败只记日志——图标是锦上添花,
-  // 拿不到就回退默认图标,不该打扰用户。
-  private cacheSiteFavicon(siteId: string | undefined, favicon: image.PixelMap): void {
-    if (!siteId || siteId.length === 0) {
-      return;
-    }
-    SiteIconStore.save(this.hostContext(), siteId, favicon);
   }
 
   private popNavigation(): void {

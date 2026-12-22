@@ -21,7 +21,6 @@ import {
   requiresHdsComponentSafeArea,
   requiresHdsLayoutSafeAreaAvoidance
 } from '../../common/ui/ImmersiveLightMaterial';
-import { ACTIVE_FORUM_NAME_KEY } from '../../common/constants/StorageKeys';
 import { AppConstants } from '../../common/constants/AppConstants';
 import { SiteCapabilities } from '../../services/site/SiteCapabilities';
 import { RealtimeTopicsPrefs, REALTIME_TOPICS_ENABLED_STORAGE_KEY } from '../../services/realtime/RealtimeTopicsPrefs';
@@ -88,9 +87,6 @@ export struct SettingsPage {
   @StorageProp(LOTTERY_TIP_ENABLED_STORAGE_KEY) private lotteryTipEnabled: boolean = true;
   @StorageProp(SMART_REACH_STATUS_STORAGE_KEY) private smartReachStatus: SmartReachStatus = 'disabled';
   @State private smartReachEnabled: boolean = false;
-  // 当前论坛名:绑 AppStorage 镜像而非直接读 CurrentSite.displayName —— 后者是普通静态
-  // getter,改名/切站后 ArkUI 不知道要重绘,副标题会一直停在旧值(要退回首页再进才更新)。
-  @StorageProp(ACTIVE_FORUM_NAME_KEY) private activeForumName: string = '';
   @State private appVersion: string = '';
   private scroller: Scroller = new Scroller();
   private disclaimerDialogController: CustomDialogController = new CustomDialogController({
@@ -113,11 +109,6 @@ export struct SettingsPage {
   aboutToAppear(): void {
     this.readAppVersion();
     this.smartReachEnabled = HoldingHandManager.isEnabled();
-  }
-
-  // 镜像尚未写入的那一帧兜底成 App 名,不留空副标题。
-  private activeForumLabel(): string {
-    return this.activeForumName.length > 0 ? this.activeForumName : AppConstants.APP_NAME;
   }
 
   // ==================== 原实验性功能页并入的 6 个开关 ====================
@@ -422,8 +413,6 @@ export struct SettingsPage {
           this.SettingCell($r('sys.symbol.textformat'), '阅读字号', '', () => this.onOpenReadingFontSize())
         }.cardStyle()
         Column() {
-          this.ForumCell()
-          this.HairlineInset()
           this.SettingCell($r('sys.symbol.wifi'), '网络与连接', '', () => this.onOpenNetwork())
           this.HairlineInset()
           this.SettingCell($r('sys.symbol.doc_text'), '存储与缓存', '', () => this.onOpenStorage())
@@ -454,9 +443,6 @@ export struct SettingsPage {
 
       // 卡片:分类入口。繁重/低频配置各自收进子页。
       Column() {
-        // 论坛切换排在最前:它决定了整个 App 在看哪个站,是这一组里唯一会改变内容来源的项。
-        this.ForumCell()
-        this.HairlineInset()
         this.SettingCell($r('sys.symbol.bell'), '通知', '', () => {
           this.onOpenPush();
         })
@@ -472,16 +458,7 @@ export struct SettingsPage {
         this.SettingCell($r('sys.symbol.doc_text'), '存储与缓存', '', () => {
           this.onOpenStorage();
         })
-        this.HairlineInset()
-        // 站点管理的「正门」。抽屉里那行「我的站点」只是快捷方式,而它自己可以被开关藏起来——
-        // 唯一入口能把自己藏掉是设计缺陷,所以这里必须有一条不受那个开关影响的路。
-        // 整组仅在 linux.do 下露出:这功能靠复用主站 OAuth 免登录进生态站点,换站后无从谈起。
-        if (SiteCapabilities.ecosystemSites) {
-          this.HairlineInset()
-          this.SettingCell($r('sys.symbol.house'), '我的站点', '', () => {
-            this.onOpenSites();
-          })
-        }
+
       }
       .cardStyle()
 
@@ -515,41 +492,6 @@ export struct SettingsPage {
         .height(40)
     }
     .width('100%')
-  }
-
-  /**
-   * 论坛入口。副标题是当前论坛名,会随改名/切站变化。
-   *
-   * 刻意不走 SettingCell:那是个 @Builder,`value` 按值传参 —— ArkUI 里按值传进
-   * @Builder 的参数变化**不会触发内部重绘**(要按引用 $$ 才行),副标题会一直停在旧值。
-   * 走 SettingCell 传值的只有版本号那类永不变化的东西,所以一直没暴露这个问题。
-   * 同页的「外观」也是为此单独建了 AppearanceCell —— 这里照同一套写法。
-   */
-  @Builder
-  private ForumCell() {
-    Row() {
-      SymbolGlyph($r('sys.symbol.forum'))
-        .fontSize(20)
-        .fontColor([$r('app.color.text_secondary')])
-      Text('论坛')
-        .fontSize(15)
-        .fontColor($r('app.color.text_primary'))
-        .layoutWeight(1)
-        .margin({ left: 14 })
-      Text(this.activeForumLabel())
-        .fontSize(13)
-        .fontColor($r('app.color.text_faint'))
-        .maxLines(1)
-        .textOverflow({ overflow: TextOverflow.Ellipsis })
-        .constraintSize({ maxWidth: '45%' })
-        .margin({ right: 6 })
-      this.ChevronIcon()
-    }
-    .width('100%')
-    .padding({ left: CARD_PADDING, right: CARD_PADDING, top: 14, bottom: 14 })
-    .onClick(() => {
-      this.onOpenForums();
-    })
   }
 
   @Builder

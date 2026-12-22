@@ -39,7 +39,6 @@ import {
   topicListPrimaryTitle,
   TopicListQuery
 } from '../../services/topic/TopicListQuery';
-import { SiteDef, SitePrefs } from '../../services/site/SitePrefs';
 import { CategoryDrawer } from '../components/CategoryDrawer';
 import { HomeFab } from '../components/HomeFab';
 import {
@@ -191,9 +190,6 @@ export struct HomePage {
   // 面板里正在编辑的那份草稿。放在本页而非面板内部:面板内容随开合挂载/卸载,状态留在里面会被一起丢掉
   // (与 drawerExpandedIds 同理)。开面板时从 listQuery 拷一份,点「查看结果」才提交回 listQuery。
   @State private draftQuery: TopicListQuery = createDefaultTopicListQuery();
-  // 面板「我的站点」区:入口开关 + 要展示的站点(打开面板时刷新)。
-  @State private sitesEntryEnabled: boolean = true;
-  @State private drawerSites: SiteDef[] = [];
   private unsubscribeMessageBus?: () => void = undefined;
   private categoryIndex: CategoryIndex = new CategoryIndex();
   // 帖子列表的 Scroller:回顶按钮要用它跳回顶部,滚动阈值判定也靠它读当前偏移。
@@ -286,10 +282,6 @@ export struct HomePage {
   onOpenTopicById: (topicId: number, postNumber?: number) => void = () => {};
   // 点未读徽标:带目标楼号打开详情,直接定位到第一条未读楼。
   onOpenTopicAtPost: (topic: Topic, postNumber: number) => void = () => {};
-  // 面板「我的站点」标题行:打开站点管理页。
-  onOpenSites: () => void = () => {};
-  // 面板站点行:打开该站点(走通用 WebView 页)。siteId 用于缓存该站 favicon。
-  onOpenSite: (url: string, title: string, siteId: string) => void = () => {};
   private handledSessionVersion: number = SessionEventBus.getCurrentVersion();
   // 列表行长按菜单的三个动作(复制链接 / 分享 / 标为已读)。动作本体是三个列表共用的一个类,
   // 这里只把本页的依赖接进去。全部走闭包惰性取:this.bridge 与 UIContext 在字段初始化时还不可用。
@@ -348,7 +340,6 @@ export struct HomePage {
         this.handleMessageBusEvent(event);
       });
     }
-    this.refreshDrawerPrefs();
     this.syncSessionVersion();
     if (this.isArkWebReady && this.topics.length === 0) {
       this.loadSiteMetadataIfNeeded();
@@ -593,8 +584,6 @@ export struct HomePage {
               // 没登录或没在网页版配置过就是空数组,面板自行退回原来的热门标签。
               myTags: this.sidebarTags,
               myCategoryIds: this.sidebarCategoryIds,
-              sitesEntryEnabled: this.sitesEntryEnabled,
-              sites: this.drawerSites,
               // 草稿与生效值都提到本页持有:面板内容按需卸载后,编辑中的选择不能跟着一起丢。
               draft: this.draftQuery,
               applied: this.listQuery,
@@ -622,14 +611,7 @@ export struct HomePage {
               onOpenFollowingFeed: () => {
                 this.onOpenFollowingFeed();
               },
-              onOpenSites: () => {
-                this.closeCategorySheet();
-                this.onOpenSites();
-              },
-              onOpenSite: (url: string, title: string, siteId: string) => {
-                this.closeCategorySheet();
-                this.onOpenSite(url, title, siteId);
-              }
+
             })
           }
         }
@@ -1120,7 +1102,6 @@ export struct HomePage {
   // 面板登场前的准备:重读配置 + 草稿对齐当前条件 + 同步展开态 + 挂载内容。点汉堡与「分类」tab 共用。
   // 内容此刻还在屏幕下沿外(drawerProgress 仍为 0),挂载过程看不见。
   private prepareDrawerContent(): void {
-    this.refreshDrawerPrefs();
     // 每次开面板都从生效条件重新拷一份草稿:上次没点确认就滑走的那些改动就此丢弃(等同「取消」)。
     this.draftQuery = cloneTopicListQuery(this.listQuery);
     this.syncDrawerAutoExpand();
@@ -1164,10 +1145,7 @@ export struct HomePage {
 
   // 面板配置统一重读:站点入口开关 + 要展示的站点。
   // 子页改完 pop 回来不会重建本页,靠每次开面板重读 preferences 拿最新值(无需 AppStorage tick)。
-  private refreshDrawerPrefs(): void {
-    this.sitesEntryEnabled = SitePrefs.isEntryEnabled(this.hostContext());
-    this.drawerSites = SitePrefs.drawerSites(this.hostContext());
-  }
+
 
   // 面板开合动画:在 animateTo 里把 drawerProgress 推到 0/1,面板上下位移、遮罩浓淡都跟着走;
   // showSideBar 同步翻转,供遮罩点击、主体手势闸判定「面板是否已展开」。

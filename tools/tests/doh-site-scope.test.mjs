@@ -50,22 +50,26 @@ function fixture(selected = 'linux', persisted = new Map()) {
   load('services/network/DohManager.ets', ['DohManager', 'DohResolveMode']);
   load('services/site/SiteSwitchCoordinator.ets', ['SiteSwitchCoordinator']);
   context.CurrentSite.init(device);
-  return { ...context, context, device, persisted, calls, errors, events, engine: () => engine };
+  return { ...context, context, device, persisted, calls, errors, events, engine: () => engine,
+    // Explicitly simulate old in-flight site snapshots to retain defensive DNS
+    // scope tests. Production CurrentSite.switchTo no longer allows these.
+    legacyActivate: forum => { context.CurrentSite.apply(forum); context.CurrentSite.epochValue++;
+      context.CurrentSite.notify(); } };
 }
 
-test('cold start scopes the built-in forum resolver before the first Web request without rewriting preferences', () => {
+test('cold start migrates every saved active forum before applying the Linux resolver before the first Web request without rewriting preferences', () => {
   for (const selected of ['linux', 'tang', 'discuz', 'meta']) {
     const f = fixture(selected);
     f.DohManager.init(f.device);
-    assert.equal(f.engine().mode, selected === 'linux' ? 2 : 0, selected);
-    if (selected === 'linux') assert.equal(f.engine().url, edge);
+    assert.equal(f.engine().mode, 2, selected);
+    assert.equal(f.engine().url, edge);
     assert.equal(f.persisted.get('doh_active_id'), 'builtin-edge');
     assert.equal(f.persisted.get('doh_enabled'), true);
     assert.equal(f.persisted.get('doh_mode'), 'secure_only');
     assert.equal(f.errors.length, 0);
     const restarted = fixture(selected, f.persisted);
     restarted.DohManager.init(restarted.device);
-    assert.equal(restarted.engine().mode, selected === 'linux' ? 2 : 0);
+    assert.equal(restarted.engine().mode, 2);
   }
 });
 
@@ -85,13 +89,13 @@ test('turning DoH off revokes a live secure-only configuration using an SDK-vali
   assert.equal(f.engine().mode, 2);
 });
 
-test('switching across providers restores the proper DNS mode before host reload and preserves the L preference', () => {
+test('legacy snapshots across providers restores the proper DNS mode before host reload and preserves the L preference', () => {
   const f = fixture(); f.DohManager.init(f.device);
   const bridge = { reloadHost() { f.events.push(`reload-${f.engine().mode}`); return true; } };
   f.CurrentSite.subscribe(() => f.SiteSwitchCoordinator.afterSwitch(f.device, bridge));
   for (const selected of ['tang', 'discuz', 'meta', 'linux']) {
     f.events.length = 0;
-    f.CurrentSite.switchTo(f.device, allForums.find(forum => forum.id === selected));
+    f.legacyActivate( allForums.find(forum => forum.id === selected));
     assert.equal(f.engine().mode, selected === 'linux' ? 2 : 0);
     assert.equal(f.persisted.get('doh_active_id'), 'builtin-edge');
     assert.equal(f.persisted.get('doh_mode'), 'secure_only');
@@ -104,19 +108,19 @@ test('transient challenge restore uses the current site and never leaks the prev
   f.DohManager.applyTransientMode(f.device, f.DohResolveMode.AUTO);
   assert.equal(f.engine().mode, 1);
   assert.equal(f.persisted.get('doh_mode'), 'secure_only');
-  f.CurrentSite.switchTo(f.device, allForums[1]);
+  f.legacyActivate( allForums[1]);
   f.DohManager.applyActive(f.device);
   assert.equal(f.engine().mode, 0);
   f.DohManager.applyTransientMode(f.device, f.DohResolveMode.SECURE_ONLY);
   assert.equal(f.engine().mode, 0);
-  f.CurrentSite.switchTo(f.device, allForums[0]);
+  f.legacyActivate( allForums[0]);
   f.DohManager.applyActive(f.device);
   assert.deepEqual(f.engine(), { mode: 2, url: edge });
 });
 
 test('public presets and custom resolvers honor user modes on every provider', () => {
   for (const selected of ['linux', 'tang', 'discuz', 'meta']) {
-    const f = fixture(selected); f.DohManager.init(f.device);
+    const f = fixture(selected); f.legacyActivate(allForums.find(item => item.id === selected)); f.DohManager.init(f.device);
     for (const id of ['builtin-ali', 'builtin-360', 'builtin-dnspod']) {
       f.DohManager.setActive(f.device, id);
       assert.equal(f.engine().mode, 2);
@@ -137,13 +141,13 @@ test('public presets and custom resolvers honor user modes on every provider', (
 });
 
 test('legacy built-in fallback is scoped but user-owned copies are not silently replaced', () => {
-  const f = fixture('discuz'); f.DohManager.init(f.device);
+  const f = fixture('discuz'); f.legacyActivate(allForums[2]); f.DohManager.init(f.device);
   f.DohManager.setActive(f.device, 'builtin-default');
   assert.equal(f.engine().mode, 0);
-  f.CurrentSite.switchTo(f.device, allForums[0]);
+  f.legacyActivate( allForums[0]);
   f.DohManager.applyActive(f.device);
   assert.deepEqual(f.engine(), { mode: 2, url: fallback });
-  f.CurrentSite.switchTo(f.device, allForums[1]);
+  f.legacyActivate( allForums[1]);
   const custom = f.DohManager.addServer(f.device, '自定义', edge);
   f.DohManager.setActive(f.device, custom.id);
   assert.deepEqual(f.engine(), { mode: 2, url: edge });
@@ -152,20 +156,20 @@ test('legacy built-in fallback is scoped but user-owned copies are not silently 
   assert.equal(f.persisted.get('doh_active_id'), 'builtin-edge');
 });
 
-test('selecting a first forum and rebuilding the native root applies the new site before child Web creation', () => {
-  const f = fixture('', new Map([['native_forums', '[]']])); f.DohManager.init(f.device);
+test('legacy adapter lifecycle applies the new site before child Web creation', () => {
+  const f = fixture('', new Map([['native_forums', '[]']])); f.legacyActivate(undefined); f.DohManager.init(f.device);
   assert.equal(f.engine().mode, 0);
   const rootSource = source('views/pages/SiteForumRoot.ets');
   const lifecycle = rootSource.slice(rootSource.indexOf('  aboutToAppear()'), rootSource.indexOf('  build()'));
   const Page = vm.runInContext(stripTypeScriptTypes(`class NativeRoot { ${lifecycle} }; NativeRoot`, { mode: 'transform' }), f.context);
   const page = Object.assign(new Page(), { getUIContext: () => ({ getHostContext: () => f.device }), onBackReady() {}, closeViewer() {} });
-  f.CurrentSite.switchTo(f.device, allForums[1]);
+  f.legacyActivate( allForums[1]);
   page.aboutToAppear();
   assert.equal(f.engine().mode, 0);
-  f.CurrentSite.switchTo(f.device, allForums[0]);
+  f.legacyActivate( allForums[0]);
   assert.equal(f.engine().mode, 2);
   page.aboutToDisappear();
-  f.CurrentSite.switchTo(f.device, allForums[2]);
+  f.legacyActivate( allForums[2]);
   page.aboutToAppear();
   assert.equal(f.engine().mode, 0);
   page.aboutToDisappear();

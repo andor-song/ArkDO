@@ -90,7 +90,11 @@ function fixture(persisted = new Map()) {
   });
   return { ...context, context, device, storage, persisted, events, page, bridge,
     loggedIn: () => login,
-    add: (name, address) => context.ForumPrefs.addForum(device, name, address) };
+    add: (name, address) => context.ForumPrefs.addForum(device, name, address),
+    // Test-only injection of an in-flight pre-migration snapshot. The release
+    // switchTo API rejects these sites; retain the old-response safety checks.
+    legacyActivate: forum => { context.CurrentSite.apply(forum); context.CurrentSite.epochValue++;
+      context.CurrentSite.notify(); } };
 }
 
 test('known site links select their native provider and normalize to the canonical root', () => {
@@ -150,7 +154,7 @@ test('adding alternate known-site URLs deduplicates by canonical host and uses t
   assert.equal(f.ForumPrefs.getForums(f.device).length, 2);
 });
 
-test('legacy saved content URLs are normalized before selecting a root on cold start', () => {
+test('legacy saved content URLs remain stored while cold start selects Linux.DO', () => {
   const persisted = new Map([
     ['native_forums', JSON.stringify([
       { id: 'legacy-tang', name: '不可躺', baseUrl: 'https://tangpt.top/ok.php?type=confirmed' },
@@ -159,41 +163,37 @@ test('legacy saved content URLs are normalized before selecting a root on cold s
   ]);
   const f = fixture(persisted);
   f.CurrentSite.init(f.device);
-  assert.equal(f.CurrentSite.baseUrl, 'https://www.52pojie.cn');
-  assert.equal(f.storage.get('activeUrl'), 'https://www.52pojie.cn');
-  assert.equal(f.storage.get('activeName'), '吾爱破解');
-  assert.equal(f.AppConstants.BASE_URL, 'https://www.52pojie.cn');
+  assert.equal(f.CurrentSite.baseUrl, 'https://linux.do');
+  assert.equal(f.storage.get('activeUrl'), 'https://linux.do');
+  assert.equal(f.storage.get('activeName'), 'Linux.DO');
+  assert.equal(f.AppConstants.BASE_URL, 'https://linux.do');
   assert.equal(f.ForumPrefs.getForums(f.device)[0].baseUrl, 'https://www.tangpt.top');
+  assert.equal(f.ForumPrefs.getForums(f.device)[1].id, 'legacy-discuz');
 });
 
-test('switching Linux.DO to TangPT to Discuz and back invalidates old responses and survives restart', () => {
+test('release switch API rejects saved alternate forums without invalidation or restart drift', () => {
   const f = fixture();
   const linux = f.add('Linux.DO', 'https://linux.do');
-  const tang = f.add('不可躺', 'tangpt.top');
-  const discuz = f.add('吾爱破解', '52pojie.cn');
+  const alternatives = [f.add('不可躺', 'tangpt.top'), f.add('吾爱破解', '52pojie.cn'),
+    f.add('Meta', 'meta.discourse.org')];
   f.CurrentSite.init(f.device);
-  const seen = [];
-  f.CurrentSite.subscribe(() => seen.push([f.CurrentSite.baseUrl, f.storage.get('activeUrl'), f.CurrentSite.epoch]));
-  for (const selected of [tang, discuz, linux]) {
-    const before = f.CurrentSite.epoch;
-    assert.equal(f.CurrentSite.switchTo(f.device, selected), true);
-    assert.equal(f.CurrentSite.isCurrentEpoch(before), false);
-    assert.equal(f.ForumPrefs.getActiveId(f.device), selected.id);
-    assert.equal(f.CurrentSite.baseUrl, selected.baseUrl);
+  const before = f.CurrentSite.epoch;
+  let notifications = 0;
+  f.CurrentSite.subscribe(() => notifications++);
+  for (const selected of alternatives) {
+    assert.equal(f.CurrentSite.switchTo(f.device, selected), false);
+    assert.equal(f.CurrentSite.isCurrentEpoch(before), true);
+    assert.equal(f.ForumPrefs.getActiveId(f.device), linux.id);
     const restarted = fixture(f.persisted);
     restarted.CurrentSite.init(restarted.device);
-    assert.equal(restarted.CurrentSite.forum.id, selected.id);
-    assert.equal(restarted.ForumProvider.kind(restarted.storage.get('activeUrl')), f.ForumProvider.kind(selected.baseUrl));
+    assert.equal(restarted.CurrentSite.forum.id, linux.id);
+    assert.equal(restarted.CurrentSite.baseUrl, 'https://linux.do');
   }
-  assert.deepEqual(seen.map(([live, mirror]) => live === mirror), [true, true, true]);
-  assert.equal(f.CurrentSite.isLinuxDo, true);
-  const before = f.CurrentSite.epoch;
   assert.equal(f.CurrentSite.switchTo(f.device, linux), false);
-  assert.equal(f.CurrentSite.epoch, before);
-  assert.equal(seen.length, 3);
+  assert.equal(notifications, 0);
 });
 
-test('renaming an active site updates its title without resetting the reader; changing its provider invalidates it', () => {
+test('editing a retained inactive forum cannot change the release title or provider', () => {
   const f = fixture();
   const tang = f.add('TangPT', 'tangpt.top');
   f.CurrentSite.init(f.device);
@@ -202,15 +202,12 @@ test('renaming an active site updates its title without resetting the reader; ch
   f.CurrentSite.subscribe(() => notifications++);
   assert.equal(f.ForumPrefs.updateForum(f.device, tang.id, '不可躺', 'www.tangpt.top/').ok, true);
   f.CurrentSite.refreshActive(f.device);
-  assert.equal(f.storage.get('activeName'), '不可躺');
-  assert.equal(f.CurrentSite.epoch, before);
-  assert.equal(notifications, 0);
   assert.equal(f.ForumPrefs.updateForum(f.device, tang.id, '', 'www.52pojie.cn/thread-42-1-1.html').ok, true);
   f.CurrentSite.refreshActive(f.device);
-  assert.equal(f.CurrentSite.displayName, '吾爱破解');
-  assert.equal(f.CurrentSite.baseUrl, 'https://www.52pojie.cn');
-  assert.equal(f.CurrentSite.isCurrentEpoch(before), false);
-  assert.equal(notifications, 1);
+  assert.equal(f.CurrentSite.displayName, 'Linux.DO');
+  assert.equal(f.CurrentSite.baseUrl, 'https://linux.do');
+  assert.equal(f.CurrentSite.epoch, before);
+  assert.equal(notifications, 0);
 });
 
 test('editing to an existing canonical host cannot replace another saved forum', () => {
@@ -222,37 +219,27 @@ test('editing to an existing canonical host cannot replace another saved forum',
   assert.deepEqual(plain(f.ForumPrefs.getForums(f.device)), before);
 });
 
-test('deleting the active native forum selects a remaining forum and deleting the last returns to onboarding', () => {
+test('deleting Linux.DO recreates only its entry and never activates a retained forum', () => {
   const f = fixture();
   const linux = f.add('Linux.DO', 'linux.do');
   const tang = f.add('不可躺', 'tangpt.top');
-  const discuz = f.add('吾爱破解', '52pojie.cn');
   f.CurrentSite.init(f.device);
-  f.CurrentSite.switchTo(f.device, tang);
-  const beforeInactiveRemoval = f.CurrentSite.epoch;
-  f.ForumPrefs.removeForum(f.device, discuz.id);
-  f.CurrentSite.reconcile(f.device);
-  assert.equal(f.CurrentSite.forum.id, tang.id);
-  assert.equal(f.CurrentSite.epoch, beforeInactiveRemoval);
-  f.ForumPrefs.removeForum(f.device, tang.id);
-  f.CurrentSite.reconcile(f.device);
-  assert.equal(f.CurrentSite.forum.id, linux.id);
-  assert.equal(f.storage.get('activeUrl'), 'https://linux.do');
   f.ForumPrefs.removeForum(f.device, linux.id);
   f.CurrentSite.reconcile(f.device);
-  assert.equal(f.CurrentSite.isConfigured, false);
-  assert.equal(f.storage.get('activeUrl'), '');
-  assert.equal(f.ForumPrefs.getActiveId(f.device), '');
+  assert.equal(f.CurrentSite.baseUrl, 'https://linux.do');
+  assert.notEqual(f.CurrentSite.forum.id, linux.id);
+  assert.equal(f.ForumPrefs.getForums(f.device).some(item => item.id === tang.id), true);
+  assert.equal(f.ForumPrefs.getActiveId(f.device), f.CurrentSite.forum.id);
 });
 
 for (const [name, address] of [['不可躺', 'tangpt.top'], ['吾爱破解', '52pojie.cn']]) {
-  test(`leaving the Discourse root for ${name} stops polling without reloading its host or broadcasting a Discourse session`, () => {
+  test(`a legacy snapshot leaving the Discourse root for ${name} stops polling without reloading its host or broadcasting a Discourse session`, () => {
     const f = fixture();
     f.add('Linux.DO', 'linux.do');
     const target = f.add(name, address);
     f.CurrentSite.init(f.device);
     f.CurrentSite.subscribe(() => f.page.handleSiteChanged());
-    f.CurrentSite.switchTo(f.device, target);
+    f.legacyActivate(target);
     assert.equal(f.events.includes('reload-host'), false);
     assert.equal(f.events.includes('session-changed'), false);
     assert.equal(f.events.includes('load-identity'), false);
@@ -266,13 +253,13 @@ for (const [name, address] of [['不可躺', 'tangpt.top'], ['吾爱破解', '52
   });
 }
 
-test('a normal Discourse switch still clears old data before reload and requests its own session', () => {
+test('a legacy Discourse snapshot still clears old data before reload and requests its own session', () => {
   const f = fixture();
   f.add('Linux.DO', 'linux.do');
   const target = f.add('Meta', 'meta.discourse.org');
   f.CurrentSite.init(f.device);
   f.CurrentSite.subscribe(() => f.page.handleSiteChanged());
-  f.CurrentSite.switchTo(f.device, target);
+  f.legacyActivate(target);
   assert.equal(f.events.filter(event => event === 'reload-host').length, 1);
   assert.equal(f.events.filter(event => event === 'session-changed').length, 1);
   assert.ok(f.events.indexOf('clear-navigation') < f.events.indexOf('reload-host'));
@@ -283,13 +270,12 @@ test('a normal Discourse switch still clears old data before reload and requests
   assert.equal(f.page.currentUser.site, target.baseUrl);
 });
 
-test('clearing the last forum stops the outgoing host without issuing requests to an empty base', () => {
+test('a legacy unconfigured snapshot stops the outgoing host without issuing requests to an empty base', () => {
   const f = fixture();
   const linux = f.add('Linux.DO', 'linux.do');
   f.CurrentSite.init(f.device);
   f.CurrentSite.subscribe(() => f.page.handleSiteChanged());
-  f.ForumPrefs.removeForum(f.device, linux.id);
-  f.CurrentSite.reconcile(f.device);
+  f.legacyActivate(undefined);
   assert.equal(f.events.includes('reload-host'), false);
   assert.equal(f.events.includes('session-changed'), false);
   assert.equal(f.events.includes('stop-notifications'), true);
@@ -305,7 +291,7 @@ test('a host-ready callback awaiting cookie restore cannot start a session or em
   f.page.restoreAuthCookies = () => new Promise(resolve => { releaseRestore = resolve; });
   f.page.checkCurrentUser = () => f.events.push('probe-session');
   const pending = f.page.handleArkWebReady();
-  f.CurrentSite.switchTo(f.device, target);
+  f.legacyActivate(target);
   releaseRestore();
   await pending;
   assert.equal(f.events.includes('probe-session'), false);
@@ -347,6 +333,8 @@ for (const state of ['unmounted', 'tangpt', 'discuz', 'unconfigured']) {
       f.add('', state === 'tangpt' ? 'tangpt.top' : state === 'discuz' ? '52pojie.cn' : 'linux.do');
     }
     f.CurrentSite.init(f.device);
+    if (state !== 'unmounted') f.legacyActivate(state === 'unconfigured' ? undefined :
+      f.ForumPrefs.getForums(f.device).find(item => f.ForumProvider.kind(item.baseUrl) === state));
     f.page.activeRoot = state !== 'unmounted';
     f.page.isArkWebReady = true;
     f.context.AuthService = class {

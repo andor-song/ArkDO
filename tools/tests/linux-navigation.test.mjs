@@ -114,15 +114,15 @@ for (const [flag, tick] of [
   });
 }
 
-test('category state cannot intercept another forum or the onboarding root', () => {
-  const s = fixture(); s.storage.set('categorySheetVisible', true);
-  s.index.activeForumUrl = 'https://www.tangpt.top';
-  let delegated = 0; s.index.siteBack = () => { delegated++; return true; };
-  assert.equal(s.index.onBackPress(), true);
-  assert.equal(delegated, 1);
-  assert.equal(s.storage.get('categorySheetVisible'), true);
-  s.index.activeForumUrl = '';
-  assert.equal(s.index.onBackPress(), false);
+test('stale legacy forum mirrors do not change the single-root Back ownership', () => {
+  const s = fixture();
+  for (const activeForumUrl of ['https://www.tangpt.top', '']) {
+    s.storage.set('categorySheetVisible', true); s.index.activeForumUrl = activeForumUrl;
+    s.index.siteBack = () => { throw new Error('retired reader must not own Back'); };
+    assert.equal(s.index.onBackPress(), true);
+    assert.equal(s.storage.get('categorySheetVisible'), false);
+    assert.equal(s.index.onBackPress(), false);
+  }
 });
 
 test('RootTabPage supplies a shared consumer that gives root images priority over editor and PM', () => {

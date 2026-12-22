@@ -3,7 +3,6 @@ import { Log } from '../../services/logging/Log';
 import { TopicCategory, TopicTag } from '../../models/Topic';
 import { SidebarTag } from '../../models/User';
 import { FeedDef, FeedKey, FeedPrefs } from '../../services/site/FeedPrefs';
-import { SiteDef } from '../../services/site/SitePrefs';
 import { ArkWebNetworkBridge } from '../../services/network/ArkWebNetworkBridge';
 import { NetworkResult } from '../../services/network/NetworkTypes';
 import { TagSuggestion, TopicService } from '../../services/topic/TopicService';
@@ -141,10 +140,6 @@ export struct CategoryDrawer {
   @Prop myTags: SidebarTag[] = [];
   // 同上,自选版块的 id(current_user.sidebar_category_ids)。只有 id,展示所需的名字/颜色去 categories 里查。
   @Prop myCategoryIds: number[] = [];
-  // 「我的站点」区是否显示(设置页开关);关掉后整区不渲染。
-  @Prop sitesEntryEnabled: boolean = true;
-  // 要展示的站点(已按 showInDrawer 过滤且有序);为空时只留标题行,点进管理页添加。
-  @Prop sites: SiteDef[] = [];
   // 草稿条件:抽屉里的每一次勾选都改它。受控——状态由宿主(首页)持有,
   // 因为抽屉内容随开合挂载/卸载,草稿留在组件内部会被一起丢掉(与 expandedIds 同理)。
   @Prop draft: TopicListQuery = createDefaultTopicListQuery();
@@ -158,10 +153,6 @@ export struct CategoryDrawer {
   onRequireLogin: () => void = () => {};
   // 一句话提示(禁用项被点时解释原因)。
   onNotice: (message: string) => void = () => {};
-  // 打开站点管理页。
-  onOpenSites: () => void = () => {};
-  // 打开某个站点(走通用 WebView 页,与帖子外链同一条链路)。siteId 用于缓存该站 favicon。
-  onOpenSite: (url: string, title: string, siteId: string) => void = () => {};
   // 关注动态(关注的人最近发的楼层)。它不是 feed 也不是 scope,是另一套数据流,故单独一个入口。
   onOpenFollowingFeed: () => void = () => {};
   // 已展开的顶级版块 id。受控,理由同 draft。
@@ -297,15 +288,6 @@ export struct CategoryDrawer {
       .scrollBar(BarState.Off)
       .edgeEffect(EdgeEffect.Spring)
       .align(Alignment.Top)
-
-      // 「我的站点」:立即跳转,不受确认约束,故与三块条件之间用分割线隔开。
-      // 与用户的显示开关取与:这功能靠复用主站 OAuth 免登录进生态站点,换站后无从谈起。
-      if (this.sitesEntryEnabled && SiteCapabilities.ecosystemSites) {
-        Divider()
-          .strokeWidth(0.5)
-          .color($r('app.color.border'))
-        this.SitesSection()
-      }
 
       this.ConfirmBar()
     }
@@ -1106,94 +1088,7 @@ export struct CategoryDrawer {
     })
   }
 
-  // ==================== 站点入口 / 确认条 ====================
-
-  /**
-   * 「我的站点」:标题行进管理页,下挂一条横滑的站点快捷条,点一个直达。
-   *
-   * 快捷条带站名而不是只放 favicon —— 不少站点根本抓不到 favicon,只放图标的话它们会全部退化成
-   * 同一个通用链接图标,彼此认不出来。横滑也避免了站点多时把抽屉底部越撑越高。
-   */
-  @Builder
-  private SitesSection() {
-    Column() {
-      // 前导图标撑出与版块行相同的 18+10 图标位,标题因此与版块名竖直对齐;
-      // 右侧 chevron 表明点进去是另一个页面。
-      Row() {
-        Row() {
-          FaIconView({ icon: this.iconOf('earth-americas'), color: $r('app.color.text_secondary'), iconSize: 15 })
-        }
-        .width(18)
-        .justifyContent(FlexAlign.Center)
-        .margin({ right: 10 })
-
-        Text('我的站点')
-          .fontSize(14)
-          .fontColor($r('app.color.text_primary'))
-          .layoutWeight(1)
-
-        SymbolGlyph($r('sys.symbol.chevron_right'))
-          .fontSize(15)
-          .fontColor([$r('app.color.text_faint')])
-      }
-      .width('100%')
-      .height(this.sites.length > 0 ? 38 : 44)
-      .padding({ left: 12, right: 16 })
-      .alignItems(VerticalAlign.Center)
-      .onClick(() => {
-        this.onOpenSites();
-      })
-
-      if (this.sites.length > 0) {
-        Scroll() {
-          Row({ space: 8 }) {
-            // key 并入 iconUri:favicon 是站点打开后才落盘的,id 不变会复用旧行、图标刷不上屏。
-            ForEach(this.sites, (site: SiteDef) => {
-              this.SiteChip(site)
-            }, (site: SiteDef) => `s${site.id}_${site.iconUri}`)
-          }
-          .padding({ left: 12, right: 12 })
-        }
-        .width('100%')
-        .scrollable(ScrollDirection.Horizontal)
-        .scrollBar(BarState.Off)
-        .edgeEffect(EdgeEffect.Spring)
-        .align(Alignment.Start)
-        .margin({ bottom: 8 })
-      }
-    }
-    .width('100%')
-  }
-
-  @Builder
-  private SiteChip(site: SiteDef) {
-    Row({ space: 6 }) {
-      if (site.iconUri.length > 0) {
-        // 抓到的 favicon 原样显示,不套 Template 染色——站点 logo 多是彩色的,染了就废了。
-        Image(site.iconUri)
-          .width(14)
-          .height(14)
-          .objectFit(ImageFit.Contain)
-          .borderRadius(3)
-      } else {
-        FaIconView({ icon: this.iconOf('link'), color: $r('app.color.text_faint'), iconSize: 12 })
-      }
-      Text(site.name)
-        .fontSize(12)
-        .fontColor($r('app.color.text_body'))
-        .maxLines(1)
-        .textOverflow({ overflow: TextOverflow.Ellipsis })
-    }
-    .height(28)
-    .constraintSize({ maxWidth: 140 })
-    .padding({ left: 9, right: 11 })
-    .backgroundColor($r('app.color.surface_muted'))
-    .borderRadius(14)
-    .alignItems(VerticalAlign.Center)
-    .onClick(() => {
-      this.onOpenSite(site.url, site.name, site.id);
-    })
-  }
+  // ==================== 确认条 ====================
 
   @Builder
   private ConfirmBar() {

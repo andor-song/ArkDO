@@ -26,116 +26,64 @@ export class CurrentSite {
 
   // ==================== 生命周期 ====================
 
-  /**
-   * 冷启动初始化。必须早于 DoH 下发与任何页面挂载 —— 那些都要读 BASE_URL。
-   * 未选定或存储里的 id 已失效时,回落到列表第一个;列表为空则保持未配置状态,
-   * 由首启引导页接手。
-   */
+  /** 在任何网络初始化之前无损迁移到 Linux.DO，保留旧论坛及其分区数据。 */
   static init(context: common.Context): void {
-    const forums: ForumDef[] = ForumPrefs.getForums(context);
-    if (forums.length === 0) {
-      CurrentSite.apply(undefined);
-      Log.i(`${LOG_TAG} init: no forum configured`);
-      return;
-    }
-    const savedId: string = ForumPrefs.getActiveId(context);
-    let picked: ForumDef = forums[0];
-    for (let index: number = 0; index < forums.length; index++) {
-      if (forums[index].id === savedId) {
-        picked = forums[index];
-        break;
-      }
-    }
-    // 回落时把 id 写回去,避免每次冷启动都要重新回落一遍。
-    if (picked.id !== savedId) {
-      ForumPrefs.setActiveId(context, picked.id);
-    }
-    CurrentSite.apply(picked);
-    Log.i(`${LOG_TAG} init: active=${picked.baseUrl}`);
+    CurrentSite.apply(CurrentSite.linuxForum(context));
+    Log.i(`${LOG_TAG} init: Linux.DO`);
   }
 
-  /**
-   * 切换当前论坛。持久化 + 推入 AppConstants + epoch 自增 + 通知订阅者。
-   * 切到同一个站直接返回 false,免得白重建一遍宿主 webview。
-   */
+  /** 发行版不支持切换主站；旧回调也不能重新激活磁盘上保留的其他论坛。 */
   static switchTo(context: common.Context, forum: ForumDef): boolean {
-    const current: ForumDef | undefined = CurrentSite.active;
-    if (current && current.id === forum.id) {
+    if (forum.baseUrl !== 'https://linux.do') {
       return false;
     }
-    ForumPrefs.setActiveId(context, forum.id);
-    CurrentSite.apply(forum);
+    const before: ForumDef | undefined = CurrentSite.active;
+    const picked: ForumDef = CurrentSite.linuxForum(context);
+    if (before && before.id === picked.id && before.baseUrl === picked.baseUrl) {
+      return false;
+    }
+    CurrentSite.apply(picked);
     CurrentSite.epochValue += 1;
-    Log.i(`${LOG_TAG} switch to ${forum.baseUrl} epoch=${CurrentSite.epochValue}`);
     CurrentSite.notify();
     return true;
   }
 
-  /**
-   * 论坛列表被改动后重新裁定当前论坛(新增第一个、删掉当前那个等场景)。
-   * 当前论坛仍在列表里就原样保留,否则按 init 的规则重选。
-   */
+  /** 兼容旧版管理回调，但删除/编辑数据后仍只启用 Linux.DO。 */
   static reconcile(context: common.Context): void {
-    const forums: ForumDef[] = ForumPrefs.getForums(context);
-    const current: ForumDef | undefined = CurrentSite.active;
-    if (current) {
-      for (let index: number = 0; index < forums.length; index++) {
-        if (forums[index].id === current.id) {
-          return;
-        }
-      }
-    }
-    const before: string = current ? current.baseUrl : '';
-    if (forums.length === 0) {
-      CurrentSite.apply(undefined);
-      ForumPrefs.setActiveId(context, '');
-    } else {
-      ForumPrefs.setActiveId(context, forums[0].id);
-      CurrentSite.apply(forums[0]);
-    }
-    const after: string = CurrentSite.active ? CurrentSite.active.baseUrl : '';
-    if (before !== after) {
+    const before: ForumDef | undefined = CurrentSite.active;
+    const picked: ForumDef = CurrentSite.linuxForum(context);
+    CurrentSite.apply(picked);
+    if (!before || before.baseUrl !== picked.baseUrl || before.id !== picked.id) {
       CurrentSite.epochValue += 1;
-      Log.i(`${LOG_TAG} reconcile: ${before} → ${after} epoch=${CurrentSite.epochValue}`);
       CurrentSite.notify();
     }
   }
 
-  /**
-   * 当前论坛的定义被就地改过(改名 / 改地址)后重新读取。
-   *
-   * **地址变了才按切站处理**(epoch 自增 + 通知订阅者):那等于换了个站,宿主 webview
-   * 必须重建、缓存必须清。只改名字则仅刷一遍镜像就够 —— 若也走通知,改个显示名会白
-   * 重建一次宿主并清掉整页状态,代价和收益完全不成比例。
-   *
-   * 改完发现它已不在列表里(极端并发)则退回 reconcile 重选。
-   */
   static refreshActive(context: common.Context): void {
-    const current: ForumDef | undefined = CurrentSite.active;
-    if (!current) {
-      return;
-    }
+    CurrentSite.reconcile(context);
+  }
+
+  private static linuxForum(context: common.Context): ForumDef {
+    // 不过滤 ForumPrefs 的读接口：旧的 read-modify-write 调用仍须保全全部条目。
     const forums: ForumDef[] = ForumPrefs.getForums(context);
-    let found: ForumDef | undefined = undefined;
-    for (let index: number = 0; index < forums.length; index++) {
-      if (forums[index].id === current.id) {
-        found = forums[index];
-        break;
-      }
+    let index: number = forums.findIndex((forum: ForumDef) =>
+      /^https?:\/\/linux\.do(?::(?:80|443))?(?:[/?#]|$)/i.test(forum.baseUrl));
+    const picked: ForumDef = {
+      id: index >= 0 ? forums[index].id : ForumPrefs.newId(),
+      name: 'Linux.DO',
+      baseUrl: 'https://linux.do'
+    };
+    if (index < 0) {
+      forums.push(picked);
+      ForumPrefs.setForums(context, forums);
+    } else if (forums[index].baseUrl !== picked.baseUrl || forums[index].name !== picked.name) {
+      forums[index] = picked;
+      ForumPrefs.setForums(context, forums);
     }
-    if (!found) {
-      CurrentSite.reconcile(context);
-      return;
+    if (ForumPrefs.getActiveId(context) !== picked.id) {
+      ForumPrefs.setActiveId(context, picked.id);
     }
-    const urlChanged: boolean = found.baseUrl !== current.baseUrl;
-    CurrentSite.apply(found);
-    if (urlChanged) {
-      CurrentSite.epochValue += 1;
-      Log.i(`${LOG_TAG} active site url changed → ${found.baseUrl} epoch=${CurrentSite.epochValue}`);
-      CurrentSite.notify();
-    } else {
-      Log.i(`${LOG_TAG} active site renamed → ${found.name}`);
-    }
+    return picked;
   }
 
   // ==================== 读取 ====================
