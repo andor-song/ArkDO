@@ -45,9 +45,9 @@ export struct ReadingFontSizeSettingsPage {
   // 经 CookedHtmlParser 的缓存链路,与真实楼层正文同一条渲染管线。
   private previewHtml: string = '<p>这是一段示例正文。调整下方的「正文字号」与「行高」滑块，预览会即时变化。</p>' +
     '<h2>小标题跟着正文比例缩放</h2>' +
-    '<p>正文滑块改动的是整套排版的基准：标题、行内代码、引用角标都按同一个比例联动，不会出现「正文放大了标题还挤成一坨」的失衡。</p>' +
+    '<p>调大字号，阅读更轻松；增加行高，让段落更舒展。标题、代码和列表会随正文一起调整。</p>' +
     '<ul><li>列表项的行高与正文对齐</li><li>每一项都可以多行文字</li></ul>' +
-    '<p>默认值与改造前的硬编码完全一致，没动过设置的用户升级后阅读体验分毫不变。</p>';
+    '<p>你可以随时恢复默认，选择适合自己的阅读方式。</p>';
   private scroller: Scroller = new Scroller();
 
   aboutToAppear(): void {
@@ -149,7 +149,7 @@ export struct ReadingFontSizeSettingsPage {
         }
         .cardStyle()
 
-        Text('设置对帖子详情、首页流、采纳答案面板同时生效。')
+        Text('设置会应用到各站点的原生阅读页面。')
           .fontSize(12)
           .fontColor($r('app.color.text_faint'))
           .width('100%')

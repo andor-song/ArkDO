@@ -1,3 +1,5 @@
+import { RedEnvelopeLink } from '../services/credit/RedEnvelopeLink';
+
 export enum AppRouteName {
   TOPIC_DETAIL = 'topicDetail',
   PROFILE = 'profile',
@@ -48,7 +50,8 @@ export enum AppRouteName {
   // 双栏(平板横屏)下右详情栏的空占位:未选帖子时垫在栈底,让右栏不空白。仅宽屏使用。
   PLACEHOLDER = 'placeholder',
   // LINUX DO Credit 页(credit.linux.do):余额与最近 7 天获取记录,入口在个人中心。
-  LDC_CREDIT = 'ldcCredit'
+  LDC_CREDIT = 'ldcCredit',
+  RED_ENVELOPE = 'redEnvelope'
 }
 
 export interface TopicDetailRouteParam {
@@ -527,6 +530,8 @@ export interface WebRouteParam {
   url: string;
   title?: string;
   siteId?: string;
+  // TangPT 等可选原生站点页可显式要求走普通网页；默认仍按站点策略分流。
+  native?: boolean;
 }
 
 export function buildTopicDetailRouteParam(topicId: number, slug: string | undefined, title: string, targetPostNumber?: number, highlightTarget?: boolean): TopicDetailRouteParam {
@@ -572,11 +577,12 @@ export function buildProfileRouteParam(source: string): ProfileRouteParam {
   };
 }
 
-export function buildWebRouteParam(url: string, title?: string, siteId?: string): WebRouteParam {
+export function buildWebRouteParam(url: string, title?: string, siteId?: string, native?: boolean): WebRouteParam {
   return {
     url: url,
     title: title,
-    siteId: siteId
+    siteId: siteId,
+    native: native
   };
 }
 
@@ -587,13 +593,30 @@ export function isWebRouteParam(param: Object | undefined): boolean {
 
   const candidate: WebRouteParam = param as WebRouteParam;
   return typeof candidate.url === 'string' && candidate.url.length > 0 &&
-    (candidate.title === undefined || typeof candidate.title === 'string');
+    (candidate.title === undefined || typeof candidate.title === 'string') &&
+    (candidate.native === undefined || typeof candidate.native === 'boolean');
 }
 
 // LINUX DO Credit 页参数:数据全从 credit.linux.do 现取,无需带用户名。
 // startLogin=true 表示从个人中心的「去登录」进来,落地即拉起 credit 的 LinuxDO OAuth 登录。
 export interface LdcCreditRouteParam {
   startLogin: boolean;
+}
+
+export interface RedEnvelopeRouteParam {
+  id: string;
+}
+
+export function buildRedEnvelopeRouteParam(id: string): RedEnvelopeRouteParam {
+  return { id: id };
+}
+
+export function isRedEnvelopeRouteParam(param: Object | undefined): boolean {
+  if (!param) {
+    return false;
+  }
+  const candidate: RedEnvelopeRouteParam = param as RedEnvelopeRouteParam;
+  return RedEnvelopeLink.isValidId(candidate.id);
 }
 
 export function buildLdcCreditRouteParam(startLogin: boolean): LdcCreditRouteParam {

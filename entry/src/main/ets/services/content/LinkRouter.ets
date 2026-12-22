@@ -1,4 +1,5 @@
 import { AppConstants } from '../../common/constants/AppConstants';
+import { RedEnvelopeLink } from '../credit/RedEnvelopeLink';
 
 export enum LinkTargetKind {
   // 站内帖子链接:提取 topicId 后跳原生详情页,不进通用 WebView。
@@ -7,6 +8,7 @@ export enum LinkTargetKind {
   DOWNLOAD = 'download',
   // 站内用户主页链接(/u/<username>,正文里的 @提及 就是这个):跳原生他人主页。
   USER = 'user',
+  RED_ENVELOPE = 'red_envelope',
   // 其他一切链接(外站、站内非帖子页):进通用 WebView。
   WEB = 'web'
 }
@@ -17,6 +19,7 @@ export interface LinkTarget {
   topicId?: number;
   postNumber?: number;
   username?: string;
+  redEnvelopeId?: string;
 }
 
 // /u/ 下并非用户主页的保留段(注册激活、改密、邮箱确认等),这些仍走 WebView。
@@ -41,6 +44,11 @@ export class LinkRouter {
     // 后续 WebViewPage 也拿不到可执行的 src。
     if (!LinkRouter.isSafeWebScheme(url)) {
       return { kind: LinkTargetKind.WEB, url: '' };
+    }
+
+    const redEnvelopeId: string = RedEnvelopeLink.idFromUrl(url);
+    if (redEnvelopeId.length > 0) {
+      return { kind: LinkTargetKind.RED_ENVELOPE, url: RedEnvelopeLink.url(redEnvelopeId), redEnvelopeId: redEnvelopeId };
     }
 
     if (LinkRouter.isSameHost(url)) {

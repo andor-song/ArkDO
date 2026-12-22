@@ -329,6 +329,62 @@ export default function authServiceTest() {
       expect(result.success).assertFalse();
     });
 
+    it('preservesDecisiveRejectionThroughProbeAndCurrentUserWrapper', 0, async () => {
+      const service: AuthService = new AuthService(new FakeBridge({
+        success: false, statusCode: 404, challengeState: ChallengeState.NONE, loggedOutByServer: true
+      }));
+      const probe: NetworkResult<SessionProbe> = await service.probeSession();
+      expect(probe.data?.verdict).assertEqual('anonymous-confirmed');
+      expect(probe.data?.tokenDeclaredDead).assertTrue();
+      expect(probe.loggedOutByServer).assertTrue();
+      const current: NetworkResult<User | undefined> = await service.getCurrentUser();
+      expect(current.success).assertTrue();
+      expect(current.data).assertUndefined();
+      expect(current.loggedOutByServer).assertTrue();
+    });
+
+    it('keeps403RejectionAsUnknownWithoutDeclaringTokenDeath', 0, async () => {
+      const service: AuthService = new AuthService(new FakeBridge({
+        success: false, statusCode: 403, challengeState: ChallengeState.NONE, loggedOutByServer: true
+      }));
+      const result: NetworkResult<SessionProbe> = await service.probeSession();
+      expect(result.success).assertFalse();
+      expect(result.loggedOutByServer).assertTrue();
+      expect(result.data?.tokenDeclaredDead).assertUndefined();
+    });
+
+    it('doesNotAcceptAUserPayloadWithContradictoryRejectionHeader', 0, async () => {
+      const service: AuthService = new AuthService(new FakeBridge({
+        success: true, statusCode: 200, challengeState: ChallengeState.NONE, loggedOutByServer: true,
+        data: '{"current_user":{"id":7,"username":"example"}}'
+      }));
+      const result: NetworkResult<SessionProbe> = await service.probeSession();
+      expect(result.success).assertFalse();
+      expect(result.loggedOutByServer).assertTrue();
+      expect(result.data?.verdict).assertUndefined();
+    });
+
+    it('retainsRejectionEvidenceWhenSuccessfulBodyCannotBeParsed', 0, async () => {
+      const service: AuthService = new AuthService(new FakeBridge({
+        success: true, statusCode: 200, challengeState: ChallengeState.NONE, loggedOutByServer: true,
+        data: '{bad json'
+      }));
+      const result: NetworkResult<SessionProbe> = await service.probeSession();
+      expect(result.success).assertFalse();
+      expect(result.loggedOutByServer).assertTrue();
+    });
+
+    it('retainsAnonymous200RejectionWithoutDeclaringTokenDeath', 0, async () => {
+      const service: AuthService = new AuthService(new FakeBridge({
+        success: true, statusCode: 200, challengeState: ChallengeState.NONE, loggedOutByServer: true,
+        data: '{"current_user":null}'
+      }));
+      const result: NetworkResult<SessionProbe> = await service.probeSession();
+      expect(result.data?.verdict).assertEqual('anonymous-confirmed');
+      expect(result.loggedOutByServer).assertTrue();
+      expect(result.data?.tokenDeclaredDead).assertFalse();
+    });
+
     it('coalescesConcurrentSessionProbesIntoOneRequest', 0, async () => {
       const bridge: DeferredBridge = new DeferredBridge();
       const service: AuthService = new AuthService(bridge, () => CookiePresence.PRESENT);

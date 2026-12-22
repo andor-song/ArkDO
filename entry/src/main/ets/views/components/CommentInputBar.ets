@@ -12,6 +12,7 @@ import {
 } from './EmojiUrlRegistry';
 import { COMPOSER_GEOMETRY_ID } from '../pages/ComposerPage';
 import { showToast as promptToast } from '../../common/utils/Toast';
+import { SYS_BOTTOM_INSET_KEY } from '../../common/utils/ImmersiveWindow';
 import { BRAND_BLUE, ON_DARK_FG, SCRIM } from '../../common/theme/Palette';
 import { IMMERSIVE_PANEL_BLUR_RADIUS } from '../../common/ui/ImmersiveLightMaterial';
 import { EditState, insertText } from '../../utils/markdownInsert';
@@ -119,8 +120,8 @@ export struct CommentInputBar {
   @State private boostLogicalLength: number = 0;
   @State private richEditorHeight: number = INPUT_MIN_HEIGHT;
   @StorageProp(COMPOSER_OVERLAY_BACK_TICK_KEY) @Watch('onComposerBackTick') private composerBackTick: number = 0;
-  // 底部安全区高度（vp，挂载时读一次，用于键盘收起时的底部内边距）。
-  @State private bottomInset: number = 0;
+  // 订阅窗口统一的导航指示区高度（vp），随旋转/窗口变化更新。
+  @StorageProp(SYS_BOTTOM_INSET_KEY) private bottomInset: number = 0;
   private winClass?: window.Window = undefined;
   private focusTimer: number = -1;
   private lastKeyboardHeight: number = EMOJI_PANEL_DEFAULT_HEIGHT;
@@ -174,8 +175,6 @@ export struct CommentInputBar {
 
     window.getLastWindow(this.getUIContext().getHostContext() as common.Context).then((win: window.Window) => {
       this.winClass = win;
-      const sysArea: window.AvoidArea = win.getWindowAvoidArea(window.AvoidAreaType.TYPE_SYSTEM);
-      this.bottomInset = this.getUIContext().px2vp(sysArea.bottomRect.height);
       // 内联挂载时 getLastWindow 即主窗口，键盘避让事件能稳定收到。
       win.on('avoidAreaChange', this.onAvoidAreaChange);
     }).catch(() => {

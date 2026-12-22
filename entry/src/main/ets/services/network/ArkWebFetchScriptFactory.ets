@@ -1,11 +1,54 @@
 // ArkWeb 注入脚本工厂:为各类网络请求(GET / 取图 / 表单 / JSON / 上传 / PUT)生成在 WebView 内
 // 执行的 fetch 脚本。纯字符串生成,不持有状态;脚本内用 REQUEST_ID_TOKEN 占位,由执行器在运行前
-// 替换成真实 requestId。写请求统一走 buildCsrfScript(带 CSRF 令牌与 Discourse 头)。
+// 替换成真实 requestId。论坛写请求走 buildCsrfScript；Credit 使用独立的同源请求契约。
 import { buildCsrfScript } from './webscript/CsrfScriptTemplate';
 import { HttpHeaderEntry } from './NetworkTypes';
+import { LinuxDoConstants } from '../../common/constants/AppConstants';
 
 // 脚本里的 requestId 占位符:执行器 run() 时用真实 id 替换(见 ArkWebNetworkBridge 的 WebviewJsonExecutor)。
 export const REQUEST_ID_TOKEN: string = '__ARKDO_REQUEST_ID__';
+
+// Credit 的 CSRF 契约是 X-Requested-With；不能套 Discourse 的 token 预取/重试模板。
+// 源和端点在这里固定。OAuth 期间若还在别的域，立即拒绝；POST 只发送一次且不跟随重定向。
+export function createRedEnvelopeScript(id: string, claim: boolean): string {
+  return createCreditRequestScript(claim ? '/api/v1/redenvelope/claim' : `/api/v1/redenvelope/${id}`,
+    `/redenvelope/${id}`, claim ? JSON.stringify({ id: id }) : undefined);
+}
+
+export function createCreditSessionScript(): string {
+  return createCreditRequestScript('/api/v1/oauth/user-info', '/home');
+}
+
+function createCreditRequestScript(requestPath: string, referrerPath: string, requestBody?: string): string {
+  const origin: string = JSON.stringify(LinuxDoConstants.CREDIT_BASE_URL);
+  const path: string = JSON.stringify(requestPath);
+  return `(() => {
+    const requestId = '${REQUEST_ID_TOKEN}';
+    const origin = ${origin};
+    const report = (value) => window.ArkDOBridge.onJsonResult(requestId, JSON.stringify(value));
+    const fail = (error) => report({ statusCode: 0, contentType: '', body: '', errorMessage: String(error) });
+    if (window.location.origin !== origin) {
+      report({ statusCode: 0, contentType: '', body: '', errorMessage: 'Credit origin is not ready',
+        failureKind: 'local_abort' });
+      return requestId;
+    }
+    fetch(origin + ${path}, {
+      method: '${requestBody !== undefined ? 'POST' : 'GET'}',
+      credentials: 'same-origin',
+      mode: 'same-origin',
+      redirect: 'error',
+      cache: 'no-store',
+      referrer: origin + ${JSON.stringify(referrerPath)},
+      headers: { 'Accept': 'application/json', 'Content-Type': 'application/json', 'X-Requested-With': 'XMLHttpRequest' }${requestBody !== undefined ? `,
+      body: ${JSON.stringify(requestBody)}` : ''}
+    }).then(async (response) => {
+      const body = await response.text();
+      report({ statusCode: response.status, contentType: response.headers.get('content-type') || '',
+        cfMitigated: response.headers.get('cf-mitigated') || '', body: body });
+    }).catch(fail);
+    return requestId;
+  })();`;
+}
 
 export function createFetchScript(path: string): string {
   const encodedPath: string = JSON.stringify(path);

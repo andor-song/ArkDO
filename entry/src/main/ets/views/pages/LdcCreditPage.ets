@@ -112,6 +112,9 @@ export struct LdcCreditPage {
             interactive: this.phase === LdcPhase.LOGGING_IN,
             initialUrl: this.hostInitialUrl,
             navTarget: this.hostNavTarget,
+            onPageStarted: () => {
+              this.isHostReady = false;
+            },
             onReady: () => {
               this.onHostReady();
             },
@@ -481,6 +484,8 @@ export struct LdcCreditPage {
   }
 
   private onHostLoadFailed(): void {
+    this.isHostReady = false;
+    this.isLoading = false;
     if (this.phase === LdcPhase.LOGGING_IN || this.phase === LdcPhase.READY) {
       return;
     }
@@ -557,6 +562,11 @@ export struct LdcCreditPage {
     this.phase = LdcPhase.LOADING;
     if (!this.hostActive) {
       this.hostActive = true;
+      return;
+    }
+    if (!this.isHostReady || !this.bridge.canFetch()) {
+      this.isHostReady = false;
+      if (!this.bridge.reloadHost()) this.onHostLoadFailed();
       return;
     }
     this.loadAll();

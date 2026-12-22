@@ -120,6 +120,14 @@ export struct ProfilePage {
   onOpenUserProfile: (username: string, displayName: string, avatarTemplate: string, userId: number) => void = () => {};
   @State private profileDetail?: UserProfileDetail = undefined;
   @State private summaryStats?: UserSummaryStats = undefined;
+  @State private detailLoading: boolean = false;
+  @State private detailFailed: boolean = false;
+  @State private summaryLoading: boolean = false;
+  @State private summaryFailed: boolean = false;
+  @State private activityLoading: boolean = false;
+  @State private activityFailed: boolean = false;
+  @State private activityLoaded: boolean = false;
+  private profileEpoch: number = 0;
   @State private topBadges: UserBadgeItem[] = [];
   @State private recentActivity: UserActivityItem[] = [];
   @State private categories: TopicCategory[] = [];
@@ -130,7 +138,7 @@ export struct ProfilePage {
   // credit 宿主的挂载开关:只在真要取数的那一小段时间挂上,取完即卸,不让个人中心常驻一个 webview。
   @State private ldcHostActive: boolean = false;
   private scroller: Scroller = new Scroller();
-  // 已加载资料的用户名:切换账号后重新加载,同账号重进不重复拉取。
+  // 当前请求绑定的账号；同账号只重试失败块，切换账号重新加载。
   private loadedProfileUsername: string = '';
   private categoryIndex: CategoryIndex = new CategoryIndex();
   // credit.linux.do 专用的桥:必须挂在 credit 同源文档上,不能复用 linux.do 的 host bridge
@@ -149,6 +157,8 @@ export struct ProfilePage {
   }
 
   aboutToDisappear(): void {
+    this.profileEpoch++;
+    this.loadedProfileUsername = '';
     if (this.unsubscribeLdcChanged) {
       this.unsubscribeLdcChanged();
       this.unsubscribeLdcChanged = undefined;
@@ -363,6 +373,9 @@ export struct ProfilePage {
         this.HairlineInset()
 
         // 编辑资料行:登录本人专属(未登录没有可编辑的账号)。与「设置/等级进度」同款列表行观感。
+        if (this.detailFailed) {
+          this.RetryHint('资料加载失败，点此重试', () => this.loadProfileData(this.getUsername()))
+        }
         if (this.isLoggedIn && this.getUsername().length > 0) {
           Row() {
             SymbolGlyph($r('sys.symbol.square_and_pencil'))
@@ -392,9 +405,12 @@ export struct ProfilePage {
         }
 
         // 统计区固定高度:加载占位与数据网格同高。
+        if (this.summaryFailed) {
+          this.RetryHint('论坛数据加载失败，点此重试', () => this.loadProfileData(this.getUsername()))
+        }
         if (this.summaryStats) {
           this.StatsGrid(this.summaryStats)
-        } else {
+        } else if (!this.summaryFailed) {
           Row() {
             LoadingProgress()
               .width(16)
@@ -470,8 +486,10 @@ export struct ProfilePage {
           }
           .width('100%')
           .padding({ left: CARD_PADDING, right: CARD_PADDING, top: 10, bottom: CARD_PADDING })
+        } else if (this.summaryFailed) {
+          this.RetryHint('徽章加载失败，点此重试', () => this.loadProfileData(this.getUsername()))
         } else {
-          Text('暂无徽章')
+          Text(this.summaryStats !== undefined ? '暂无徽章' : '正在加载')
             .fontSize(13)
             .fontColor($r('app.color.text_faint'))
             .width('100%')
@@ -487,6 +505,9 @@ export struct ProfilePage {
             this.onOpenActivity(this.getUsername(), '4,5', '最近活动');
           }
         })
+        if (this.activityFailed) {
+          this.RetryHint('最近活动加载失败，点此重试', () => this.loadProfileData(this.getUsername()))
+        }
         if (this.recentActivity.length > 0) {
           ForEach(this.recentActivity, (item: UserActivityItem, index: number) => {
             Column() {
@@ -498,8 +519,8 @@ export struct ProfilePage {
             .width('100%')
           }, (item: UserActivityItem, index: number) => `${item.topicId}_${item.postNumber ?? 0}_${index}`)
           this.ActivityFooterLinks()
-        } else {
-          Text('最近没有发帖')
+        } else if (!this.activityFailed) {
+          Text(this.activityLoaded ? '最近没有发帖' : '正在加载')
             .fontSize(13)
             .fontColor($r('app.color.text_faint'))
             .width('100%')
@@ -882,14 +903,37 @@ export struct ProfilePage {
 
   // ==================== 数据加载 ====================
 
+  @Builder
+  private RetryHint(message: string, onRetry: () => void) {
+    Text(message)
+      .fontSize(13)
+      .fontColor($r('app.color.ld_accent'))
+      .width('100%')
+      .constraintSize({ minHeight: 44 })
+      .padding({ left: CARD_PADDING, right: CARD_PADDING, top: 10, bottom: 10 })
+      .onClick(onRetry)
+  }
+
   // 资料/摘要/活动/分类并行加载,各自落地各自的 @State;
-  // 完成时校验用户未切换(loadedProfileUsername),避免登出/换号后旧响应污染界面。
+  // 完成时校验用户名和代次，避免登出/换号/卸载后旧响应污染界面。
   // stale-while-revalidate:先用内存缓存秒出上次数据(无转圈),后台请求回来再原地更新。
   private loadProfileData(username: string): void {
+    if (username.length === 0) return;
     if (this.loadedProfileUsername === username) {
+      const service: UserProfileService = new UserProfileService(this.bridge);
+      if (this.detailFailed) this.loadDetail(service, username);
+      if (this.summaryFailed) this.loadSummary(service, username);
+      if (this.activityFailed) this.loadActivity(service, username);
       return;
     }
+    this.profileEpoch++;
     this.loadedProfileUsername = username;
+    this.detailLoading = false;
+    this.detailFailed = false;
+    this.summaryLoading = false;
+    this.summaryFailed = false;
+    this.activityLoading = false;
+    this.activityFailed = false;
 
     const cachedDetail: UserProfileDetail | undefined = UserProfileCache.getDetail(username);
     const cachedSummary: UserSummary | undefined = UserProfileCache.getSummary(username);
@@ -898,6 +942,7 @@ export struct ProfilePage {
     this.summaryStats = cachedSummary ? cachedSummary.stats : undefined;
     this.topBadges = cachedSummary ? cachedSummary.topBadges : [];
     this.recentActivity = cachedActivity ? cachedActivity : [];
+    this.activityLoaded = cachedActivity !== undefined;
 
     const service: UserProfileService = new UserProfileService(this.bridge);
     this.loadDetail(service, username);
@@ -907,53 +952,95 @@ export struct ProfilePage {
   }
 
   private resetProfileData(): void {
+    this.profileEpoch++;
     this.loadedProfileUsername = '';
     this.profileDetail = undefined;
     this.summaryStats = undefined;
     this.topBadges = [];
     this.recentActivity = [];
+    this.detailLoading = false;
+    this.detailFailed = false;
+    this.summaryLoading = false;
+    this.summaryFailed = false;
+    this.activityLoading = false;
+    this.activityFailed = false;
+    this.activityLoaded = false;
   }
 
   private async loadDetail(service: UserProfileService, username: string): Promise<void> {
-    const result: NetworkResult<UserProfileDetail> = await service.getProfileDetail(username);
-    if (this.loadedProfileUsername !== username) {
-      return;
-    }
-    if (result.success && result.data) {
-      this.profileDetail = result.data;
-      UserProfileCache.setDetail(username, result.data);
-      Log.i(`${LOG_TAG} profile detail loaded trustLevel=${result.data.trustLevel ?? -1}`);
-    } else {
-      Log.i(`${LOG_TAG} profile detail load failed status=${result.statusCode}`);
+    if (this.detailLoading) return;
+    const epoch: number = this.profileEpoch;
+    this.detailLoading = true;
+    this.detailFailed = false;
+    try {
+      const result: NetworkResult<UserProfileDetail> = await service.getProfileDetail(username);
+      if (this.loadedProfileUsername !== username || epoch !== this.profileEpoch) {
+        return;
+      }
+      if (result.success && result.data) {
+        this.profileDetail = result.data;
+        UserProfileCache.setDetail(username, result.data);
+        Log.i(`${LOG_TAG} profile detail loaded trustLevel=${result.data.trustLevel ?? -1}`);
+      } else {
+        this.detailFailed = true;
+        Log.i(`${LOG_TAG} profile detail load failed status=${result.statusCode}`);
+      }
+    } catch (_) {
+      if (epoch === this.profileEpoch) this.detailFailed = true;
+    } finally {
+      if (epoch === this.profileEpoch) this.detailLoading = false;
     }
   }
 
   private async loadSummary(service: UserProfileService, username: string): Promise<void> {
-    const result: NetworkResult<UserSummary> = await service.getSummary(username);
-    if (this.loadedProfileUsername !== username) {
-      return;
-    }
-    if (result.success && result.data) {
-      this.summaryStats = result.data.stats;
-      this.topBadges = result.data.topBadges;
-      UserProfileCache.setSummary(username, result.data);
-      Log.i(`${LOG_TAG} summary loaded badges=${result.data.topBadges.length}`);
-    } else {
-      Log.i(`${LOG_TAG} summary load failed status=${result.statusCode}`);
+    if (this.summaryLoading) return;
+    const epoch: number = this.profileEpoch;
+    this.summaryLoading = true;
+    this.summaryFailed = false;
+    try {
+      const result: NetworkResult<UserSummary> = await service.getSummary(username);
+      if (this.loadedProfileUsername !== username || epoch !== this.profileEpoch) {
+        return;
+      }
+      if (result.success && result.data) {
+        this.summaryStats = result.data.stats;
+        this.topBadges = result.data.topBadges;
+        UserProfileCache.setSummary(username, result.data);
+        Log.i(`${LOG_TAG} summary loaded badges=${result.data.topBadges.length}`);
+      } else {
+        this.summaryFailed = true;
+        Log.i(`${LOG_TAG} summary load failed status=${result.statusCode}`);
+      }
+    } catch (_) {
+      if (epoch === this.profileEpoch) this.summaryFailed = true;
+    } finally {
+      if (epoch === this.profileEpoch) this.summaryLoading = false;
     }
   }
 
   private async loadActivity(service: UserProfileService, username: string): Promise<void> {
-    const result: NetworkResult<UserActivityItem[]> = await service.getRecentActivity(username);
-    if (this.loadedProfileUsername !== username) {
-      return;
-    }
-    if (result.success && result.data) {
-      this.recentActivity = result.data;
-      UserProfileCache.setActivity(username, result.data);
-      Log.i(`${LOG_TAG} recent activity loaded count=${result.data.length}`);
-    } else {
-      Log.i(`${LOG_TAG} recent activity load failed status=${result.statusCode}`);
+    if (this.activityLoading) return;
+    const epoch: number = this.profileEpoch;
+    this.activityLoading = true;
+    this.activityFailed = false;
+    try {
+      const result: NetworkResult<UserActivityItem[]> = await service.getRecentActivity(username);
+      if (this.loadedProfileUsername !== username || epoch !== this.profileEpoch) {
+        return;
+      }
+      if (result.success && result.data) {
+        this.recentActivity = result.data;
+        this.activityLoaded = true;
+        UserProfileCache.setActivity(username, result.data);
+        Log.i(`${LOG_TAG} recent activity loaded count=${result.data.length}`);
+      } else {
+        this.activityFailed = true;
+        Log.i(`${LOG_TAG} recent activity load failed status=${result.statusCode}`);
+      }
+    } catch (_) {
+      if (epoch === this.profileEpoch) this.activityFailed = true;
+    } finally {
+      if (epoch === this.profileEpoch) this.activityLoading = false;
     }
   }
 

@@ -16,6 +16,8 @@ import { VideoTranscodeHooks, VideoTranscodePlan } from '../../services/upload/V
 import { SiteSettingsService, SiteUploadSettings } from '../../services/site/SiteSettingsService';
 import { SiteCapabilities } from '../../services/site/SiteCapabilities';
 import { LoginGate } from '../../services/session/LoginGate';
+import { SessionEventBus } from '../../services/session/SessionEventBus';
+import { CurrentSite } from '../../services/site/CurrentSite';
 import { MarkdownRenderService } from '../../services/content/MarkdownRenderService';
 import { EmojiPreviewHtml } from '../../services/content/EmojiPreviewHtml';
 import { MarkdownToolbar, ToolbarSpecial } from '../components/MarkdownToolbar';
@@ -73,6 +75,24 @@ enum ComposerMode {
   Edit = 'edit',
   Preview = 'preview'
 }
+
+// 新主题编辑器跨离页实例共用保存队列。失败快照只驻内存，按站点/会话/续写 key 隔离。
+class ComposerDraftState {
+  draftKey: string = '';
+  entryKey: string = '';
+  sequence: number = 0;
+  pending?: SaveTopicDraftInput;
+  recovery?: SaveTopicDraftInput;
+  inFlight: Promise<void> | null = null;
+  published: boolean = false;
+  publishPending: boolean = false;
+  guard: DraftPublishRaceGuard = new DraftPublishRaceGuard();
+}
+// states 只按真实服务器 key 定位；entries 只选择某入口当前应恢复的未保存内容。
+// 发表中的 state 永不被替换，否则旧清理仍可能删除同 key 的新输入。
+const composerDraftStates: Map<string, ComposerDraftState> = new Map();
+const composerDraftEntries: Map<string, ComposerDraftState> = new Map();
+let composerDraftTimestamp: number = 0;
 
 // 全屏 Markdown 编辑页:TextArea 源码 + 工具栏 + 图片上传 + 编辑/预览「一境到底」切换 + 发送。
 // 只产出 markdown 文本经 onSubmit 交回上层提交(复用详情页现有 createReply 链路);
@@ -191,6 +211,9 @@ export struct ComposerPage {
   private draftRaceGuard: DraftPublishRaceGuard = new DraftPublishRaceGuard();
   // 在途的那次草稿保存。发表成功后先把它收干,删除才可能命中最新序号。
   private draftSaveInFlight: Promise<void> | null = null;
+  private draftOwnerEpoch: number = -1;
+  private draftOwnerSession: number = -1;
+  private sharedDraftState?: ComposerDraftState;
 
   @State private text: string = '';
   @State private mode: ComposerMode = ComposerMode.Edit;
@@ -264,6 +287,7 @@ export struct ComposerPage {
       this.selectedTags = this.initialTags.slice();
       this.draftKey = this.initialDraftKey;
       this.draftSequence = this.initialDraftSequence;
+      this.bindDraftState();
       if (this.categoryId >= 0) {
         this.refreshSelectedCategoryVisual();
       }
@@ -384,103 +408,177 @@ export struct ComposerPage {
 
   // 任一可存字段变化时调用:标脏 + 防抖排一次保存(停止输入 DRAFT_SAVE_DEBOUNCE_MS 后才真发)。
   private scheduleDraftSave(): void {
-    if (!this.composeTopic || this.draftPublished) {
+    if (!this.composeTopic || this.draftPublished || !this.isDraftOwnerCurrent()) {
       return;
     }
     this.draftDirty = true;
+    if (this.sharedDraftState) {
+      if (this.draftHasContent()) {
+        this.sharedDraftState.recovery = this.captureDraftInput();
+      } else {
+        this.sharedDraftState.recovery = undefined;
+        this.sharedDraftState.pending = undefined;
+      }
+    }
     if (this.draftDebounceTimer !== -1) {
       clearTimeout(this.draftDebounceTimer);
     }
-    if (this.draftHasContent()) {
+    if (this.draftHasContent() && !this.sharedDraftState?.publishPending) {
       // 用户又改了内容:那是还没发出去的另一个草稿,恢复保存能力(submit 起点会抑制)。
       this.draftRaceGuard.noteUserEdit();
     }
     this.draftDebounceTimer = setTimeout(() => {
       this.draftDebounceTimer = -1;
-      this.draftSaveInFlight = this.saveDraftNow();
+      this.saveDraftNow();
     }, DRAFT_SAVE_DEBOUNCE_MS);
   }
 
-  private async saveDraftNow(): Promise<void> {
-    if (!this.draftService || !this.composeTopic || this.draftPublished) {
-      return;
+  private bindDraftState(): void {
+    this.draftOwnerEpoch = CurrentSite.epoch;
+    this.draftOwnerSession = SessionEventBus.getCurrentVersion();
+    const key: string = `${this.draftOwnerEpoch}:${this.draftOwnerSession}:${this.initialDraftKey || 'new'}`;
+    let state: ComposerDraftState | undefined = composerDraftEntries.get(key);
+    if (state === undefined) {
+      // 新内容先恢复；它保存成功后，较早的失败发布仍能从原入口恢复，不能被新槽覆盖丢失。
+      composerDraftStates.forEach((candidate: ComposerDraftState) => {
+        if (candidate.entryKey === key && candidate.recovery !== undefined &&
+          !candidate.publishPending && !candidate.published) state = candidate;
+      });
+      if (state === undefined && this.initialDraftKey.length > 0) state = composerDraftStates.get(key);
     }
-    if (this.draftRaceGuard.isSuppressed()) {
-      return;
+    const needsSeparateKey: boolean = state !== undefined && (state.publishPending || state.published);
+    if (state === undefined || needsSeparateKey || (this.initialDraftKey.length === 0 &&
+      !state.recovery && !state.inFlight)) {
+      state = new ComposerDraftState();
+      state.entryKey = key;
+      // 任何入口在发布/清理期间重新编辑都使用新服务器 key，旧 DELETE 只能命中旧草稿。
+      state.draftKey = needsSeparateKey ? '' : this.draftKey;
+      state.sequence = needsSeparateKey ? 0 : this.draftSequence;
+      if (state.draftKey.length > 0) composerDraftStates.set(key, state);
     }
-    if (!this.draftHasContent()) {
-      return;
+    composerDraftEntries.set(key, state);
+    if (this.initialDraftKey.length > 0 && state.draftKey === this.initialDraftKey &&
+      !state.inFlight && !state.pending && !state.recovery) {
+      state.sequence = Math.max(state.sequence, this.draftSequence);
     }
-    // 已有保存在途:标记仍脏,等它回来后由收尾逻辑或下次输入再补。
-    if (this.draftSaving) {
-      return;
+    this.sharedDraftState = state;
+    this.draftRaceGuard = state.guard;
+    this.draftKey = state.draftKey;
+    this.draftSequence = state.sequence;
+    const saved: SaveTopicDraftInput | undefined = state.publishPending ? undefined : state.recovery;
+    if (saved !== undefined) {
+      this.title = saved.title;
+      this.text = saved.reply;
+      this.categoryId = saved.categoryId;
+      this.selectedTags = saved.tags.map((tag: DraftTagRef): TagSuggestion =>
+        ({ id: tag.id, name: tag.name, text: tag.name, count: 0 }));
+      this.draftDirty = true;
     }
-    // 首次保存现生成 key(对齐官方 new_topic_<毫秒时间戳>)。
-    if (this.draftKey.length === 0) {
-      this.draftKey = `new_topic_${Date.now()}`;
-    }
-    this.draftSaving = true;
-    this.draftDirty = false;
+  }
 
-    const tags: DraftTagRef[] = this.selectedTags.map((t: TagSuggestion): DraftTagRef => {
-      const ref: DraftTagRef = { id: t.id, name: t.name };
-      return ref;
-    });
-    const input: SaveTopicDraftInput = {
-      draftKey: this.draftKey,
-      sequence: this.draftSequence,
+  private isDraftOwnerCurrent(): boolean {
+    return CurrentSite.isCurrentEpoch(this.draftOwnerEpoch) &&
+      SessionEventBus.getCurrentVersion() === this.draftOwnerSession;
+  }
+
+  private captureDraftInput(): SaveTopicDraftInput {
+    const state: ComposerDraftState = this.sharedDraftState!;
+    if (state.draftKey.length === 0) {
+      do {
+        composerDraftTimestamp = Math.max(Date.now(), composerDraftTimestamp + 1);
+        state.draftKey = `new_topic_${composerDraftTimestamp}`;
+      } while (composerDraftStates.has(`${this.draftOwnerEpoch}:${this.draftOwnerSession}:${state.draftKey}`));
+    }
+    // 首页的新主题与草稿箱的显式续写入口必须指向同一状态，避免另起保存/覆盖失败恢复。
+    composerDraftStates.set(`${this.draftOwnerEpoch}:${this.draftOwnerSession}:${state.draftKey}`, state);
+    this.draftKey = state.draftKey;
+    return {
+      draftKey: state.draftKey,
+      sequence: state.sequence,
       title: this.title.trim(),
       categoryId: this.categoryId,
-      tags: tags,
+      tags: this.selectedTags.map((tag: TagSuggestion): DraftTagRef => ({ id: tag.id, name: tag.name })),
       reply: this.text,
       composerTimeMs: this.appearTimeMs > 0 ? Date.now() - this.appearTimeMs : 0,
       typingTimeMs: this.firstTypeTimeMs > 0 ? Date.now() - this.firstTypeTimeMs : 0
     };
-    const startGeneration: number = this.draftRaceGuard.getGeneration();
-    const result: NetworkResult<number> = await this.draftService.saveTopicDraft(input);
-    this.draftSaving = false;
-    if (result.success && result.data !== undefined) {
-      // 服务端回的序号是下次该带的,存回去,否则下次保存会因序号过期被拒。
-      this.draftSequence = result.data;
-      if (this.draftRaceGuard.isLateSave(startGeneration)) {
-        // 这次保存跨过了发表:内容已经变成帖子了,谁写脏谁擦干净。
-        await this.purgeLateDraft();
-        return;
-      }
-      Log.i(`${LOG_TAG} draft saved key=${this.draftKey} seq=${this.draftSequence}`);
-    } else {
-      // 存失败不打扰用户(草稿是兜底能力),标回脏,下次输入或关闭时再试。
-      this.draftDirty = true;
-      Log.i(`${LOG_TAG} draft save failed status=${result.statusCode}`);
-    }
   }
 
-  // 删掉一次「迟到但已写进服务端」的草稿:那次保存已把内容写进了服务端,行一定在,
-  // 拿**它刚落地的序号**删才打得中。这里不看序号大小:新主题草稿的 key 是本次现生成的,
-  // 首次保存走的是 INSERT 分支、回的序号就是 0 —— 0 照样删得掉(上游 Draft#clear 比对的是
-  // DraftSequence.current,新 key 没有 draft_sequences 行,current 正是 0)。
-  private async purgeLateDraft(): Promise<void> {
-    if (!this.draftService) {
-      return;
+  private saveDraftNow(): Promise<void> {
+    const state: ComposerDraftState | undefined = this.sharedDraftState;
+    if (!this.draftService || !this.composeTopic || !state || state.published ||
+      !this.isDraftOwnerCurrent() || !this.draftHasContent()) {
+      return Promise.resolve();
     }
-    const sequence: number = this.draftSequence;
-    Log.i(`${LOG_TAG} purge late draft key=${this.draftKey} seq=${sequence}`);
-    const result: NetworkResult<boolean> = await this.draftService.deleteDraft(this.draftKey, sequence);
-    if (result.success) {
-      this.draftSequence = 0;
+    // 先拍完整快照再排队；关闭时不得因为前一笔正在保存而吞掉这次输入。
+    const snapshot: SaveTopicDraftInput = this.captureDraftInput();
+    state.recovery = snapshot;
+    if (state.guard.isSuppressed()) return state.inFlight ?? Promise.resolve();
+    state.pending = snapshot;
+    this.draftDirty = false;
+    if (state.inFlight !== null) return state.inFlight;
+    const pending: Promise<void> = this.drainDraftSaves(state).finally(() => {
+      if (state.inFlight === pending) state.inFlight = null;
+      if (this.draftSaveInFlight === pending) this.draftSaveInFlight = null;
+      if (!state.recovery && !state.pending && !state.publishPending) {
+        composerDraftEntries.forEach((entry: ComposerDraftState, key: string) => {
+          if (entry === state) composerDraftEntries.delete(key);
+        });
+      }
+    });
+    state.inFlight = pending;
+    this.draftSaveInFlight = pending;
+    return pending;
+  }
+
+  private async drainDraftSaves(state: ComposerDraftState): Promise<void> {
+    while (state.pending !== undefined && this.isDraftOwnerCurrent() &&
+      !state.published && !state.guard.isSuppressed()) {
+      const input: SaveTopicDraftInput = state.pending;
+      state.pending = undefined;
+      input.sequence = state.sequence;
+      this.draftSaving = true;
+      let result: NetworkResult<number>;
+      try {
+        result = await this.draftService!.saveTopicDraft(input);
+      } catch (_) {
+        this.draftDirty = true;
+        this.draftSaving = false;
+        return; // 保留最新恢复快照，下次显式保存再试，不能无限重试。
+      }
+      this.draftSaving = false;
+      if (!this.isDraftOwnerCurrent()) return;
+      if (!result.success || result.data === undefined) {
+        this.draftDirty = true;
+        return;
+      }
+      state.sequence = result.data;
+      this.draftSequence = result.data;
+      // 旧保存只能释放自己的快照，不能抹掉另一实例刚输入/排队的内容。
+      if (state.recovery === input) state.recovery = undefined;
     }
   }
 
   // 发表成功后删掉对应草稿,否则已发出的帖子还会在草稿列表里挂着。
   private async deleteDraftAfterPublish(): Promise<void> {
     this.draftPublished = true;
+    const state: ComposerDraftState | undefined = this.sharedDraftState;
+    if (state !== undefined) {
+      state.published = true;
+      state.publishPending = false;
+      state.pending = undefined;
+      state.recovery = undefined;
+      composerDraftEntries.forEach((entry: ComposerDraftState, key: string) => {
+        if (entry === state) composerDraftEntries.delete(key);
+      });
+    }
     if (this.draftDebounceTimer !== -1) {
       clearTimeout(this.draftDebounceTimer);
       this.draftDebounceTimer = -1;
     }
     // 先把在途的那次保存收干:不等就会出现真机日志里那种次序 —— DELETE 拿旧序号先走
     // (Discourse 对不匹配序号静默 no-op 却回 OK),POST /drafts 后落地,草稿箱留下已发布的内容。
-    const pending: Promise<void> | null = this.draftSaveInFlight;
+    const pending: Promise<void> | null = state?.inFlight ?? this.draftSaveInFlight;
     if (pending !== null) {
       this.draftSaveInFlight = null;
       try {
@@ -489,14 +587,14 @@ export struct ComposerPage {
         // 草稿是兜底能力,收尾失败不拖累发表。
       }
     }
-    if (!this.draftService || this.draftKey.length === 0) {
+    if (!this.draftService || this.draftKey.length === 0 || !this.isDraftOwnerCurrent()) {
       return;
     }
     // 先问服务端现状、再按权威序号删:本地这个序号可能因为一次「被我们 15s 超时判死、服务端
     // 却写成了」的保存而过期,拿过期序号直接删会**静默落空**却回 OK(见 DraftService 那段注释)。
     // 现状说没有行就连 DELETE 都不发。
     const result: NetworkResult<boolean> = await this.draftService.deleteDraftByServerState(this.draftKey);
-    if (result.success) {
+    if (result.success && this.isDraftOwnerCurrent()) {
       const deletedRow: boolean = result.data === true;
       this.draftSequence = 0;
       if (deletedRow) {
@@ -862,6 +960,11 @@ export struct ComposerPage {
     const composerMs: number = this.appearTimeMs > 0 ? Date.now() - this.appearTimeMs : 0;
     // 起点立在请求之前:在途的草稿保存回包时能认出自己跨过了发表,新的保存也先挡一手。
     if (this.composeTopic) {
+      if (!this.isDraftOwnerCurrent() || this.sharedDraftState?.publishPending) {
+        this.isSubmitting = false;
+        return;
+      }
+      if (this.sharedDraftState) this.sharedDraftState.publishPending = true;
       this.draftRaceGuard.beginPublish();
     }
     let ok: boolean = false;
@@ -878,6 +981,8 @@ export struct ComposerPage {
     if (!ok && this.composeTopic) {
       // 没发出去:内容仍在框里等重试,草稿能力恢复。
       this.draftRaceGuard.noteUserEdit();
+      if (this.sharedDraftState) this.sharedDraftState.publishPending = false;
+      this.draftDirty = true;
     }
     if (ok) {
       // 已发出:删掉对应草稿,免得草稿列表里留一条已发布的。失败不拦关闭(草稿残留可手动删)。

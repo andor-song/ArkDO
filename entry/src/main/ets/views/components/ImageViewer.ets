@@ -9,6 +9,7 @@ import { showToast } from '../../common/utils/Toast';
 import { ContentImageCache } from '../../services/network/ContentImageCache';
 import { BlockedImageHosts } from '../../services/network/BlockedImageHosts';
 import { image } from '@kit.ImageKit';
+import { PublicSiteImageCache } from '../../services/site/reader/PublicSiteImageCache';
 
 /**
  * 一张待浏览的图片：url 为首选（原图 href，高清），优化图作为兜底。
@@ -91,6 +92,11 @@ export struct ImageViewer {
   @Local bridgeImages: Map<string, image.PixelMap> = new Map();
   // 已向桥发起过取图的 URL(无论成败),避免重复排队与失败后无限重试。
   private bridgeRequested: Set<string> = new Set();
+  @Local publicImages: Map<string, string> = new Map();
+  @Local publicFailures: string[] = [];
+  private publicRequested: Set<string> = new Set();
+  private publicSources: Map<string, string> = new Map();
+  private publicDisposed: boolean = false;
   @Local failedIndexes: number[] = [];
   // 高清原图已加载完成的页下标（隐藏该页 loading 指示）
   @Local loadedIndexes: number[] = [];
@@ -133,6 +139,7 @@ export struct ImageViewer {
   }
 
   aboutToAppear(): void {
+    this.publicDisposed = false;
     this.currentIndex = this.clampIndex(this.startIndex);
     // 状态栏高度读全局插图(ImmersiveWindow 维护):预览打开时状态栏可能已被隐藏,
     // 此刻查 getWindowAvoidArea 会得 0,关闭按钮就会顶进挖孔/刘海区;AppStorage 里是冻结的真实高度。
@@ -152,6 +159,10 @@ export struct ImageViewer {
     this.contentOpacity = 0;
     this.contentScale = FADE_SCALE;
     this.backdropAlpha = 0;
+  }
+
+  aboutToDisappear(): void {
+    this.publicDisposed = true;
   }
 
   build() {
@@ -174,6 +185,9 @@ export struct ImageViewer {
             // 渐进加载：底层优化图（已缓存、秒显占位，避免高清图未回来时纯黑），
             // 顶层高清原图加载完成后覆盖；高清失败则回退优化图。
             Stack() {
+              if (PublicSiteImageCache.supports(this.placeholderUrl(ri.index))) {
+                this.publicImageLayer(this.placeholderUrl(ri.index), ri.index, true)
+              } else {
               Image(this.sourceFor(this.placeholderUrl(ri.index)))
                 .objectFit(ImageFit.Contain)
                 .width('100%')
@@ -182,7 +196,11 @@ export struct ImageViewer {
                 .onError(() => {
                   this.requestBridgeImage(this.placeholderUrl(ri.index));
                 })
+              }
 
+              if (PublicSiteImageCache.supports(this.resolveUrl(ri.index))) {
+                this.publicImageLayer(this.resolveUrl(ri.index), ri.index, false)
+              } else {
               Image(this.sourceFor(this.resolveUrl(ri.index)))
                 .objectFit(ImageFit.Contain)
                 .width('100%')
@@ -199,6 +217,7 @@ export struct ImageViewer {
                   // 受限网络下优化图同样是原生直载,不兜底一样白。放在 markFailed 之后是为了不白取原图。
                   this.requestBridgeImage(this.resolveUrl(ri.index));
                 })
+              }
             }
             .width('100%')
             .height('100%')
@@ -224,7 +243,12 @@ export struct ImageViewer {
       })
 
       // 高清原图加载中的转圈（当前页未就绪且未失败时显示；优化图已垫底，仅提示高清在路上）
-      if (!this.isLoaded(this.currentIndex) && this.failedIndexes.indexOf(this.currentIndex) < 0) {
+      if (this.publicFailures.includes(this.resolveUrl(this.currentIndex))) {
+        Column({ space: 12 }) {
+          Text('图片暂未加载').fontColor(ON_DARK_FG).fontSize(15)
+          Button('重试').onClick(() => this.retryPublicImage(this.resolveUrl(this.currentIndex)))
+        }.width('100%').height('100%').justifyContent(FlexAlign.Center).opacity(this.contentOpacity)
+      } else if (!this.isLoaded(this.currentIndex) && this.failedIndexes.indexOf(this.currentIndex) < 0) {
         Column() {
           LoadingProgress()
             .width(44)
@@ -625,6 +649,9 @@ export struct ImageViewer {
     if (url.length === 0) {
       return '';
     }
+    if (PublicSiteImageCache.supports(url)) {
+      return this.publicSourceFor(url);
+    }
     const bridged: image.PixelMap | undefined = this.bridgeImages.get(url);
     if (bridged) {
       return bridged;
@@ -647,6 +674,7 @@ export struct ImageViewer {
    * (设计上就要回退优化图),拿它当"域名走不通"的证据会误伤。判定统一由正文那边攒。
    */
   private requestBridgeImage(url: string): void {
+    if (PublicSiteImageCache.supports(url)) { this.requestPublicImage(url); return; }
     if (url.length === 0 || this.bridgeRequested.has(url)) {
       return;
     }
@@ -667,6 +695,84 @@ export struct ImageViewer {
       .catch(() => {
         this.onBridgeImageFailed(url);
       });
+  }
+
+  private requestPublicImage(url: string): void {
+    if (this.closing || this.publicDisposed || this.publicRequested.has(url) || this.publicFailures.includes(url) ||
+      !PublicSiteImageCache.supports(url)) return;
+    // 预览只预取当前与相邻页,避免一次为长帖全部大图排队。
+    if (!this.images.some((item: ViewerImage, index: number) => Math.abs(index - this.currentIndex) <= 1 &&
+      (item.url === url || item.fallbackUrl === url))) return;
+    this.publicRequested.add(url);
+    PublicSiteImageCache.load(this.getUIContext().getHostContext() as common.Context, url).then((path: string) => {
+      this.publicRequested.delete(url);
+      if (this.closing || this.publicDisposed) return;
+      if (!path) { this.markPublicFailure(url); return; }
+      const next: Map<string, string> = new Map(this.publicImages);
+      next.set(url, path);
+      this.publicImages = next;
+    }).catch(() => {
+      this.publicRequested.delete(url);
+      if (!this.closing && !this.publicDisposed) this.markPublicFailure(url);
+    });
+  }
+
+  private publicSourceFor(url: string): string {
+    if (this.publicFailures.includes(url)) return '';
+    // build 必须读取 @Local,下载完成替换 Map 后 ArkUI V2 才会刷新该图片节点。
+    const observed: string | undefined = this.publicImages.get(url);
+    // 以共享缓存实际文件为准:长帖翻页时旧文件可能已被容量上限淘汰。
+    const path: string = PublicSiteImageCache.getCached(this.getUIContext().getHostContext() as common.Context, url);
+    if (path) {
+      const source: string = `file://${observed === path ? observed : path}`;
+      this.publicSources.set(url, source);
+      return source;
+    }
+    this.publicSources.delete(url);
+    this.requestPublicImage(url);
+    return '';
+  }
+
+  @Builder
+  private publicImageLayer(url: string, index: number, placeholder: boolean) {
+    ForEach([this.publicSourceFor(url)], (source: string) => {
+      if (source.length > 0) {
+        Image(source)
+          .objectFit(ImageFit.Contain).width('100%').height('100%').draggable(false)
+          .onComplete((event) => {
+            if (!placeholder && (event?.loadingStatus ?? 1) === 1 && this.isCurrentPublicSource(url, source)) {
+              this.markLoaded(index);
+            }
+          })
+          .onError(() => {
+            if (this.isCurrentPublicSource(url, source)) this.markPublicFailure(url);
+          })
+      }
+    }, (source: string) => source)
+  }
+
+  private isCurrentPublicSource(url: string, source: string): boolean {
+    if (this.closing || this.publicDisposed || this.publicFailures.includes(url)) return false;
+    // 校验绑定给节点的来源,不要求文件仍存在:文件被回收后的读取错误同样需要显示重试。
+    return this.publicSources.get(url) === source;
+  }
+
+  private markPublicFailure(url: string): void {
+    if (!this.publicFailures.includes(url)) this.publicFailures = this.publicFailures.concat([url]);
+    this.loadedIndexes = this.loadedIndexes.filter((index: number) => this.resolveUrl(index) !== url);
+  }
+
+  private retryPublicImage(url: string): void {
+    if (!PublicSiteImageCache.supports(url)) return;
+    this.publicSources.delete(url);
+    PublicSiteImageCache.discard(url);
+    this.publicRequested.delete(url);
+    this.publicFailures = this.publicFailures.filter((item: string) => item !== url);
+    this.loadedIndexes = this.loadedIndexes.filter((index: number) => this.resolveUrl(index) !== url);
+    const next: Map<string, string> = new Map(this.publicImages);
+    next.delete(url);
+    this.publicImages = next;
+    this.requestPublicImage(url);
   }
 
   private applyBridgeImage(url: string, pixelMap: image.PixelMap): void {

@@ -1,6 +1,8 @@
 import { ForumOnboardingPage } from '../views/pages/ForumOnboardingPage';
 import { RootTabPage } from '../views/pages/RootTabPage';
-import { ACTIVE_FORUM_URL_KEY, bumpTick, HOME_COMPOSER_BACK_TICK_KEY, HOME_COMPOSER_VISIBLE_KEY,
+import { SiteForumRoot } from '../views/pages/SiteForumRoot';
+import { ForumProvider } from '../services/site/ForumProvider';
+import { ACTIVE_FORUM_URL_KEY, bumpTick, CATEGORY_SHEET_VISIBLE_KEY, HOME_COMPOSER_BACK_TICK_KEY, HOME_COMPOSER_VISIBLE_KEY,
   IMAGE_VIEWER_BACK_TICK_KEY, IMAGE_VIEWER_VISIBLE_KEY, SEARCH_OVERLAY_BACK_TICK_KEY,
   SEARCH_OVERLAY_VISIBLE_KEY } from '../common/constants/StorageKeys';
 
@@ -11,6 +13,7 @@ struct Index {
   // 主界面的任何一屏都进不去,故顶替成引导页。用户添完第一个论坛,该镜像被写入,
   // 本组件重建为主界面 —— 引导只在这一条件下出现,不需要额外的「是否已引导过」标记。
   @StorageProp(ACTIVE_FORUM_URL_KEY) private activeForumUrl: string = '';
+  private siteBack: () => boolean = () => false;
   // 搜索覆盖层可见态镜像:SearchFlow 不进主 Navigation 栈,系统返回键需在此拦截后交给它处理。
   @StorageProp(SEARCH_OVERLAY_VISIBLE_KEY) private searchOverlayVisible: boolean = false;
   // 图片预览可见态镜像:同为根级浮层,返回键在此拦截(翻回上一张/首图关闭,由 ImageViewer 消费)。
@@ -22,6 +25,11 @@ struct Index {
     Column() {
       if (this.activeForumUrl.length === 0) {
         ForumOnboardingPage()
+      } else if (ForumProvider.kind(this.activeForumUrl) !== 'discourse') {
+        ForEach([this.activeForumUrl], (url: string) => {
+          SiteForumRoot({ baseUrl: url,
+            onBackReady: (handler: () => boolean) => { this.siteBack = handler; } })
+        }, (url: string) => url)
       } else {
         RootTabPage()
       }
@@ -41,6 +49,9 @@ struct Index {
       bumpTick(IMAGE_VIEWER_BACK_TICK_KEY);
       return true;
     }
+    if (ForumProvider.kind(this.activeForumUrl) !== 'discourse') {
+      return this.siteBack();
+    }
     if (this.searchOverlayVisible) {
       bumpTick(SEARCH_OVERLAY_BACK_TICK_KEY);
       return true;
@@ -48,6 +59,10 @@ struct Index {
     // 首页发帖浮层:开着就消费返回键,bump tick 让 HomePage 关闭。
     if (this.homeComposerVisible) {
       bumpTick(HOME_COMPOSER_BACK_TICK_KEY);
+      return true;
+    }
+    if ((AppStorage.get(CATEGORY_SHEET_VISIBLE_KEY) as boolean | undefined) ?? false) {
+      AppStorage.setOrCreate(CATEGORY_SHEET_VISIBLE_KEY, false);
       return true;
     }
     return false;

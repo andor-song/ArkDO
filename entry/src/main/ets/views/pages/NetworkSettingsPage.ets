@@ -17,6 +17,7 @@ import { buildImmersiveTitleBarStyle } from '../../common/ui/ImmersiveTitleBarSt
 // 过盾入口与刷新通行证同源(都在处理 CF 拦截),故归到一处。
 @Component
 export struct NetworkSettingsPage {
+  siteReader: boolean = false;
   // 窗口常驻全屏布局:内容层自行避让状态栏(背景层已天然铺满整屏,含状态栏条)。
   @StorageProp(SYS_TOP_INSET_KEY) private sysTopInset: number = 0;
   onBack: () => void = () => {};
@@ -28,8 +29,9 @@ export struct NetworkSettingsPage {
   // @StorageProp 变更能可靠触发重渲染)。被 DoH 配置页覆盖后 pop 回来常驻不重建,靠它
   // @Watch 重读 DoH 摘要——不依赖 @Prop 流入(NavDestination 子树不随父 @State 重建)。
   @StorageProp(SETTINGS_DOH_TICK) @Watch('onShownRefresh') private dohTick: number = 0;
-  // DoH 摘要:关闭显示"已关闭",启用显示当前生效服务器名;每次进入/重新可见即从 DohManager 重算。
+  // 保留选项名称,并明确展示该配置在当前站点是否生效。
   @State private dohSummary: string = '已关闭';
+  @State private dohSiteHint: string = '';
   // 帖子页过盾快捷入口开关(默认关),进页时从 preferences 载入。
   @State private challengeShortcutEnabled: boolean = false;
   private scroller: Scroller = new Scroller();
@@ -75,6 +77,7 @@ export struct NetworkSettingsPage {
 
         Column() {
           this.DohCell()
+          if (!this.siteReader) {
           this.HairlineInset()
           // 主动过盾:打开交互式 CF 验证页(https://linux.do/challenge)手动过 Cloudflare。
           this.SettingCell($r('sys.symbol.checkmark_shield'), '刷新 Cloudflare 通行证', '', () => {
@@ -82,6 +85,7 @@ export struct NetworkSettingsPage {
           })
           this.HairlineInset()
           this.ChallengeShortcutCell()
+          }
         }
         .cardStyle()
 
@@ -146,17 +150,19 @@ export struct NetworkSettingsPage {
       SymbolGlyph($r('sys.symbol.security_shield'))
         .fontSize(20)
         .fontColor([$r('app.color.text_secondary')])
-      Text('DoH 配置')
-        .fontSize(15)
-        .fontColor($r('app.color.text_primary'))
-        .layoutWeight(1)
-        .margin({ left: 14 })
-      if (this.dohSummary.length > 0) {
+      Column({ space: 3 }) {
+        Text('DoH 配置')
+          .fontSize(15)
+          .fontColor($r('app.color.text_primary'))
+          .width('100%')
         Text(this.dohSummary)
           .fontSize(13)
           .fontColor($r('app.color.text_faint'))
-          .margin({ right: 6 })
-      }
+          .width('100%')
+        if (this.dohSiteHint.length > 0) {
+          Text(this.dohSiteHint).fontSize(12).fontColor($r('app.color.text_secondary')).width('100%')
+        }
+      }.layoutWeight(1).margin({ left: 14, right: 6 }).alignItems(HorizontalAlign.Start)
       this.ChevronIcon()
     }
     .width('100%')
@@ -258,6 +264,8 @@ export struct NetworkSettingsPage {
     const enabled: boolean = DohManager.isEnabled(context);
     const active: DohServer = DohManager.getActiveServer(context);
     this.dohSummary = enabled ? active.name : '已关闭';
+    this.dohSiteHint = enabled && !DohManager.isActiveServerAvailableForCurrentSite(context) ?
+      '当前站点使用系统 DNS；已保留 Linux.DO 专用配置' : '';
   }
 
   private async loadChallengeShortcutEnabled(): Promise<void> {

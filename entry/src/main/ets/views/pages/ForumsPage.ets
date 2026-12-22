@@ -68,7 +68,7 @@ struct ForumEditDialog {
             this.url = value;
           })
 
-        Text('必须是基于 Discourse（开源论坛程序）搭建的站点。')
+        Text('支持 Discourse 论坛、不可躺（TangPT）和吾爱破解。切换后主界面显示所选站点。')
           .fontSize(12)
           .fontColor($r('app.color.text_faint'))
           .width('100%')
@@ -197,10 +197,7 @@ export struct ForumsPage {
           .height(immersiveTitleBarContentTopSpacer(this.sysTopInset))
         this.ForumListCard()
         this.AddButton()
-        // 只在论坛少的时候露候选:列表长了之后这块纯属占地方。
-        if (this.forums.length < 2) {
-          this.SuggestionHint()
-        }
+        this.SuggestionHint()
         this.Footnote()
         Row()
           .width('100%')
@@ -350,7 +347,7 @@ export struct ForumsPage {
   @Builder
   private SuggestionHint() {
     Column() {
-      Text('可以试试这些公开论坛')
+      Text('添加并切换到')
         .fontSize(13)
         .fontColor($r('app.color.text_faint'))
         .width('100%')
@@ -378,7 +375,7 @@ export struct ForumsPage {
           .width('100%')
           .padding({ top: 12, bottom: 12, left: CARD_PADDING, right: CARD_PADDING })
           .onClick(() => {
-            this.addForum(item.name, item.baseUrl, false);
+            this.addForum(item.name, item.baseUrl, true);
           })
 
           if (index < FORUM_SUGGESTIONS.length - 1) {
@@ -486,6 +483,10 @@ export struct ForumsPage {
     }
     const after: number = ForumPrefs.getForums(context).length;
     if (after === before) {
+      if (switchAfterAdd) {
+        this.switchTo(added);
+        return;
+      }
       promptToast(this.getUIContext(), `${added.name} 已在列表里`);
       this.reload();
       return;

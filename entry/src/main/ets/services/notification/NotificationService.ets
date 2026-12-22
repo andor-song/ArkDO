@@ -1,8 +1,9 @@
 import { Log } from '../logging/Log';
 import { User } from '../../models/User';
-import { AuthService } from '../auth/AuthService';
+import { AuthService, SessionProbe } from '../auth/AuthService';
+import { CurrentSite } from '../site/CurrentSite';
 import { WebSessionManager } from '../web/WebSessionManager';
-import { JsonNetworkClient, NetworkResult } from '../network/NetworkTypes';
+import { ChallengeState, JsonNetworkClient, NetworkResult } from '../network/NetworkTypes';
 import { AppStateEventBus } from '../session/AppStateEventBus';
 import { SessionEventBus } from '../session/SessionEventBus';
 import { CurrentUserEventBus } from '../session/CurrentUserEventBus';
@@ -68,6 +69,10 @@ export class NotificationService {
   // 第二个一模一样的会话请求 —— 真机 1.0.16 冷启动日志:arkdo_3 在 16:48:23.888 返回、
   // arkdo_4 在 23.915 又发出,相隔 27ms、同一个 8KB 响应。跳过这一次,等下一个轮询周期。
   start(snapshotFresh: boolean = false): void {
+    if (snapshotFresh) {
+      // 根页刚确认了更新的身份/凭据,此前的轮询(尤其迟到拒签)不能再盖过这份快照。
+      this.refreshSequence++;
+    }
     if (this.started) {
       if (!snapshotFresh) {
         this.refresh();
@@ -91,8 +96,8 @@ export class NotificationService {
     }
   }
 
-  // 登出/会话失效时调用:停表、退订、未读清零。
-  stop(): void {
+  // 登出时清角标;仅暂停鉴权确认时保留上次未读数,不把未知会话误当登出。
+  stop(clearUnread: boolean = true): void {
     if (!this.started) {
       return;
     }
@@ -112,45 +117,46 @@ export class NotificationService {
     }
     this.refreshSequence++; // 作废进行中的请求
     Log.i(`${LOG_TAG} stop`);
-    NotificationEventBus.publish({ unread: 0, highPriority: 0 });
+    if (clearUnread) {
+      NotificationEventBus.publish({ unread: 0, highPriority: 0 });
+    }
   }
 
   // 拉一次未读数并广播。网络/验证失败时保留上次值(不清零),仅登出才清零。
   async refresh(): Promise<void> {
     const seq: number = this.refreshSequence + 1;
     this.refreshSequence = seq;
-
-    const result: NetworkResult<User | undefined> = await this.authService.getCurrentUser();
-    if (seq !== this.refreshSequence || !this.started) {
-      return; // 已过期或已 stop
+    const siteEpoch: number = CurrentSite.epoch;
+    const sessionVersion: number = SessionEventBus.getCurrentVersion();
+    const result: NetworkResult<SessionProbe> = await this.authService.probeSession();
+    if (seq !== this.refreshSequence || !this.started || !CurrentSite.isCurrentEpoch(siteEpoch) ||
+      sessionVersion !== SessionEventBus.getCurrentVersion()) {
+      return;
     }
-
-    if (!result.success) {
+    const probe: SessionProbe | undefined = result.success ? result.data : undefined;
+    const confirmed: boolean = probe?.verdict === 'anonymous-confirmed';
+    const rejected: boolean = result.loggedOutByServer === true && result.challengeState === ChallengeState.NONE;
+    if (confirmed || rejected) {
+      // 先停排程再交原证据,不能重载宿主/请求一次后丢失最初的 404 + 拒签头。
+      this.stop(confirmed);
+      SessionEventBus.notifySessionRejected({
+        source: 'notification-poll', statusCode: result.statusCode,
+        siteEpoch: siteEpoch, sessionVersion: sessionVersion,
+        anonymousConfirmed: confirmed, tokenDeclaredDead: probe?.tokenDeclaredDead === true,
+        loggedOutByServer: result.loggedOutByServer
+      });
+      return;
+    }
+    if (probe?.verdict !== 'logged-in' || probe.user === undefined) {
       Log.i(`${LOG_TAG} refresh failed status=${result.statusCode} challenge=${result.challengeState}`);
       return;
     }
-
-    if (result.data === undefined) {
-      // 会话已失效(登出):清零。
-      NotificationEventBus.publish({ unread: 0, highPriority: 0 });
-      // 通知轮询与 RootTabPage 的会话检查是两条独立链路。轮询先发现会话失效时,
-      // 必须通知根页面清掉 currentUser,否则头像和个人中心会继续显示旧账号。
-      SessionEventBus.notifySessionChanged();
-      return;
-    }
-
-    const user: User = result.data;
-    // 刚刚用一次真实鉴权请求证明了会话是活的:顺手把 cookie 快照落盘。
-    // 磁盘快照越新,「冷启动读到过期 `_t` → 服务端判匿名」的窗口越小(真机日志里那次
-    // 后台约 1 小时后冷启动丢会话,就是快照落后于服务端轮换的形态)。
+    const user: User = probe.user;
     WebSessionManager.saveCookies('pollRefresh');
     NotificationEventBus.publish({
       unread: user.unreadNotifications !== undefined ? user.unreadNotifications : 0,
       highPriority: user.unreadHighPriorityNotifications !== undefined ? user.unreadHighPriorityNotifications : 0
     });
-    // 响应里除未读数之外的东西(侧栏自选标签/版块…)顺路转给根页面,别白扔:
-    // 这一次请求已经发了,不转的话用户在网页端改完侧栏得等到下次冷启动才生效。
-    // 采纳与否由订阅方决定,这里不碰登录态——登出仍走上面那条 SessionEventBus。
     CurrentUserEventBus.publish(user);
   }
 

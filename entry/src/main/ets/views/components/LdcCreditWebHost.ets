@@ -3,6 +3,7 @@ import webview from '@ohos.web.webview';
 import { LinuxDoConstants } from '../../common/constants/AppConstants';
 import { ArkWebNetworkBridge } from '../../services/network/ArkWebNetworkBridge';
 import { WebSessionManager } from '../../services/web/WebSessionManager';
+import { WebResourceDiagnostics } from '../../services/web/WebResourceDiagnostics';
 
 const LOG_TAG: string = '[ArkDO][LdcHost]';
 // 就绪看门狗:主框架既没 onPageEnd 也没报错(慢速僵死连接)时兜底判失败,不让调用方干等到超时。
@@ -35,23 +36,37 @@ export struct LdcCreditWebHost {
   onLoadFailed: () => void = () => {};
   // 每次主框架加载完成都回调(含 OAuth 跳转落地),登录流程据此复查 cookie。
   onPageSettled: (url: string) => void = () => {};
+  onPageStarted: () => void = () => {};
   private controller: webview.WebviewController = new webview.WebviewController();
+  private resourceDiagnostics: WebResourceDiagnostics = new WebResourceDiagnostics('LdcCreditWebHost');
   private hasNotifiedReady: boolean = false;
   private hasReportedFailure: boolean = false;
   private bootWatchdogTimer: number = -1;
+  private controllerAttached: boolean = false;
+  private active: boolean = false;
+  private documentProbeSequence: number = 0;
+  private hostDocumentUrl: string = '';
+  private allowsOAuthRedirect: boolean = false;
 
   aboutToAppear(): void {
     webview.WebviewController.initializeWebEngine();
     WebSessionManager.configureCookieAccess('LdcCreditWebHost');
-    this.startBootWatchdog();
+    this.active = true;
+    this.bridge.setHostReloadHandler((): boolean => this.loadHostDocument(this.initialUrl));
+    this.beginHostAttempt(this.initialUrl);
   }
 
   aboutToDisappear(): void {
+    this.active = false;
+    this.documentProbeSequence++;
     this.clearBootWatchdog();
+    this.bridge.setHostReloadHandler(undefined);
+    this.bridge.invalidateHostDocument();
+    this.bridge.forceHostReady('creditDisappear');
   }
 
   build() {
-    Web({ src: this.initialUrl, controller: this.controller })
+    Web({ src: this.hostDocumentUrl, controller: this.controller })
       .javaScriptAccess(true)
       .domStorageAccess(true)
       .databaseAccess(true)
@@ -61,26 +76,38 @@ export struct LdcCreditWebHost {
       .cacheMode(CacheMode.Default)
       .javaScriptProxy(this.bridge.createJavaScriptProxy(this.controller))
       .onControllerAttached(() => {
+        this.controllerAttached = true;
         WebSessionManager.applyUserAgent(this.controller, 'LdcCreditWebHost');
       })
+      .onPageBegin(() => {
+        this.resourceDiagnostics.beginNavigation();
+        this.documentProbeSequence++;
+        this.bridge.invalidateHostDocument();
+        this.bridge.markHostReloading();
+        this.hasNotifiedReady = false;
+        this.startBootWatchdog();
+        this.onPageStarted();
+      })
       .onErrorReceive((event: OnErrorReceiveEvent) => {
-        if (this.hasNotifiedReady || !event.request.isMainFrame()) {
+        try {
+          const diagnostic: string = this.resourceDiagnostics.failure(
+            event.request.getRequestUrl(), event.request.isMainFrame(), event.error.getErrorCode());
+          if (diagnostic.length > 0) Log.i(diagnostic);
+        } catch (_) {
+          // 诊断读取失败不能影响原有加载失败判定。
+        }
+        if (!event.request.isMainFrame()) {
           return;
         }
         Log.i(`${LOG_TAG} main frame error code=${event.error.getErrorCode()} info=${event.error.getErrorInfo()}`);
         this.reportLoadFailed('errorReceive');
       })
+      .onResourceLoad((event: OnResourceLoadEvent) => {
+        const diagnostic: string = this.resourceDiagnostics.resource(event.url);
+        if (diagnostic.length > 0) Log.i(diagnostic);
+      })
       .onPageEnd((event: OnPageEndEvent) => {
-        this.clearBootWatchdog();
-        WebSessionManager.saveCookies('LdcCreditWebHost');
-        this.bridge.attachController(this.controller);
-        this.bridge.markHostReady();
-        if (!this.hasNotifiedReady) {
-          this.hasNotifiedReady = true;
-          Log.i(`${LOG_TAG} host ready`);
-          this.onReady();
-        }
-        this.onPageSettled(event.url);
+        this.verifyHostDocument(event.url);
       })
       .width('100%')
       .height('100%')
@@ -91,25 +118,76 @@ export struct LdcCreditWebHost {
 
   // 导航到 credit 站内页(登录流程用:让用户在真实页面里走完 LinuxDO OAuth)。
   private onNavTargetChanged(): void {
-    const url: string = this.navTarget;
-    if (url.length === 0) {
-      return;
-    }
+    if (this.navTarget.length > 0) this.loadHostDocument(this.navTarget);
+  }
+
+  private beginHostAttempt(url: string): void {
+    // Cookie 轮询可能先收起登录 UI，当前 OAuth 导航仍需接受不带引导标记的最终回跳。
+    this.allowsOAuthRedirect = this.interactive;
+    this.documentProbeSequence++;
+    this.hasNotifiedReady = false;
+    this.bridge.invalidateHostDocument();
+    this.bridge.markHostLoadIssued();
+    const separator: string = url.indexOf('?') >= 0 ? '&' : '?';
+    this.hostDocumentUrl = `${url}${separator}_arkdo_credit_host=${this.bridge.getHostGeneration()}`;
+    this.startBootWatchdog();
+  }
+
+  private loadHostDocument(url: string): boolean {
+    if (!this.active || !this.controllerAttached) return false;
+    this.beginHostAttempt(url);
+    this.onPageStarted();
     try {
-      this.bridge.markHostLoadIssued();
-      this.controller.loadUrl(url);
-    } catch (error) {
-      // loadUrl 抛异常时不会有后续 onPageEnd,立即放行等待者以免请求悬住。
-      this.bridge.markHostReady();
-      Log.i(`${LOG_TAG} loadUrl failed error=${JSON.stringify(error)}`);
+      this.controller.loadUrl(this.hostDocumentUrl);
+      return true;
+    } catch (_) {
+      this.reportLoadFailed('navigation');
+      return false;
     }
   }
 
+  private async verifyHostDocument(url: string): Promise<void> {
+    if (!this.active) return;
+    const probe: number = ++this.documentProbeSequence;
+    const generation: number = this.bridge.getHostGeneration();
+    const expected: string = JSON.stringify(this.hostDocumentUrl);
+    // OAuth 的中间页可以跨源，但只有实际 credit 完整文档才可执行数据请求。
+    // 隐藏的引导/重试同时要求当前导航标记，不能接受旧文档的迟到完成回调。
+    const markerCheck: string = this.allowsOAuthRedirect ? 'true' :
+      "actual.searchParams.get('_arkdo_credit_host')===expected.searchParams.get('_arkdo_credit_host')";
+    const script: string = `(function(){try{const expected=new URL(${expected});` +
+      `const actual=new URL(document.documentURI);return document.readyState==='complete' && ` +
+      `actual.origin===expected.origin && location.origin===expected.origin && ${markerCheck};}catch(_){return false;}})()`;
+    let result: string = '';
+    try {
+      result = await this.controller.runJavaScript(script);
+    } catch (_) {
+      // 继续由本次看门狗给出有界失败。
+    }
+    if (!this.active || probe !== this.documentProbeSequence || generation !== this.bridge.getHostGeneration()) return;
+    if (result !== 'true') {
+      this.onPageSettled(url);
+      return;
+    }
+    this.clearBootWatchdog();
+    WebSessionManager.saveCookies('LdcCreditWebHost');
+    this.bridge.attachController(this.controller);
+    this.bridge.markHostReady(generation);
+    if (!this.hasNotifiedReady) {
+      this.hasNotifiedReady = true;
+      this.onReady();
+    }
+    this.onPageSettled(url);
+  }
+
   private reportLoadFailed(reason: string): void {
-    if (this.hasNotifiedReady || this.hasReportedFailure) {
+    if (!this.active || this.hasReportedFailure) {
       return;
     }
     this.hasReportedFailure = true;
+    this.hasNotifiedReady = false;
+    this.documentProbeSequence++;
+    this.bridge.invalidateHostDocument();
     this.clearBootWatchdog();
     Log.i(`${LOG_TAG} load failed reason=${reason}`);
     // 放行排队的注入 fetch,让它们快速失败暴露「加载失败/重试」,而不是悬住到超时。

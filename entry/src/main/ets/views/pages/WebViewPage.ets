@@ -5,6 +5,7 @@ import { common, OpenLinkOptions } from '@kit.AbilityKit';
 import { BusinessError, pasteboard } from '@kit.BasicServicesKit';
 import { HdsNavigation, HdsNavigationTitleMode } from '@kit.UIDesignKit';
 import { WebSessionManager } from '../../services/web/WebSessionManager';
+import { WebResourceDiagnostics } from '../../services/web/WebResourceDiagnostics';
 import { friendlyWebLoadFailure } from '../../services/network/UserFacingError';
 import { SYS_TOP_INSET_KEY } from '../../common/utils/ImmersiveWindow';
 import { showToast as promptToast } from '../../common/utils/Toast';
@@ -15,6 +16,7 @@ import {
   requiresHdsLayoutSafeAreaAvoidance
 } from '../../common/ui/ImmersiveLightMaterial';
 import { buildStaticImmersiveTitleBarStyle } from '../../common/ui/ImmersiveTitleBarStyle';
+import { FaIconView, getFaIcon } from '../components/FaIcon';
 
 const LOG_TAG: string = '[ArkDO][WebViewPage]';
 
@@ -26,11 +28,13 @@ export struct WebViewPage {
   @StorageProp(SYS_TOP_INSET_KEY) private sysTopInset: number = 0;
   url: string = '';
   pageTitle: string = '';
+  onBackReady: (handler: () => boolean) => void = () => {};
   onBack: () => void = () => {};
   // 引擎解析出页面 favicon 时回调。本页不关心它有什么用——是否留存由宿主决定
   // (「我的站点」拿去缓存成站点图标,随手点开的帖子外链则直接丢弃)。
   onFaviconReceived: (favicon: image.PixelMap) => void = () => {};
   private controller: webview.WebviewController = new webview.WebviewController();
+  private resourceDiagnostics: WebResourceDiagnostics = new WebResourceDiagnostics('WebViewPage');
   @State private displayTitle: string = '';
   @State private progress: number = 0;
   @State private isLoading: boolean = true;
@@ -40,6 +44,7 @@ export struct WebViewPage {
   @State private errorDetail: string = '';
 
   aboutToAppear(): void {
+    this.onBackReady(() => this.consumeBack());
     webview.WebviewController.initializeWebEngine();
     // 第三道防线（组件层兜底）：即使上游路由漏过危险 scheme，Web 组件的 src 也绝不喂给引擎。
     // javascript:/data:/file: 等会被引擎当脚本/数据执行（javaScriptAccess 全开 + mixedMode All）。
@@ -101,15 +106,29 @@ export struct WebViewPage {
             })
             // 新一轮导航开始:清掉上一次的错误页(重试成功时靠它把错误页揭掉)。
             .onPageBegin(() => {
+              this.resourceDiagnostics.beginNavigation();
               this.hasError = false;
               this.errorDetail = '';
+              this.isLoading = true;
+              this.progress = 0;
             })
             .onPageEnd(() => {
               this.isLoading = false;
               WebSessionManager.saveCookies('WebViewPage');
             })
             .onErrorReceive((event: OnErrorReceiveEvent) => {
+              try {
+                const diagnostic: string = this.resourceDiagnostics.failure(
+                  event.request.getRequestUrl(), event.request.isMainFrame(), event.error.getErrorCode());
+                if (diagnostic.length > 0) Log.i(diagnostic);
+              } catch (_) {
+                // 诊断是旁路,读取失败仍交给原有错误页处理。
+              }
               this.handleErrorReceive(event);
+            })
+            .onResourceLoad((event: OnResourceLoadEvent) => {
+              const diagnostic: string = this.resourceDiagnostics.resource(event.url);
+              if (diagnostic.length > 0) Log.i(diagnostic);
             })
 
           if (this.hasError) {
@@ -148,10 +167,6 @@ export struct WebViewPage {
         staticBackgroundColor: $r('app.color.topic_detail_page_bg')
       }),
       content: {
-        title: {
-          mainTitle: this.displayTitle,
-          subTitle: this.hostOf(this.currentUrl())
-        },
         backIcon: {
           icon: $r('sys.symbol.chevron_left'),
           label: '返回',
@@ -159,37 +174,8 @@ export struct WebViewPage {
             this.handleBack();
           }
         },
-        // maxCount=2 时保留第一个“刷新”原生按钮，剩余两项由 HDS 自动收进更多菜单。
-        // 这样刷新仍是一键操作，复制与外开则使用系统菜单，不再维护自绘 more 按钮。
-        menu: {
-          maxCount: 2,
-          value: [{
-            content: {
-              icon: $r('sys.symbol.arrow_clockwise'),
-              label: '刷新',
-              isEnabled: true,
-              action: () => {
-                this.reload();
-              }
-            }
-          }, {
-            content: {
-              label: '复制链接',
-              isEnabled: true,
-              action: () => {
-                this.copyLink();
-              }
-            }
-          }, {
-            content: {
-              icon: $r('sys.symbol.arrow_right_up_and_square'),
-              label: '用浏览器打开',
-              isEnabled: true,
-              action: () => {
-                this.openInBrowser();
-              }
-            }
-          }]
+        stackBuilder: () => {
+          this.WebTitleContent();
         }
       }
     })
@@ -202,6 +188,41 @@ export struct WebViewPage {
     .height('100%')
     .backgroundColor(Color.Transparent)
     .hitTestBehavior(HitTestMode.Transparent)
+  }
+
+  @Builder
+  private WebTitleContent() {
+    Row({ space: 4 }) {
+      Blank().width(40).height(44)
+      Column({ space: 2 }) {
+        Text(this.displayTitle)
+          .fontSize(16).fontWeight(FontWeight.Medium)
+          .fontColor($r('app.color.text_primary'))
+          .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).width('100%')
+        Text(this.hostOf(this.currentUrl()))
+          .fontSize(12).fontColor($r('app.color.text_secondary'))
+          .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).width('100%')
+      }
+      .layoutWeight(1).alignItems(HorizontalAlign.Start)
+      Button({ type: ButtonType.Circle }) {
+        SymbolGlyph($r('sys.symbol.arrow_clockwise'))
+          .fontSize(20).fontColor([$r('app.color.text_primary')])
+      }
+      .width(44).height(44).backgroundColor(Color.Transparent)
+      .accessibilityText('刷新网页')
+      .onClick(() => this.reload())
+      Button({ type: ButtonType.Circle }) {
+        FaIconView({ icon: getFaIcon('ellipsis-vertical'), color: $r('app.color.text_primary'), iconSize: 20 })
+      }
+      .width(44).height(44).backgroundColor(Color.Transparent)
+      .accessibilityText('网页更多操作')
+      .bindMenu([
+        { value: '复制链接', action: () => { this.copyLink(); } },
+        { value: '用浏览器打开', action: () => { this.openInBrowser(); } },
+        { value: '关闭网页，返回 App', action: () => { this.onBack(); } }
+      ])
+    }
+    .width('100%').height(56).padding({ left: 16, right: 12 })
   }
 
   // 加载失败盖在 Web 之上。除了报错,还要替用户回答"为什么打不开、现在能干什么":
@@ -226,7 +247,7 @@ export struct WebViewPage {
         .textOverflow({ overflow: TextOverflow.Ellipsis })
         .margin({ top: 4 })
 
-      Text('DoH 只能绕开域名污染。若站点被封锁或需要代理,可以试试用系统浏览器打开。')
+      Text('可以重新加载，也可以用系统浏览器打开。')
         .fontSize(12)
         .fontColor($r('app.color.text_faint'))
         .textAlign(TextAlign.Center)
@@ -279,10 +300,10 @@ export struct WebViewPage {
   // 只认主框架错误:子资源(图片、统计脚本、第三方 CDN)失败在真实网页里太常见,
   // 拿它整页报错会把本来能用的页面误伤成错误页。
   private handleErrorReceive(event: OnErrorReceiveEvent): void {
-    this.isLoading = false;
     if (!event || !event.request || !event.request.isMainFrame()) {
       return;
     }
+    this.isLoading = false;
     // 引擎给的是 ERR_NAME_NOT_RESOLVED 这类内部串:原文只进日志(排查要靠它),
     // 界面换成说清「下一步能做什么」的用户语言。错误码一并记,免得丢证据。
     const rawInfo: string = event.error ? event.error.getErrorInfo() : '';
@@ -384,15 +405,19 @@ export struct WebViewPage {
 
   // 系统/侧滑返回优先在网页内回退一级;无历史时才退出本页。
   private handleBack(): void {
+    if (!this.consumeBack()) this.onBack();
+  }
+
+  private consumeBack(): boolean {
     try {
       if (this.controller.accessBackward()) {
         this.controller.backward();
-        return;
+        return true;
       }
     } catch (error) {
       Log.i(`${LOG_TAG} accessBackward failed: ${JSON.stringify(error)}`);
     }
-    this.onBack();
+    return false;
   }
 
   private hostOf(url: string): string {

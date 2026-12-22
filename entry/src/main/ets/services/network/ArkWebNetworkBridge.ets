@@ -3,6 +3,8 @@ import webview from '@ohos.web.webview';
 import { fileIo as fs } from '@kit.CoreFileKit';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { AppConstants } from '../../common/constants/AppConstants';
+import { CurrentSite } from '../site/CurrentSite';
+import { SessionEventBus } from '../session/SessionEventBus';
 import { ChallengeEventBus } from '../challenge/ChallengeEventBus';
 import { DownloadEventBus } from '../content/DownloadEventBus';
 import { detectChallenge } from './ChallengeDetector';
@@ -10,9 +12,12 @@ import { FileLogger } from '../logging/FileLogger';
 import { ChallengeState, HttpHeaderEntry, JsonNetworkClient, JsonRequestOptions, NetworkErrorCode,
   NetworkFailureKind, NetworkResult } from './NetworkTypes';
 import { discourseErrorMessage } from './DiscourseErrors';
-import { buildMessageBusScript } from './webscript/MessageBusScriptTemplate';
-import { createFetchScript, createFormScript, createHeaderedFetchScript, createImageFetchScript, createPostJsonScript,
-  createPutScript, createUploadScript, REQUEST_ID_TOKEN } from './ArkWebFetchScriptFactory';
+import { buildMessageBusScript, buildMessageBusStopScript } from './webscript/MessageBusScriptTemplate';
+import { createCreditSessionScript, createFetchScript, createFormScript, createHeaderedFetchScript, createImageFetchScript, createPostJsonScript,
+  createPutScript, createRedEnvelopeScript, createUploadScript, REQUEST_ID_TOKEN } from './ArkWebFetchScriptFactory';
+import { RedEnvelopeLink } from '../credit/RedEnvelopeLink';
+import { RedEnvelopeNetworkClient } from '../credit/RedEnvelopeService';
+import { unexpectedResponse } from './NetworkResults';
 import { extractMessageBusClientId, MessageBusEventBus, parseMessageBusEvent } from '../message/MessageBusEventBus';
 import { classifyCsrfFailure } from './CsrfFailurePolicy';
 
@@ -47,6 +52,9 @@ function logNetworkBody(message: string): void {
 // 只有服务端明确说没登录(discourse-logged-out / 401 / 非 CF 的 403)才升为 SESSION_EXPIRED,
 // 其余(挑战页 HTML、执行器卡死、429/5xx)保持 CSRF_UNAVAILABLE → 按网络档提示重试。
 function classifyScriptFailure(envelope: WebFetchEnvelope): NetworkFailureKind {
+  if (envelope.failureKind === NetworkFailureKind.LOCAL_ABORT) {
+    return NetworkFailureKind.LOCAL_ABORT;
+  }
   if (envelope.failureKind === NetworkFailureKind.SESSION_EXPIRED) {
     return NetworkFailureKind.SESSION_EXPIRED;
   }
@@ -272,7 +280,7 @@ export interface ImageFetchResult {
   contentType: string;
 }
 
-export class ArkWebNetworkBridge implements JsonNetworkClient {
+export class ArkWebNetworkBridge implements JsonNetworkClient, RedEnvelopeNetworkClient {
   private executor?: ArkWebJsonExecutor;
   private webviewExecutor?: WebviewJsonExecutor;
   // host webview 是否正在被 loadUrl 重载。重载期间注入的 fetch 会落在正被销毁的文档上,
@@ -289,8 +297,11 @@ export class ArkWebNetworkBridge implements JsonNetworkClient {
   // host 文档代次:每发一次 loadUrl 自增。执行器超时日志带上它,用来核对「卡死是否发生在
   // 某次重载之后」——重载会换掉文档,旧上下文里未完成的回调再也不会回来。
   private hostGeneration: number = 0;
+  private hostReloadHandler?: () => boolean;
   // host webview 控制器与其原生下载委托:附件下载走它,天然带会话 Cookie、自动跟随 302 到 CDN、不受 CORS 限制。
   private controller?: webview.WebviewController;
+  // 按站点代次挂起:普通前后台 stop/start 不能重新发拒签流量,切站不继承旧闸。
+  private messageBusSuspendedEpoch: number = -1;
   private downloadContext?: Context;
   private downloadDelegateReady: boolean = false;
   // 媒体下载(音视频)复用同一下载委托。CF 会对非浏览器客户端(fetch/http/AVPlayer)返回 403,
@@ -535,9 +546,27 @@ export class ArkWebNetworkBridge implements JsonNetworkClient {
     logNetwork(`host load issued generation=${this.hostGeneration} outstanding=${this.outstandingLoads}`);
   }
 
+  getHostGeneration(): number {
+    return this.hostGeneration;
+  }
+
+  // Discourse 宿主统一接管会话、切站和挑战恢复重载,保证每次导航都有相同的文档校验。
+  // Credit 的独立宿主不注册此处理器,继续使用原有销账路径。
+  setHostReloadHandler(handler?: () => boolean): void {
+    this.hostReloadHandler = handler;
+  }
+
+  invalidateHostDocument(): void {
+    this.stopMessageBus();
+    this.executor = undefined;
+  }
+
   // 主动重载 host 首页:一次真实页面导航,让 CF 挑战 JS 在真浏览器环境里运行以拿 cf_clearance
   // (fetch 拿到的挑战页无法执行 JS)。用于挑战恢复协调器静默过盾;onPageEnd 会放行排队的 fetch。
   reloadHost(): boolean {
+    if (this.hostReloadHandler) {
+      return this.hostReloadHandler();
+    }
     if (!this.controller) {
       Log.i('[ArkDO][Network] reloadHost skipped: controller not ready');
       return false;
@@ -559,7 +588,7 @@ export class ArkWebNetworkBridge implements JsonNetworkClient {
   // 与 RootTabPage 的 isArkWebReady（UI 解锁标志）不同：看门狗/失败路径会把 isArkWebReady 置真以解锁
   // 导航，但那一刻 executor 仍为空，任何 fetch 都会被 getJson 等直接跳过（skipped: not ready）。
   // 首页用它区分「桥能真发请求」与「UI 已解锁」，避免在冷启动空窗里硬闪「加载失败」。
-  // 重载中（reloading=true）executor 仍在，请求会经 whenHostReady 排队，故此处不看 reloading。
+  // Discourse 导航开始即撤销 executor;等待者在文档校验成功后才重新取得它。
   canFetch(): boolean {
     return this.executor !== undefined;
   }
@@ -567,7 +596,12 @@ export class ArkWebNetworkBridge implements JsonNetworkClient {
   // host webview 一次重载落地(onPageEnd),或那次 loadUrl 抛异常需要销账时调用:
   // 销掉一笔在途重载,只有全部落地才放行队列。还有更新的重载在途就继续压着 —— 现在放行等于
   // 把请求注进一个马上被下一次 loadUrl 销毁的文档。
-  markHostReady(): void {
+  markHostReady(generation?: number): void {
+    if (generation !== undefined) {
+      if (generation !== this.hostGeneration) return;
+      // 当前文档的导航身份已验证,之前被取消的 load 不再需要等待各自的 onPageEnd。
+      this.outstandingLoads = 0;
+    }
     if (this.outstandingLoads > 0) {
       this.outstandingLoads--;
     }
@@ -602,12 +636,16 @@ export class ArkWebNetworkBridge implements JsonNetworkClient {
   }
 
   startMessageBus(): void {
-    if (!this.controller) {
-      logNetwork('MessageBus start skipped: controller not ready');
+    if (this.messageBusSuspendedEpoch === CurrentSite.epoch) {
+      return;
+    }
+    // Root 等直接调用者同样遵守文档边界;保留 controller 不代表当前文档仍可请求。
+    if (!this.controller || !this.executor || this.reloading) {
+      logNetwork('MessageBus start skipped: host document not ready');
       return;
     }
     try {
-      this.controller.runJavaScript(buildMessageBusScript()).catch(() => {
+      this.controller.runJavaScript(buildMessageBusScript(CurrentSite.epoch, SessionEventBus.getCurrentVersion())).catch(() => {
         logNetwork('MessageBus script injection failed');
       });
     } catch (error) {
@@ -615,7 +653,17 @@ export class ArkWebNetworkBridge implements JsonNetworkClient {
     }
   }
 
-  // 与 startMessageBus 对称：置全局停止标志，让文档内正在跑的轮询循环下一轮自然退出。
+  suspendMessageBus(): void {
+    this.messageBusSuspendedEpoch = CurrentSite.epoch;
+    this.stopMessageBus();
+  }
+
+  // 由权威登录成功解除,不擅自绕过宿主前后台闸;不能把 Cookie 删除指令当作已验证删除。
+  resumeMessageBus(): void {
+    this.messageBusSuspendedEpoch = -1;
+  }
+
+  // 与 startMessageBus 对称：取消在途读取与计时器,并作废代次以丢弃可能已在回调队列中的旧响应。
   // controller 未就绪时 no-op——此时本就没有注入过循环。
   stopMessageBus(): void {
     if (!this.controller) {
@@ -623,10 +671,7 @@ export class ArkWebNetworkBridge implements JsonNetworkClient {
       return;
     }
     try {
-      this.controller.runJavaScript(
-        'window.__arkdoMessageBusStopRequested = true; window.__arkdoMessageBusStarted = false; ' +
-        'window.__arkdoMessageBusGeneration = (window.__arkdoMessageBusGeneration || 0) + 1;'
-      ).catch(() => {
+      this.controller.runJavaScript(buildMessageBusStopScript()).catch(() => {
         logNetwork('MessageBus stop injection failed');
       });
     } catch (error) {
@@ -795,18 +840,26 @@ export class ArkWebNetworkBridge implements JsonNetworkClient {
       return this.noActiveSiteFailure(verb, requestPath);
     }
 
+    const siteEpoch: number = CurrentSite.epoch;
+    const sessionVersion: number = SessionEventBus.getCurrentVersion();
+    const isCurrent = (): boolean => !requireActiveSite ||
+      (siteEpoch === CurrentSite.epoch && sessionVersion === SessionEventBus.getCurrentVersion());
+    await this.whenHostReady();
+    if (!isCurrent()) return this.staleRequestFailure();
+
+    // 等待期间可能失败、切站或再导航;不能使用等待前捕获的旧文档执行器。
     const executor: ArkWebJsonExecutor | undefined = this.executor;
-    if (!executor) {
+    if (!executor || this.reloading || (requireActiveSite && siteEpoch !== CurrentSite.epoch)) {
       return this.hostNotReadyFailure(verb, requestPath);
     }
 
-    await this.whenHostReady();
-
     try {
       const rawResult: string = await executor.run(buildScript());
+      if (!isCurrent()) return this.staleRequestFailure();
       logNetwork(`${verb} ${requestPath} raw envelope received length=${rawResult.length}`);
       return this.convertEnvelope(requestPath, JSON.parse(rawResult) as WebFetchEnvelope, method, options);
     } catch (error) {
+      if (!isCurrent()) return this.staleRequestFailure();
       logNetwork(`${verb} ${requestPath} failed before response envelope`);
       // executor 抛的是带分类的 ExecutorFailure;其它异常(主要是 JSON.parse 失败)归到
       // SCRIPT_FAILURE —— 回执来了但不是能读的 JSON,同样是「环境没给出可用结果」,不是断网。
@@ -827,6 +880,11 @@ export class ArkWebNetworkBridge implements JsonNetworkClient {
         }
       };
     }
+  }
+
+  private staleRequestFailure(): NetworkResult<string> {
+    return unexpectedResponse<string>(0, ChallengeState.NONE, '请求所属会话已变化，请重试。',
+      undefined, NetworkFailureKind.LOCAL_ABORT);
   }
 
   async getJson(path: string, options?: JsonRequestOptions): Promise<NetworkResult<string>> {
@@ -850,18 +908,36 @@ export class ArkWebNetworkBridge implements JsonNetworkClient {
       (): string => createHeaderedFetchScript(requestPath, headers, referrer), options, false);
   }
 
+  // 只供 Credit 同源宿主调用；只暴露读详情/领取两种操作，不提供任意无令牌写接口。
+  async requestRedEnvelope(id: string, claim: boolean): Promise<NetworkResult<string>> {
+    if (!RedEnvelopeLink.isValidId(id)) {
+      return unexpectedResponse(0, ChallengeState.NONE, 'Invalid Credit red envelope ID',
+        '红包链接无效', NetworkFailureKind.LOCAL_ABORT);
+    }
+    const path: string = claim ? '/api/v1/redenvelope/claim' : `/api/v1/redenvelope/${id}`;
+    return this.execute(claim ? 'POST(credit)' : 'GET(credit)', path, claim ? 'POST' : 'GET',
+      (): string => createRedEnvelopeScript(id, claim), { notifyChallenge: false }, false);
+  }
+
+  async getCreditSession(): Promise<NetworkResult<string>> {
+    return this.execute('GET(credit-session)', '/api/v1/oauth/user-info', 'GET',
+      (): string => createCreditSessionScript(), { notifyChallenge: false }, false);
+  }
+
   /**
    * 经 host webview 取二进制资源(头像)并回传 base64。原生 Image/DownloadManager 走系统 netstack,
    * TLS 握手时明文 SNi=linux.do 被 RST 封锁(只有 webview 能用 ECH 藏 SNI 过盾),故头像必须走这条路。
    * 在 host 文档内 fetch → arrayBuffer → base64,复用 onJsonResult 回调通道。失败返回 ok=false。
    */
   async getImageBase64(target: string): Promise<ImageFetchResult> {
-    if (!this.executor) {
+    const siteEpoch: number = CurrentSite.epoch;
+    await this.whenHostReady();
+    const executor: ArkWebJsonExecutor | undefined = this.executor;
+    if (!executor || this.reloading || siteEpoch !== CurrentSite.epoch) {
       return { ok: false, base64: '', contentType: '' };
     }
-    await this.whenHostReady();
     try {
-      const rawResult: string = await this.executor.run(createImageFetchScript(target));
+      const rawResult: string = await executor.run(createImageFetchScript(target));
       const envelope: WebFetchEnvelope = JSON.parse(rawResult) as WebFetchEnvelope;
       const status: number = envelope.statusCode ? envelope.statusCode : 0;
       const body: string = envelope.body ? envelope.body : '';
@@ -942,7 +1018,7 @@ export class ArkWebNetworkBridge implements JsonNetworkClient {
 
   private convertEnvelope(path: string, envelope: WebFetchEnvelope, method: string, options?: JsonRequestOptions): NetworkResult<string> {
     // POST 专属诊断:打印本次 CSRF token 的来源与长度,用于比对成功/403 时 token 是否不同,定位 CSRF 问题。
-    if (method === 'POST') {
+    if (method === 'POST' && envelope.csrfSource !== undefined) {
       const csrfSource: string = envelope.csrfSource ? envelope.csrfSource : 'unknown';
       const csrfLength: number = envelope.csrfLength ? envelope.csrfLength : 0;
       // 正常路径(session)只留一行短日志;非 session 才把读取现场一并打出来,

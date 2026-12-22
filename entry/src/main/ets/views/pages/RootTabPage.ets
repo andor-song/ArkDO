@@ -42,7 +42,7 @@ import { AppStateEventBus } from '../../services/session/AppStateEventBus';
 import { IdentitySnapshotData, identitySnapshotKey, parseIdentity, serializeIdentity } from '../../services/session/IdentitySnapshot';
 import { AuthTokenStore } from '../../services/session/AuthTokenStore';
 import { AppSettingsStore } from '../../common/prefs/AppSettingsStore';
-import { SessionEventBus } from '../../services/session/SessionEventBus';
+import { SessionEventBus, SessionRejectedEvent } from '../../services/session/SessionEventBus';
 import { CurrentUserEventBus } from '../../services/session/CurrentUserEventBus';
 import { LoginGate } from '../../services/session/LoginGate';
 import { WebSessionManager, AUTH_COOKIE_NAME } from '../../services/web/WebSessionManager';
@@ -70,6 +70,7 @@ import { TopicListStyleSettingsPage } from './TopicListStyleSettingsPage';
 import { ReadingFontSizeSettingsPage } from './ReadingFontSizeSettingsPage';
 import { DiagnosticsSettingsPage } from './DiagnosticsSettingsPage';
 import { CurrentSite } from '../../services/site/CurrentSite';
+import { ForumProvider } from '../../services/site/ForumProvider';
 import { ForumsPage } from './ForumsPage';
 import { EmojiCatalogService } from '../../services/content/EmojiCatalogService';
 import { SiteSwitchCoordinator } from '../../services/site/SiteSwitchCoordinator';
@@ -79,6 +80,8 @@ import { SitesPage } from './SitesPage';
 import { LevelProgressPage } from './LevelProgressPage';
 import { ProfileEditPage } from './ProfileEditPage';
 import { LdcCreditPage } from './LdcCreditPage';
+import { RedEnvelopePage } from './RedEnvelopePage';
+import { buildRedEnvelopeRouteParam, isRedEnvelopeRouteParam, RedEnvelopeRouteParam } from '../../navigation/AppRoutes';
 import { isLdcCreditRouteParam, LdcCreditRouteParam } from '../../navigation/AppRoutes';
 import { BookmarksPage } from './BookmarksPage';
 import { DraftsPage } from './DraftsPage';
@@ -95,11 +98,13 @@ import { TopicDetailPage } from './TopicDetailPage';
 import { QUICK_ACTION_COMPOSE, QUICK_ACTION_NOTIFICATIONS, QUICK_ACTION_SEARCH, quickActionOfToken } from '../../services/quickaction/QuickAction';
 import { bumpTick, COMPOSER_OVERLAY_BACK_TICK_KEY, COMPOSER_OVERLAY_VISIBLE_KEY, DRAFTS_COMPOSER_BACK_TICK_KEY,
   DRAFTS_COMPOSER_VISIBLE_KEY, DRAFTS_REFRESH_TICK_KEY, IMAGE_VIEWER_BACK_TICK_KEY, IMAGE_VIEWER_VISIBLE_KEY,
-  HOME_COMPOSER_REQUEST_KEY, PROFILE_DRAFT_COUNT_KEY, PROFILE_PM_BACK_TICK_KEY, PROFILE_PM_VISIBLE_KEY,
+  HOME_COMPOSER_REQUEST_KEY, HOME_COMPOSER_VISIBLE_KEY, PROFILE_DRAFT_COUNT_KEY, PROFILE_PM_BACK_TICK_KEY, PROFILE_PM_VISIBLE_KEY,
   QUICK_ACTION_KEY, SEARCH_OVERLAY_BACK_TICK_KEY, SEARCH_OVERLAY_VISIBLE_KEY, SETTINGS_DOH_TICK, SITES_TICK,
   CATEGORY_SHEET_VISIBLE_KEY } from '../../common/constants/StorageKeys';
 import { DraftEventBus } from '../../services/draft/DraftEventBus';
 import { WebViewPage } from './WebViewPage';
+import { NexusSitePage } from './NexusSitePage';
+import { NexusSitePolicy } from '../../services/site/nexus/NexusSitePolicy';
 import { showToast as promptToast } from '../../common/utils/Toast';
 import { MATH_HOST_ACTIVE_KEY } from '../../services/content/MathRenderService';
 import { PushCoordinator } from '../../services/push/PushCoordinator';
@@ -145,6 +150,7 @@ enum RootSheet {
 
 @Component
 export struct RootTabPage {
+  @State private redEnvelopeResumeTick: number = 0;
   // 单一 bindSheet:同一组件链多个 bindSheet 只有最后一个生效,会导致登录 sheet 不显示。
   @State private isSheetVisible: boolean = false;
   @State private activeSheet: RootSheet = RootSheet.NONE;
@@ -195,6 +201,10 @@ export struct RootTabPage {
   // 提前置真且烧掉 false→true 跳变,导致真就绪时首页的 @Watch(isArkWebReady) 不再触发、列表卡在失败态;
   // 用这个独立单调计数专门驱动「真就绪后重拉列表」,与 UI 解锁标志解耦。
   @State private hostReadyEpoch: number = 0;
+  private hostReadySequence: number = 0;
+  // 每个站点代次只写回一次冷启动备份;重连共用完成中的任务,避免旧 session 覆盖新 cookie。
+  private authRestoreSiteEpoch: number = -1;
+  private authRestoreTask?: Promise<void> = undefined;
   @State private currentUser?: User = undefined;
   // 侧栏自选的标签与版块(current_user.sidebar_tags / sidebar_category_ids),首页筛选抽屉用。
   // 独立于 currentUser 持有,不是图省事:它有两个更新源——会话检查(权威,会改登录态)与通知轮询
@@ -205,6 +215,7 @@ export struct RootTabPage {
   @State private isCheckingSession: boolean = false;
   @State private hasCheckedSession: boolean = false;
   private bridge: ArkWebNetworkBridge = new ArkWebNetworkBridge();
+  private activeRoot: boolean = false;
   private notificationService: NotificationService = new NotificationService(this.bridge);
   // 推送协调器。三个依赖走闭包:this.bridge 是父注入 prop,字段初始化器里是空壳;
   // context 要 UI 就绪后才取得到。
@@ -248,7 +259,8 @@ export struct RootTabPage {
   private hasSelfHealedNetwork: boolean = false;
   // 宿主 webview 是否处于「加载失败」态。isArkWebReady 在失败路径也会被置真(为解锁 UI),不可作此判据;
   // 用这个独立闸精确标记:onLoadFailed 置真、真就绪(onReady)复位。仅此态下网络恢复才重载宿主。
-  private hostLoadFailed: boolean = false;
+  @State private hostLoadFailed: boolean = false;
+  @State private isHostConnecting: boolean = false;
   // 网络恢复重载的上一次触发时刻,配合 NET_RECOVERY_RELOAD_COOLDOWN_MS 做冷却去抖。
   private lastNetRecoveryReloadTs: number = 0;
   // 网络状态监听:冷启动即离线时,宿主首屏加载失败后无任何自动重连入口(自愈仅一次、下拉刷新在
@@ -257,6 +269,8 @@ export struct RootTabPage {
   // 切网后的会话复查去抖计时器(-1 = 未排)。与上面的重载冷却各管一条链路,互不干扰。
   private netSessionRecheckTimer: number = -1;
   private handledSessionVersion: number = SessionEventBus.getCurrentVersion();
+  private handledRejectedVersion: number = SessionEventBus.getRejectedVersion();
+  private unsubscribeSessionRejected?: () => void = undefined;
   private handledChallengeVersion: number = ChallengeEventBus.getCurrentVersion();
   private unsubscribeChallengeRequired?: () => void = undefined;
   private unsubscribeSessionChanged?: () => void = undefined;
@@ -278,6 +292,8 @@ export struct RootTabPage {
   }
 
   aboutToAppear(): void {
+    this.activeRoot = true;
+    DohManager.applyActive(this.hostContext());
     this.ensureIconSymbolsLoaded();
     this.installBottomTabInterception();
     // 冷启动即在宽屏(平板横屏)时,给空的右详情栏垫上占位(@Watch 只在切换时触发,首值需手动同步)。
@@ -321,6 +337,13 @@ export struct RootTabPage {
     if (!this.unsubscribeSessionChanged) {
       this.unsubscribeSessionChanged = SessionEventBus.subscribe((version: number) => {
         this.handleSessionChanged(version);
+      });
+    }
+    if (!this.unsubscribeSessionRejected) {
+      this.unsubscribeSessionRejected = SessionEventBus.subscribeRejected((event: SessionRejectedEvent) => {
+        this.handleSessionRejected(event).catch(() => {
+          Log.i(`${LOG_TAG} rejection handling did not finish version=${event.version}`);
+        });
       });
     }
     if (!this.unsubscribeSiteChanged) {
@@ -379,15 +402,7 @@ export struct RootTabPage {
     // 回前台补查:后台期间会话可能已失效,而进程自己不会发现(AppStateEventBus 之前无订阅者)。
     if (!this.unsubscribeAppState) {
       this.unsubscribeAppState = AppStateEventBus.subscribe((isForeground: boolean) => {
-        if (!isForeground) {
-          return;
-        }
-        if (this.lastSessionCheckFailed || (this.currentUser === undefined && LoginGate.isLoggedIn())) {
-          Log.i(`${LOG_TAG} foreground session recheck`);
-          this.checkCurrentUser();
-          return;
-        }
-        this.updateSessionWatchdog();
+        this.handleAppForegroundChanged(isForeground);
       });
     }
     // 冷启动先用「上次已知身份」占位:首个会话检查回来前也不闪匿名 CTA。
@@ -403,6 +418,14 @@ export struct RootTabPage {
   }
 
   aboutToDisappear(): void {
+    this.activeRoot = false;
+    this.isArkWebReady = false;
+    if (this.showImageViewer) this.closeImageViewer();
+    AppStorage.setOrCreate(IMAGE_VIEWER_VISIBLE_KEY, false);
+    AppStorage.setOrCreate(SEARCH_OVERLAY_VISIBLE_KEY, false);
+    AppStorage.setOrCreate(HOME_COMPOSER_VISIBLE_KEY, false);
+    this.sessionCheckSequence++;
+    this.sessionCheckQueued = false;
     this.stopNotificationPolling();
     this.stopSessionWatchdog();
     this.stopNetworkRecoveryWatch();
@@ -422,6 +445,10 @@ export struct RootTabPage {
     if (this.unsubscribeSessionChanged) {
       this.unsubscribeSessionChanged();
       this.unsubscribeSessionChanged = undefined;
+    }
+    if (this.unsubscribeSessionRejected) {
+      this.unsubscribeSessionRejected();
+      this.unsubscribeSessionRejected = undefined;
     }
     if (this.unsubscribeDownload) {
       this.unsubscribeDownload();
@@ -477,6 +504,9 @@ export struct RootTabPage {
           isArkWebReady: this.isArkWebReady,
           currentUser: this.currentUser ?? this.getAnonymousUser(),
           backTick: this.searchBackTick,
+          onConsumeOverlayBack: () => {
+            return this.consumeTopicDetailBack() || this.consumeProfilePmBack();
+          },
           onClose: () => {
             this.closeSearch();
           },
@@ -768,23 +798,39 @@ export struct RootTabPage {
       // 否则页面转场期间会短暂露出默认 page_bg，浅色下形成白色闪边。
       .backgroundColor($r('app.color.topic_detail_page_bg'))
     } else if (name === AppRouteName.WEB && isWebRouteParam(param)) {
-      NavDestination() {
-        WebViewPage({
-          url: (param as WebRouteParam).url,
-          pageTitle: (param as WebRouteParam).title ?? '',
-          onBack: () => {
-            this.popNavigation();
-          },
-          // 只有「我的站点」打开的页面才留 favicon(带 siteId);帖子外链的图标直接丢弃。
-          onFaviconReceived: (favicon: image.PixelMap) => {
-            this.cacheSiteFavicon((param as WebRouteParam).siteId, favicon);
-          }
-        })
+      if ((param as WebRouteParam).siteId !== undefined &&
+        NexusSitePolicy.useNative((param as WebRouteParam).url, (param as WebRouteParam).native !== false)) {
+          NexusSitePage({
+            url: (param as WebRouteParam).url,
+            pageTitle: (param as WebRouteParam).title ?? 'TangPT',
+            onBack: () => { this.popNavigation(); },
+            onConsumeBack: () => this.consumeViewerBack(),
+            onOpenLink: (url: string) => { this.openWebPage(url); },
+            onOpenImages: (images: ViewerImage[], startIndex: number) => {
+              this.openImageViewer(images, startIndex);
+            },
+            onFaviconReceived: (favicon: image.PixelMap) => {
+              this.cacheSiteFavicon((param as WebRouteParam).siteId, favicon);
+            }
+          })
+      } else {
+        NavDestination() {
+          WebViewPage({
+            url: (param as WebRouteParam).url,
+            pageTitle: (param as WebRouteParam).title ?? '',
+            onBack: () => {
+              this.popNavigation();
+            },
+            // 只有「我的站点」打开的页面才留 favicon(带 siteId);帖子外链的图标直接丢弃。
+            onFaviconReceived: (favicon: image.PixelMap) => {
+              this.cacheSiteFavicon((param as WebRouteParam).siteId, favicon);
+            }
+          })
+        }
+        .hideTitleBar(true)
+        // NavDestination 自身背景默认铺满含状态栏区域;统一为 page_bg。
+        .backgroundColor($r('app.color.page_bg'))
       }
-      .hideTitleBar(true)
-      // NavDestination 自身背景默认铺满含状态栏区域;统一为 page_bg,让各二级页顶部状态栏
-      // 与页内头部/导航栏同色(否则暗色下露出默认浅底,与内容不一致)。
-      .backgroundColor($r('app.color.page_bg'))
     } else if (name === AppRouteName.NOTIFICATIONS) {
       NavDestination() {
         NotificationPage({
@@ -1439,6 +1485,18 @@ export struct RootTabPage {
       }
       .hideTitleBar(true)
       .backgroundColor($r('app.color.page_bg'))
+    } else if (name === AppRouteName.RED_ENVELOPE && isRedEnvelopeRouteParam(param)) {
+      NavDestination() {
+        RedEnvelopePage({
+          envelopeId: (param as RedEnvelopeRouteParam).id,
+          resumeTick: this.redEnvelopeResumeTick,
+          onBack: () => { this.popNavigation(); },
+          onOpenWeb: (url: string) => { this.openWebPage(url, 'LDC 红包'); }
+        })
+      }
+      .hideTitleBar(true)
+      .onShown(() => { this.redEnvelopeResumeTick++; })
+      .backgroundColor($r('app.color.page_bg'))
     } else if (name === AppRouteName.LDC_CREDIT && isLdcCreditRouteParam(param)) {
       NavDestination() {
         LdcCreditPage({
@@ -1511,6 +1569,14 @@ export struct RootTabPage {
       bridge: this.bridge,
       isArkWebReady: this.isArkWebReady,
       hostReadyEpoch: this.hostReadyEpoch,
+      hostLoadFailed: this.hostLoadFailed,
+      isHostConnecting: this.isHostConnecting,
+      onRetryConnection: () => {
+        this.retryHostConnection();
+      },
+      onOpenNetworkSettings: () => {
+        this.navPathStack.pushPath(new NavPathInfo(AppRouteName.NETWORK_SETTINGS, buildNetworkSettingsRouteParam('homeConnection')));
+      },
       accountUser: this.currentUser ?? this.getAnonymousUser(),
       isLoggedIn: this.currentUser !== undefined,
       // 侧栏自选的标签/版块单独传:它们由会话检查与通知轮询两条链路更新,不跟 accountUser 走同一份状态。
@@ -1662,6 +1728,10 @@ export struct RootTabPage {
   // 站内用户主页链接(含正文 @提及)跳原生他人主页,其余(外站、站内其他页)一律打开通用 WebView。
   private handleOpenLink(url: string): void {
     const target: LinkTarget = LinkRouter.resolve(url);
+    if (target.kind === LinkTargetKind.RED_ENVELOPE && target.redEnvelopeId) {
+      this.navPathStack.pushPath(new NavPathInfo(AppRouteName.RED_ENVELOPE, buildRedEnvelopeRouteParam(target.redEnvelopeId)));
+      return;
+    }
     if (target.kind === LinkTargetKind.TOPIC && target.topicId !== undefined) {
       Log.i(`${LOG_TAG} link -> native topic detail topicId=${target.topicId}`);
       this.openTopicDetailById(target.topicId);
@@ -1784,12 +1854,12 @@ export struct RootTabPage {
     promptToast(this.getUIContext(), message);
   }
 
-  private openWebPage(url: string, title?: string, siteId?: string): void {
+  private openWebPage(url: string, title?: string, siteId?: string, native?: boolean): void {
     if (!url || url.length === 0) {
       return;
     }
     Log.i(`${LOG_TAG} open web page host=${url.replace(/^https?:\/\/([^\/?#]+).*$/i, '$1')}`);
-    this.navPathStack.pushPath(new NavPathInfo(AppRouteName.WEB, buildWebRouteParam(url, title, siteId)));
+    this.navPathStack.pushPath(new NavPathInfo(AppRouteName.WEB, buildWebRouteParam(url, title, siteId, native)));
   }
 
   // 打开原生聊天页(直聊频道)。channelId 为 /chat/api/me/channels 的直聊频道 id。
@@ -2037,15 +2107,15 @@ export struct RootTabPage {
     return false;
   }
 
-  // 详情页返回键统一入口:先看全屏编辑器浮层(可见则 bump tick 交详情页一镜回落),再看图片预览。
+  // 详情页返回键统一入口:先看最上层图片预览,再看全屏编辑器浮层(交详情页一镜回落)。
   // 都没开返回 false 放行默认 pop(弹掉详情页)。挂在详情页 NavDestination 的 onBackPressed 上。
   private consumeTopicDetailBack(): boolean {
+    if (this.consumeViewerBack()) {
+      return true;
+    }
     const composerVisible: boolean = (AppStorage.get(COMPOSER_OVERLAY_VISIBLE_KEY) as boolean | undefined) ?? false;
     if (composerVisible) {
       bumpTick(COMPOSER_OVERLAY_BACK_TICK_KEY);
-      return true;
-    }
-    if (this.consumeViewerBack()) {
       return true;
     }
     return false;
@@ -2112,9 +2182,13 @@ export struct RootTabPage {
   }
 
   private async handleArkWebReady(): Promise<void> {
+    if (!this.activeRoot || !CurrentSite.isConfigured || ForumProvider.kind(CurrentSite.baseUrl) !== 'discourse') return;
+    const epoch: number = CurrentSite.epoch;
+    const readySequence: number = ++this.hostReadySequence;
     this.isArkWebReady = true;
     // 宿主真就绪:清掉失败态,网络恢复监听回到静默(仅在下次真失败时才再介入)。
     this.hostLoadFailed = false;
+    this.isHostConnecting = false;
     // 宿主真就绪:自增信号驱动首页重拉列表。看门狗/失败路径已提前把 isArkWebReady 置真、烧掉了
     // false→true 跳变,单靠 @Watch(isArkWebReady) 无法在真就绪时唤醒列表(会卡在失败态直到手点重试);
     // 这个独立计数专门补上「真就绪 → 自愈列表」这条路径。
@@ -2126,7 +2200,13 @@ export struct RootTabPage {
     }
     // 冷启动写回认证凭据必须在首次会话检查之前:否则这一次检查一定拿到匿名结论。
     // 密钥库读取是异步的,所以这两步要串起来。
-    await this.restoreAuthCookies();
+    if (this.authRestoreSiteEpoch !== epoch || this.authRestoreTask === undefined) {
+      this.authRestoreSiteEpoch = epoch;
+      this.authRestoreTask = this.restoreAuthCookies();
+    }
+    await this.authRestoreTask;
+    if (!this.activeRoot || !CurrentSite.isCurrentEpoch(epoch) ||
+      readySequence !== this.hostReadySequence || !this.bridge.canFetch()) return;
     this.checkCurrentUser();
     // 表情表:宿主就绪才发得出请求。命中缓存或已加载时它自己会立刻返回,可安全重复调用。
     // 不 await —— 表情缺失只是暂时看不到图,不该拖慢首屏。
@@ -2138,9 +2218,11 @@ export struct RootTabPage {
   // 不必干等 DNS/连接超时(可长达 30s+)。开启 DoH 后 SessionEventBus 触发宿主重载,成功即走 onReady
   // 正常刷新列表与登录态(reloadBaseUrl 已改判 isControllerAttached,首屏失败后仍能重载)。
   private handleArkWebLoadFailed(): void {
-    if (this.isArkWebReady) {
+    if (!this.activeRoot || !CurrentSite.isConfigured || ForumProvider.kind(CurrentSite.baseUrl) !== 'discourse') {
       return;
     }
+    this.hostReadySequence++;
+    this.isHostConnecting = false;
     Log.i(`${LOG_TAG} ArkWeb host load failed: unblock UI so user can reach DoH settings`);
     this.isArkWebReady = true;
     // 标记失败态:此后网络恢复(netAvailable / netCapabilitiesChange)会触发一次宿主重载自愈。
@@ -2168,9 +2250,20 @@ export struct RootTabPage {
     this.closeLoginPage();
   }
 
-  // DoH 变更(切换/开关/删除当前项)后重载宿主 webview,让新 DNS 立即用于解析。
-  // 复用会话变更的重载门闩:先关就绪门闩,让并发 fetch 排队到重载完成。
+  // 只合并用户重复点击。网络设置变更仍可立刻重载,让新的配置接管当前尝试。
+  private retryHostConnection(): void {
+    if (!this.activeRoot || this.isHostConnecting || !CurrentSite.isConfigured ||
+      ForumProvider.kind(CurrentSite.baseUrl) !== 'discourse') {
+      return;
+    }
+    this.reloadHostForDoh();
+  }
+
+  // DoH 变更或连接重试复用会话总线:先关闭请求闸,再等待本次成功/失败回调。
   private reloadHostForDoh(): void {
+    this.hostReadySequence++;
+    this.isHostConnecting = true;
+    this.hostLoadFailed = false;
     this.bridge.markHostReloading();
     SessionEventBus.notifySessionChanged();
   }
@@ -2302,13 +2395,14 @@ export struct RootTabPage {
     this.lastSessionCheckFailed = false;
     this.anonymousStrikes = 0;
     this.stopSessionWatchdog();
-    // 真登出必须把这枚已注销的凭据从本机彻底隔离:钉指纹 + 清 cookie 仓(备份的销毁交给恢复
-    // 那一步**按值**处理,理由见 AuthTokenStore.rejectAll 的注释)。
-    // 只按别名删备份是不够的 —— 那次删除是异步且不等待:进程若在登出后立刻被回收,备份还在,
-    // 下次冷启动会把一个**已经不存在的会话**原样写回来(表现为"退出了又自动登回去")。
-    // 钉住指纹之后,restoreIntoCookieJar 会认出同一枚并跳过,删除有没有跑完都拦得住。
-    // 不等它:这是用户主动动作,界面要立刻落到游客态;新会话建立时 clearDeadMarks 会解除。
-    AuthTokenStore.revokeLocalSession(this.hostContext()).catch(() => {
+    // 真登出要隔离已注销值:钉指纹 + 发 jar 删除指令。加密旧备份保留隔离直到新值覆盖,
+    // 不再异步按别名销毁,避免误删重新登录刚保存的有效凭据。
+    // 即使旧值仍在密钥库,恢复也会命中其指纹并跳过。
+    // 不等密钥库读取:用户主动退出的界面立即落游客态;新登录只解除当前可见值的标记。
+    const requestId: number = this.sessionCheckSequence;
+    const epoch: number = CurrentSite.epoch;
+    AuthTokenStore.revokeLocalSession(this.hostContext(), (): boolean =>
+      requestId === this.sessionCheckSequence && CurrentSite.isCurrentEpoch(epoch)).catch(() => {
       Log.i(`${LOG_TAG} credential quarantine after logout did not finish`);
     });
     this.currentUser = undefined;
@@ -2323,8 +2417,67 @@ export struct RootTabPage {
     Log.i(`${LOG_TAG} logged out locally applied`);
   }
 
+  private async handleSessionRejected(event: SessionRejectedEvent): Promise<void> {
+    if (event.version <= this.handledRejectedVersion || !CurrentSite.isCurrentEpoch(event.siteEpoch) ||
+      event.sessionVersion !== SessionEventBus.getCurrentVersion()) {
+      return;
+    }
+    this.handledRejectedVersion = event.version;
+    Log.i(`${LOG_TAG} session rejection source=${event.source} status=${event.statusCode} confirmed=${event.anonymousConfirmed}`);
+    if (event.anonymousConfirmed) {
+      if (event.loggedOutByServer === true && !event.tokenDeclaredDead) {
+        this.bridge.suspendMessageBus();
+      }
+      const requestId: number = ++this.sessionCheckSequence;
+      this.sessionCheckQueued = false;
+      await this.applyConfirmedAnonymous(requestId, event.tokenDeclaredDead);
+      return;
+    }
+    // 非权威提示只触发确认,不凭普通 403/MessageBus 状态销毁凭据或清角标。
+    this.bridge.suspendMessageBus();
+    this.stopNotificationPolling(false);
+    this.stopSessionWatchdog();
+    await this.checkCurrentUser();
+  }
+
+  private async applyConfirmedAnonymous(requestId: number, tokenDeclaredDead: boolean): Promise<void> {
+    const epoch: number = CurrentSite.epoch;
+    if (requestId !== this.sessionCheckSequence) {
+      return;
+    }
+    if (tokenDeclaredDead) {
+      this.bridge.suspendMessageBus();
+    } else {
+      this.bridge.stopMessageBus();
+    }
+    this.stopNotificationPolling();
+    this.stopSessionWatchdog();
+    if (tokenDeclaredDead) {
+      await this.handleDeadToken(requestId);
+      if (requestId !== this.sessionCheckSequence || !CurrentSite.isCurrentEpoch(epoch)) {
+        return;
+      }
+    }
+    this.sessionCheckQueued = false;
+    this.anonymousStrikes = 0;
+    this.lastSessionCheckFailed = false;
+    this.hasSelfHealedNetwork = false;
+    this.hasCheckedSession = true;
+    this.currentUser = undefined;
+    this.clearIdentitySnapshot();
+    this.applySidebarPrefs(undefined);
+    LoginGate.setLoggedIn(false);
+    LoginGate.clearUserPrivileges();
+    AppStorage.setOrCreate(PROFILE_DRAFT_COUNT_KEY, 0);
+    NotificationEventBus.publish({ unread: 0, highPriority: 0 });
+    this.pushCoordinator.resetReconcileState();
+    this.updateSessionWatchdog();
+    Log.i(`${LOG_TAG} confirmed anonymous applied dead=${tokenDeclaredDead}`);
+  }
+
   private async checkCurrentUser(): Promise<void> {
-    if (!this.isArkWebReady) {
+    if (!this.activeRoot || !this.isArkWebReady || !CurrentSite.isConfigured ||
+      ForumProvider.kind(CurrentSite.baseUrl) !== 'discourse') {
       return;
     }
 
@@ -2354,74 +2507,45 @@ export struct RootTabPage {
     const verdict: SessionVerdict | undefined = probe !== undefined ? probe.verdict : undefined;
     const applyAnonymous: boolean = verdict !== undefined &&
       shouldApplyAnonymous(verdict, this.anonymousStrikes);
-    // 服务端亲口宣告携带的令牌已作废:除了下面照常落「未登录」,还必须钉指纹 + 清 jar
-    // (清 jar 不能省:此刻每个同源请求还在带着死令牌计入按 IP 的限流,连累另一台设备)。
-    // 必须在写登录态**之前**做完 —— 否则这一轮之后又有别的机会把它灌回去。
-    if (probe !== undefined && probe.tokenDeclaredDead === true) {
-      await this.handleDeadToken(requestId);
-      // 处置要读系统密钥库(异步),这一等之间**可能有更新的检查跑完并写好了状态**。
-      // 那轮结果更新也更权威,这一轮的旧 verdict 绝不能再盖上去 —— 与本方法开头那道
-      // requestId 守卫同一条规矩(开头那道守不住这里:它只挡"响应回来时已过期",挡不住
-      // "响应没过期、但中途多插了一次检查")。少这一道,插进来的那轮会被本轮的旧结论
-      // 覆盖,表现为"刚登录成功又被打回游客"。
-      if (requestId !== this.sessionCheckSequence) {
-        this.startQueuedSessionCheckIfNeeded();
-        return;
+    if (applyAnonymous && probe !== undefined) {
+      if (result.loggedOutByServer === true && probe.tokenDeclaredDead !== true) {
+        this.bridge.suspendMessageBus();
       }
-    }
-    if (verdict === 'logged-in' || applyAnonymous) {
-      this.anonymousStrikes = 0;
-      this.lastSessionCheckFailed = false;
-      // 连接恢复,复位自愈闸,允许下一段网络故障再自愈一次。
-      this.hasSelfHealedNetwork = false;
-      this.currentUser = verdict === 'logged-in' && probe !== undefined ? probe.user : undefined;
-      // 身份快照跟权威结果走:登录落盘、确认匿名(含第二振)清掉——绝不让旧身份在登出后复活。
-      if (this.currentUser !== undefined) {
-        this.saveIdentitySnapshot(this.currentUser);
-        // 会话重新建立 = 手里是一枚全新的凭据,清掉此前的判死标记,免得新令牌被误拦。
-        AuthTokenStore.clearDeadMarks(this.hostContext());
-        this.persistAuthCookies();
-      } else {
-        this.clearIdentitySnapshot();
-      }
-      // 侧栏自选数据跟着这次权威结果走(登出时 currentUser 为空 → 一并清空,下一个账号不会看到上一个的)。
-      this.applySidebarPrefs(this.currentUser);
-      AppStorage.setOrCreate(PROFILE_DRAFT_COUNT_KEY,
-        this.currentUser?.draftCount !== undefined ? this.currentUser.draftCount : 0);
-      // 同步全局登录态镜像:供深层页面/楼层动作的写操作闸门(LoginGate)读取。
-      LoginGate.setLoggedIn(this.currentUser !== undefined);
-      // 信任等级镜像同源同帧更新:编辑器据此判附件按钮要不要置灰。登出时复位成「未知」,
-      // 免得下一个账号沿用上一个的等级。
-      const checkedUser: User | undefined = this.currentUser;
-      if (checkedUser !== undefined) {
-        LoginGate.setUserPrivileges(
-          checkedUser.trustLevel !== undefined ? checkedUser.trustLevel : 0,
-          checkedUser.admin === true || checkedUser.moderator === true);
-      } else {
-        LoginGate.clearUserPrivileges();
-      }
-      Log.i(`${LOG_TAG} current user checked loggedIn=${this.currentUser !== undefined} username=${this.currentUser?.username ?? ''} hasAvatar=${this.currentUser?.avatarTemplate !== undefined}`);
-      // 登录:本次响应已带未读数,立即广播一次(铃铛与头像同帧出现),再启动前台轮询;
-      // 登出:停表并清零。
-      if (this.currentUser !== undefined) {
-        NotificationEventBus.publish({
-          unread: this.currentUser.unreadNotifications !== undefined ? this.currentUser.unreadNotifications : 0,
-          highPriority: this.currentUser.unreadHighPriorityNotifications !== undefined ? this.currentUser.unreadHighPriorityNotifications : 0
-        });
-        this.startNotificationPolling();
-        // 登录态已落定:此刻才拿得到 userId,兑现该账号此前开过的推送订阅(保活/自愈)。
-        // 内部按账号去重,不会每轮轮询都跑。
-        this.pushCoordinator.reconcile(false);
-        // 会话检查刚成功 = 刚发过请求,内存里几乎必是服务端最新轮换的 `_t`;顺手落盘一次,
-        // 堵住「前台长时间停留、宿主一直没重载」时磁盘 `_t` 落后于内存的窗口。与退后台保存互补。
-        WebSessionManager.saveCookies('sessionCheck');
-      } else {
-        this.stopNotificationPolling();
-        // 登出/换号:清掉自愈基准,让下一个账号登录时重新兑现自己的订阅。
-        this.pushCoordinator.resetReconcileState();
-      }
+      // 直接落地本次证据,不能再发一次请求后丢失原始拒签头。
+      await this.applyConfirmedAnonymous(requestId, probe.tokenDeclaredDead === true);
       this.startQueuedSessionCheckIfNeeded();
       return;
+    }
+    if (verdict === 'logged-in' && probe !== undefined && probe.user !== undefined) {
+      const user: User = probe.user;
+      this.anonymousStrikes = 0;
+      this.lastSessionCheckFailed = false;
+      this.hasSelfHealedNetwork = false;
+      this.currentUser = user;
+      this.saveIdentitySnapshot(user);
+      AuthTokenStore.clearDeadMarks(this.hostContext());
+      this.persistAuthCookies();
+      this.applySidebarPrefs(user);
+      AppStorage.setOrCreate(PROFILE_DRAFT_COUNT_KEY, user.draftCount !== undefined ? user.draftCount : 0);
+      LoginGate.setLoggedIn(true);
+      LoginGate.setUserPrivileges(
+        user.trustLevel !== undefined ? user.trustLevel : 0, user.admin === true || user.moderator === true);
+      Log.i(`${LOG_TAG} current user checked loggedIn=true username=${user.username} hasAvatar=${user.avatarTemplate !== undefined}`);
+      NotificationEventBus.publish({
+        unread: user.unreadNotifications !== undefined ? user.unreadNotifications : 0,
+        highPriority: user.unreadHighPriorityNotifications !== undefined ? user.unreadHighPriorityNotifications : 0
+      });
+      this.startNotificationPolling();
+      this.pushCoordinator.reconcile(false);
+      WebSessionManager.saveCookies('sessionCheck');
+      this.startQueuedSessionCheckIfNeeded();
+      return;
+    }
+    if (result.loggedOutByServer === true && result.challengeState === ChallengeState.NONE) {
+      // 明确拒签但尚不能确认令牌死亡(例如 403):停自动请求,保留身份和备份待低频复查。
+      this.bridge.suspendMessageBus();
+      this.stopNotificationPolling(false);
+      this.stopSessionWatchdog();
     }
 
     // 检查失败(CF 盾/网络抖动),或「探测不确定的第一振」:一律保持上一次登录态与轮询不动;
@@ -2452,6 +2576,7 @@ export struct RootTabPage {
       Log.i(`${LOG_TAG} network failure self-heal: reload host and recheck`);
       this.reloadHostForDoh();
     }
+    this.updateSessionWatchdog();
     this.startQueuedSessionCheckIfNeeded();
   }
 
@@ -2467,7 +2592,7 @@ export struct RootTabPage {
   }
 
   /**
-   * 通知轮询顺路带回来的 current_user 快照。只取侧栏自选的标签与版块,其余一概不动。
+   * 通知轮询顺路带回来的 current_user 快照。更新侧栏,并跟进刚经鉴权请求轮换的凭据备份。
    *
    * 三条约束,少一条都会踩到会话链路:
    *  · **绝不碰登录态**。轮询是静默链路(不走 checkCurrentUser,否则头像每轮闪一次 loading),
@@ -2481,10 +2606,14 @@ export struct RootTabPage {
    */
   private applyCurrentUserSnapshot(user: User): void {
     const current: User | undefined = this.currentUser;
-    if (current === undefined || this.isCheckingSession || current.id !== user.id) {
+    if (current === undefined || !LoginGate.isLoggedIn() || this.isCheckingSession || current.id !== user.id) {
       return;
     }
     this.applySidebarPrefs(user);
+    // 轮询会轮换 `_t`,但 saveCookies 只保存 Chromium 那一份,不会更新密钥库备份。
+    // 短暂回前台后立刻退出时,跟进定时器可能一次都没跑;冷启动就会恢复更早的旧令牌。
+    // 当前账号已由本次响应确认,在这里立即跟进,不再依赖停留时长。
+    this.persistAuthCookies();
   }
 
   // 侧栏自选数据落地。两条链路(会话检查 / 静默快照)共用,数组整体替换才能触发 @State 更新。
@@ -2501,6 +2630,23 @@ export struct RootTabPage {
       Log.i(`${LOG_TAG} recheck session after previous failure`);
       this.checkCurrentUser();
     }
+  }
+
+  private handleAppForegroundChanged(isForeground: boolean): void {
+    if (!isForeground) {
+      // 只有本次运行已确认登录(已启动通知轮询)才备份。冷启动的 currentUser/LoginGate
+      // 可能只是磁盘镜像,此时 jar 还可能是引导页的匿名 session,不能覆盖已确认的备份。
+      if (this.notificationServiceStarted && LoginGate.isLoggedIn() && this.currentUser !== undefined) {
+        this.persistAuthCookies();
+      }
+      return;
+    }
+    if (this.lastSessionCheckFailed || (this.currentUser === undefined && LoginGate.isLoggedIn())) {
+      Log.i(`${LOG_TAG} foreground session recheck`);
+      this.checkCurrentUser();
+      return;
+    }
+    this.updateSessionWatchdog();
   }
 
   // 切网后的延迟复查排程:记下站点代次,到点时若已切站则丢弃(别拿新站的桥查旧站的会话)。
@@ -2522,8 +2668,32 @@ export struct RootTabPage {
   // 只升不降的会话复查:只有拿到 logged-in 才写状态;其它结果一律什么都不做
   // (不写 LoginGate=false、不 stop 轮询、不 reset 推送 —— 那些只属于 checkCurrentUser)。
   private async applySessionUpgradeOnly(): Promise<void> {
+    // 正在进行的权威检查优先,切网复查不能抢写同一份身份。
+    if (this.isCheckingSession) {
+      return;
+    }
+    const requestId: number = this.sessionCheckSequence;
+    const epoch: number = CurrentSite.epoch;
     const result: NetworkResult<SessionProbe> = await new AuthService(this.bridge).probeSession();
+    // 退出、销毁、切站或更新的权威检查之后,旧成功响应也不能重新启动轮询和凭据备份。
+    if (requestId !== this.sessionCheckSequence || !CurrentSite.isCurrentEpoch(epoch)) {
+      return;
+    }
+    if (result.success && result.data?.verdict === 'anonymous-confirmed') {
+      if (result.loggedOutByServer === true && result.data.tokenDeclaredDead !== true) {
+        this.bridge.suspendMessageBus();
+      }
+      const anonymousRequestId: number = ++this.sessionCheckSequence;
+      await this.applyConfirmedAnonymous(anonymousRequestId, result.data.tokenDeclaredDead === true);
+      return;
+    }
     if (!result.success || result.data === undefined || result.data.verdict !== 'logged-in') {
+      if (result.loggedOutByServer === true && result.challengeState === ChallengeState.NONE) {
+        this.bridge.suspendMessageBus();
+        this.stopNotificationPolling(false);
+        this.stopSessionWatchdog();
+        this.lastSessionCheckFailed = true;
+      }
       Log.i(`${LOG_TAG} network session recheck kept previous state status=${result.statusCode}`);
       this.updateSessionWatchdog();
       return;
@@ -2532,6 +2702,8 @@ export struct RootTabPage {
     if (user === undefined) {
       return;
     }
+    // 接受新的已确认会话就是一次代次推进,同时使尚在密钥库等待中的旧拒签清理失效。
+    this.sessionCheckSequence++;
     Log.i(`${LOG_TAG} network session recheck upgraded to logged-in username=${user.username}`);
     this.anonymousStrikes = 0;
     this.lastSessionCheckFailed = false;
@@ -2559,11 +2731,17 @@ export struct RootTabPage {
     // 立刻再发一次 /session/current.json(真机冷启动实测相隔 27ms)。
     this.notificationService.start(true);
     this.notificationServiceStarted = true;
+    // 看见权威登录成功才解除拒签暂停。Gate 原来已为 true 时不会再触发宿主 @Watch,
+    // 所以前台在此显式补启(脚本幂等);后台只解除闸,由宿主回前台时起跑。
+    this.bridge.resumeMessageBus();
+    if (AppStateEventBus.isForeground()) {
+      this.bridge.startMessageBus();
+    }
     this.updateSessionWatchdog();
   }
 
-  private stopNotificationPolling(): void {
-    this.notificationService.stop();
+  private stopNotificationPolling(clearUnread: boolean = true): void {
+    this.notificationService.stop(clearUnread);
     this.notificationServiceStarted = false;
     this.updateSessionWatchdog();
   }
@@ -2586,7 +2764,9 @@ export struct RootTabPage {
   private updateSessionWatchdog(): void {
     this.updateAuthStashTimer();
     if (!this.shouldRunSessionWatchdog()) {
-      this.stopSessionWatchdog();
+      // 仍取消冗余的会话探针/匿名确认/切网排程,但保留刚排好的本机凭据备份。
+      // 原来的完整清理会连 authStashTimer 一起取消,使登录期间的 30s 备份从未执行。
+      this.stopSessionWatchdog(true);
       return;
     }
     if (this.sessionWatchdogTimer !== -1) {
@@ -2652,9 +2832,9 @@ export struct RootTabPage {
   // 免得两处各拼一遍键名——拼错不会报错,只会让诊断页显示「没有备份」,而这条链路的全部
   // 价值就在于读得准)。本页只保留**何时**备份与恢复的调度。
 
-  // 登录期间跟进备份(见 AUTH_STASH_INTERVAL_MS)。登出/匿名时不排。
+  // 本次运行确认登录后跟进备份(见 AUTH_STASH_INTERVAL_MS)。身份快照本身不能授权备份。
   private updateAuthStashTimer(): void {
-    if (this.currentUser === undefined) {
+    if (this.currentUser === undefined || !this.notificationServiceStarted || !LoginGate.isLoggedIn()) {
       if (this.authStashTimer !== -1) {
         clearTimeout(this.authStashTimer);
         this.authStashTimer = -1;
@@ -2666,7 +2846,7 @@ export struct RootTabPage {
     }
     this.authStashTimer = setTimeout(() => {
       this.authStashTimer = -1;
-      if (this.currentUser !== undefined) {
+      if (this.currentUser !== undefined && this.notificationServiceStarted && LoginGate.isLoggedIn()) {
         this.persistAuthCookies();
         this.updateAuthStashTimer();
       }
@@ -2686,17 +2866,19 @@ export struct RootTabPage {
    * 新凭据),再继续销毁就是**误删有效凭据** —— 与既有各处「requestId 不匹配即放弃写状态」同规矩。
    */
   private async handleDeadToken(requestId: number): Promise<void> {
-    if (requestId !== this.sessionCheckSequence) {
+    const epoch: number = CurrentSite.epoch;
+    const stillCurrent = (): boolean => requestId === this.sessionCheckSequence && CurrentSite.isCurrentEpoch(epoch);
+    if (!stillCurrent()) {
       return;
     }
-    await AuthTokenStore.rejectAll(this.hostContext());
-    if (requestId !== this.sessionCheckSequence) {
-      return;
-    }
-    // 备份没了,跟进备份的定时器也就没有意义(且它在匿名态下本就会被停掉)。
+    // 先停备份,再隔离;不能让密钥库等待期间继续备份这轮失效会话。
     if (this.authStashTimer !== -1) {
       clearTimeout(this.authStashTimer);
       this.authStashTimer = -1;
+    }
+    await AuthTokenStore.rejectAll(this.hostContext(), stillCurrent);
+    if (!stillCurrent()) {
+      return;
     }
   }
 
@@ -2705,8 +2887,8 @@ export struct RootTabPage {
     await AuthTokenStore.restoreIntoCookieJar(this.hostContext());
   }
 
-  private stopSessionWatchdog(): void {
-    if (this.authStashTimer !== -1) {
+  private stopSessionWatchdog(preserveAuthStash: boolean = false): void {
+    if (!preserveAuthStash && this.authStashTimer !== -1) {
       clearTimeout(this.authStashTimer);
       this.authStashTimer = -1;
     }
@@ -2744,6 +2926,18 @@ export struct RootTabPage {
     // 表情表是站点级数据(各站自定义表情组不同):先丢掉旧站那份,新站的随后重新拉。
     EmojiCatalogService.onSiteChanged();
     SiteSwitchCoordinator.afterSwitch(this.hostContext(), this.bridge);
+    // Index 将卸载 Discourse 根页。不要向新的 NexusPHP/Discuz 主站发起会话或列表请求。
+    if (!CurrentSite.isConfigured || ForumProvider.kind(CurrentSite.baseUrl) !== 'discourse') {
+      this.activeRoot = false;
+      this.isArkWebReady = false;
+      this.sessionCheckSequence++;
+      this.sessionCheckQueued = false;
+      this.stopNotificationPolling();
+      this.stopSessionWatchdog();
+      this.stopNetworkRecoveryWatch();
+      this.bridge.stopMessageBus();
+      return;
+    }
     // 立即换成目标站自己的那份快照(各站各存一份):切到另一个已登录论坛也不闪匿名。
     // 旧站的快照不动——切回去时还要用。
     this.currentUser = this.loadIdentitySnapshot();

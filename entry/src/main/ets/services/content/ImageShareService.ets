@@ -9,6 +9,7 @@ import { BusinessError } from '@kit.BasicServicesKit';
 import { util } from '@kit.ArkTS';
 import { ContentImageCache } from '../network/ContentImageCache';
 import { BlockedImageHosts } from '../network/BlockedImageHosts';
+import { PublicSiteImageCache } from '../site/reader/PublicSiteImageCache';
 
 const LOG_TAG: string = '[ArkDO][ImageShare]';
 // 分享暂存目录（cacheDir 下,系统可回收）。每次分享前整目录清空,不累积。
@@ -85,6 +86,10 @@ export class ImageShareService {
    * 域名已判定原生走不通就直接走桥,否则先 http、失败再退到桥(桥能过 SNI 封锁、吃得到 DoH)。
    */
   private static async download(context: common.UIAbilityContext, url: string): Promise<string | undefined> {
+    if (PublicSiteImageCache.supports(url)) {
+      const path: string = await PublicSiteImageCache.load(context, url);
+      return path || undefined;
+    }
     if (!BlockedImageHosts.isBlocked(url)) {
       const viaHttp: string | undefined = await ImageShareService.downloadViaHttp(context, url);
       if (viaHttp !== undefined) {

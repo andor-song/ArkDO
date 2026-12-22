@@ -247,6 +247,10 @@ export struct HomePage {
   // 冷启动若越过看门狗才就绪,isArkWebReady 早被失败路径置真、@Watch 不再触发,列表会卡在失败态;
   // 接住此信号在真就绪时补拉一次,把「卡死+手点重试」变成自动自愈。
   @Prop @Watch('handleHostReadyEpoch') hostReadyEpoch: number = 0;
+  @Prop hostLoadFailed: boolean = false;
+  @Prop isHostConnecting: boolean = false;
+  onRetryConnection: () => void = () => {};
+  onOpenNetworkSettings: () => void = () => {};
   @Prop accountUser: User = { id: 0, username: '' };
   @Prop isLoggedIn: boolean = false;
   // 侧栏自选的标签/版块,透传给筛选面板置顶。宿主(RootTabPage)持有:会话检查与通知轮询都会刷新它。
@@ -298,6 +302,11 @@ export struct HomePage {
   private unsubscribeTopicMetadata?: () => void = undefined;
   // 会话变化撞上在途列表请求时先记账，请求结束后再按最新 Cookie 补拉首页。
   private pendingSessionRefresh: boolean = false;
+  // 条件变更立即使旧结果失效；忙时只保留最后一次刷新意图。
+  private listQueryEpoch: number = 0;
+  private listRequestEpoch: number = 0;
+  private pendingListRefresh: boolean = false;
+  private pageActive: boolean = false;
   // 用户点 incoming 提示时若列表请求在途，等当前请求结束再做增量加载；成功前不丢 topic ID。
   @State private pendingIncomingRefresh: boolean = false;
   // 版本公告弹层:命中当前 versionCode 的回复后展示其正文。
@@ -312,6 +321,7 @@ export struct HomePage {
   private announceChecked: boolean = false;
 
   aboutToAppear(): void {
+    this.pageActive = true;
     // 冷启动快捷入口:根页在本页挂载前就已把请求置真,这里补消费一次。
     this.onComposerRequested();
     // 页面可能在左手状态已生效后才重新挂载，首帧直接使用当前侧，避免先从右侧飞入。
@@ -357,6 +367,15 @@ export struct HomePage {
   }
 
   aboutToDisappear(): void {
+    this.pageActive = false;
+    this.listQueryEpoch++;
+    this.listRequestEpoch++;
+    this.pendingListRefresh = false;
+    this.pendingSessionRefresh = false;
+    this.isInitialLoading = false;
+    this.isRefreshing = false;
+    this.isLoadingMore = false;
+    this.clearIncomingTopicsState();
     this.incomingInsertEpoch++;
     if (this.incomingInsertTimerId >= 0) {
       clearTimeout(this.incomingInsertTimerId);
@@ -801,11 +820,11 @@ export struct HomePage {
 
       if (this.topics.length === 0) {
         Column() {
-          // 门卫看「桥能否真发请求」而非 UI 解锁标志:看门狗/失败路径会把 isArkWebReady 置真但 executor
-          // 仍为空,那一刻发请求必被跳过。冷启动空窗统一显示品牌化「准备环境中」加载态,等宿主真就绪
-          // (hostReadyEpoch)再进 LoadStateView——此时要么已有数据、要么是真失败(CF/服务端)给重试,
-          // 从而不再硬闪「加载失败」。
-          if (!this.bridge.canFetch()) {
+          // If 必须读响应式字段。bridge 是普通对象，仅读 canFetch 不会订阅宿主就绪或失败变化。
+          // 初始准备结束后显示加载/失败态；看门狗超时也必须给用户可恢复的反馈。
+          if (this.hostLoadFailed || this.isHostConnecting) {
+            this.HostConnectionState()
+          } else if (!this.isArkWebReady && !this.isInitialLoading && !this.loadFailed && this.hostReadyEpoch === 0) {
             Image($r('app.media.app_logo'))
               .width(64)
               .height(64)
@@ -912,6 +931,52 @@ export struct HomePage {
           }
         })
     )
+  }
+
+  @Builder
+  private HostConnectionState() {
+    Column() {
+      if (this.isHostConnecting) {
+        LoadingProgress()
+          .width(30)
+          .height(30)
+          .color($r('app.color.ld_accent'))
+          .margin({ bottom: 12 })
+      }
+
+      Text(this.isHostConnecting ? '正在重新连接…' : '无法连接站点')
+        .fontSize(15)
+        .fontColor($r('app.color.text_secondary'))
+        .textAlign(TextAlign.Center)
+
+      if (!this.isHostConnecting) {
+        Button('重试')
+          .fontSize(15)
+          .fontColor($r('app.color.ld_accent'))
+          .backgroundColor($r('app.color.fill_subtle'))
+          .height(38)
+          .padding({ left: 18, right: 18 })
+          .borderRadius(19)
+          .margin({ top: 16 })
+          .onClick(() => {
+            this.onRetryConnection();
+          })
+      }
+
+      Button('网络设置')
+        .fontSize(15)
+        .fontColor($r('app.color.text_secondary'))
+        .backgroundColor(Color.Transparent)
+        .height(38)
+        .padding({ left: 18, right: 18 })
+        .borderRadius(19)
+        .margin({ top: 8 })
+        .onClick(() => {
+          this.onOpenNetworkSettings();
+        })
+    }
+    .width('100%')
+    .padding({ left: 24, right: 24 })
   }
 
   @Builder
@@ -1198,6 +1263,8 @@ export struct HomePage {
   }
 
   private resetAndReload(): void {
+    this.listQueryEpoch++;
+    this.pendingListRefresh = true;
     this.clearIncomingTopicsState();
     this.incomingPromptHeight = 0;
     this.incomingPromptOpacity = 0;
@@ -1233,6 +1300,9 @@ export struct HomePage {
     this.drawerExpandedIds = [];
     this.listQuery = createDefaultTopicListQuery();
     this.draftQuery = createDefaultTopicListQuery();
+    this.listQueryEpoch++;
+    this.pendingListRefresh = true;
+    this.clearIncomingTopicsState();
     // 列表本身由 RootTabPage 广播的会话变更去刷;这里只补版块树——它不在那条链路上。
     this.loadSiteMetadataIfNeeded();
   }
@@ -1364,11 +1434,14 @@ export struct HomePage {
   }
 
   private async refreshLatestTopics(): Promise<boolean> {
-    // 门卫看「桥能否真发请求」(executor 已挂),而非 UI 解锁标志 isArkWebReady:
-    // 看门狗/失败路径会把 isArkWebReady 置真但 executor 仍为空,此时若照发请求必被跳过、硬闪「加载失败」。
-    // 冷启动空窗里停在「连接中」软状态,等宿主真就绪(hostReadyEpoch)再自动补拉,避免错误闪屏。
+    if (!this.pageActive) {
+      return false;
+    }
+    // 仅 executor 就绪才能请求。冷启动仍在准备时保留软状态；看门狗结束后给失败/重试反馈，
+    // 宿主稍后真就绪(hostReadyEpoch)仍会自动补拉。
     if (!this.bridge.canFetch()) {
-      this.listMessage = '正在连接服务器…';
+      this.loadFailed = this.isArkWebReady;
+      this.listMessage = this.loadFailed ? '连接服务器失败，请重试' : '正在连接服务器…';
       return false;
     }
 
@@ -1380,6 +1453,10 @@ export struct HomePage {
       return false;
     }
 
+    this.pendingListRefresh = false;
+    this.pendingSessionRefresh = false;
+    const queryEpoch: number = this.listQueryEpoch;
+    const requestEpoch: number = ++this.listRequestEpoch;
     const isFirstLoad: boolean = this.topics.length === 0;
     this.isInitialLoading = isFirstLoad;
     this.isRefreshing = !isFirstLoad;
@@ -1392,48 +1469,63 @@ export struct HomePage {
       // 计时锚点②:首页帖子列表开始拉取。与应用启动日志配对,测量冷启动到首屏拉取的耗时。
       Log.i(`${LOG_TAG} stage=firstLatestFetchStart ts=${Date.now()}`);
     }
-    const result: NetworkResult<TopicPage> = await this.fetchTopicPage(0);
-    this.isRefreshing = false;
-    this.isInitialLoading = false;
+    try {
+      const result: NetworkResult<TopicPage> = await this.fetchTopicPage(0);
+      if (!this.pageActive || queryEpoch !== this.listQueryEpoch || requestEpoch !== this.listRequestEpoch) {
+        return false;
+      }
+      if (result.success && result.data) {
+        // 置顶在前、其余保持服务端顺序(稳定分区,理由见 TopicOrdering)。
+        this.topics = partitionPinnedFirst(result.data.topics);
+        this.topicDataSource.reset(this.topics);
+        this.topicListVersion++;
+        this.currentPage = 0;
+        this.hasMore = result.data.hasMore;
+        // 空态文案按 filter 分流:在「未读」筛选下说「暂无帖子数据」等于什么都没说 ——
+        // 用户要知道的是「读完了」还是「一条未读都没有」。见 emptyStateForFeed。
+        this.listMessage = result.data.topics.length > 0 ? '' : emptyStateForFeed(this.listQuery.filter).title;
+        this.footerMessage = this.hasMore ? '上拉加载更多' : '没有更多了';
+        return true;
+      }
 
-    if (result.success && result.data) {
-      // 置顶在前、其余保持服务端顺序(稳定分区,理由见 TopicOrdering)。
-      this.topics = partitionPinnedFirst(result.data.topics);
-      this.topicDataSource.reset(this.topics);
-      this.topicListVersion++;
-      this.currentPage = 0;
-      this.hasMore = result.data.hasMore;
-      // 空态文案按 filter 分流:在「未读」筛选下说「暂无帖子数据」等于什么都没说 ——
-      // 用户要知道的是「读完了」还是「一条未读都没有」。见 emptyStateForFeed。
-      this.listMessage = result.data.topics.length > 0 ? '' : emptyStateForFeed(this.listQuery.filter).title;
-      this.footerMessage = this.hasMore ? '上拉加载更多' : '没有更多了';
-      this.runPendingSessionRefresh();
-      this.runPendingIncomingRefresh();
-      return true;
+      this.requiresChallenge = result.error?.requiresChallenge === true;
+      // 文案统一由映射层给:挑战态/断网/请求环境没就绪/论坛没选/站点限流各有各的引导,
+      // 原先这里只分「盾 or 网络」两档,把「还没选论坛」也说成「检查网络」。
+      const friendlyMessage: string = friendlyFailure(result, { subject: '内容', action: '加载' });
+      if (this.topics.length === 0) {
+        this.loadFailed = true;
+        this.listMessage = friendlyMessage;
+        // 诊断:这块全屏"访问验证/加载失败"提示在什么情形下弹出。它只在列表为空时出现,
+        // 关键要靠时间戳配合前后的既有日志(冷启动标志/前后台切换/上一笔 latest.json 是否返回空列表)还原
+        // "使用中列表怎么变空的"。这里记本次失败的指纹:是 CF 拦截还是普通网络失败、状态码、错误信息。
+        // 统一用 rawFailure:它带着 failureKind,排查时能直接看出是「盾/断网/没选论坛/环境没就绪」
+        // 哪一档,不必再靠 errMsg 的措辞去猜(那正是这次要消灭的做法)。
+        Log.i(`${DIAG_TAG} stage=homeEmptyPromptShown isLoggedIn=${this.isLoggedIn} ${rawFailure(result)}`);
+      } else {
+        this.footerMessage = friendlyMessage;
+      }
+      return false;
+    } catch (_) {
+      if (this.pageActive && queryEpoch === this.listQueryEpoch && requestEpoch === this.listRequestEpoch) {
+        this.loadFailed = this.topics.length === 0;
+        this.listMessage = '内容加载失败，请重试';
+        this.footerMessage = this.listMessage;
+      }
+      return false;
+    } finally {
+      if (requestEpoch === this.listRequestEpoch) {
+        this.isRefreshing = false;
+        this.isInitialLoading = false;
+        this.runPendingSessionRefresh();
+        this.runPendingIncomingRefresh();
+      }
     }
-
-    this.requiresChallenge = result.error?.requiresChallenge === true;
-    // 文案统一由映射层给:挑战态/断网/请求环境没就绪/论坛没选/站点限流各有各的引导,
-    // 原先这里只分「盾 or 网络」两档,把「还没选论坛」也说成「检查网络」。
-    const friendlyMessage: string = friendlyFailure(result, { subject: '内容', action: '加载' });
-    if (this.topics.length === 0) {
-      this.loadFailed = true;
-      this.listMessage = friendlyMessage;
-      // 诊断:这块全屏"访问验证/加载失败"提示在什么情形下弹出。它只在列表为空时出现,
-      // 关键要靠时间戳配合前后的既有日志(冷启动标志/前后台切换/上一笔 latest.json 是否返回空列表)还原
-      // "使用中列表怎么变空的"。这里记本次失败的指纹:是 CF 拦截还是普通网络失败、状态码、错误信息。
-      // 统一用 rawFailure:它带着 failureKind,排查时能直接看出是「盾/断网/没选论坛/环境没就绪」
-      // 哪一档,不必再靠 errMsg 的措辞去猜(那正是这次要消灭的做法)。
-      Log.i(`${DIAG_TAG} stage=homeEmptyPromptShown isLoggedIn=${this.isLoggedIn} ${rawFailure(result)}`);
-    } else {
-      this.footerMessage = friendlyMessage;
-    }
-    this.runPendingSessionRefresh();
-    this.runPendingIncomingRefresh();
-    return false;
   }
 
   private async loadMoreTopics(): Promise<void> {
+    if (!this.pageActive) {
+      return;
+    }
     // 门卫与 refreshLatestTopics 保持一致:看 bridge.canFetch()(executor 已挂)而非 UI 解锁标志
     // isArkWebReady。看门狗/失败路径会把 isArkWebReady 置真但 executor 仍为空,此时照发请求必被跳过。
     if (!this.bridge.canFetch()) {
@@ -1443,7 +1535,7 @@ export struct HomePage {
 
     this.loadSiteMetadataIfNeeded();
 
-    if (this.isRefreshing || this.isLoadingMore || this.isLoadingIncoming ||
+    if (this.isRefreshing || this.isInitialLoading || this.isLoadingMore || this.isLoadingIncoming ||
       !this.hasMore || this.topics.length === 0) {
       return;
     }
@@ -1452,27 +1544,38 @@ export struct HomePage {
     this.requiresChallenge = false;
     this.footerMessage = '正在加载更多';
 
+    const queryEpoch: number = this.listQueryEpoch;
+    const requestEpoch: number = ++this.listRequestEpoch;
     const nextPage: number = this.currentPage + 1;
-    const result: NetworkResult<TopicPage> = await this.fetchTopicPage(nextPage);
-    this.isLoadingMore = false;
+    try {
+      const result: NetworkResult<TopicPage> = await this.fetchTopicPage(nextPage);
+      if (!this.pageActive || queryEpoch !== this.listQueryEpoch || requestEpoch !== this.listRequestEpoch) {
+        return;
+      }
+      if (result.success && result.data) {
+        this.topicDataSource.appendUnique(result.data.topics);
+        this.topics = this.topicDataSource.getAll();
+        this.currentPage = nextPage;
+        this.hasMore = result.data.hasMore && result.data.topics.length > 0;
+        this.footerMessage = this.hasMore ? '上拉加载更多' : '没有更多了';
+        return;
+      }
 
-    if (result.success && result.data) {
-      this.topicDataSource.appendUnique(result.data.topics);
-      this.topics = this.topicDataSource.getAll();
-      this.currentPage = nextPage;
-      this.hasMore = result.data.hasMore && result.data.topics.length > 0;
-      this.footerMessage = this.hasMore ? '上拉加载更多' : '没有更多了';
-      this.runPendingSessionRefresh();
-      this.runPendingIncomingRefresh();
-      return;
+      this.requiresChallenge = result.error?.requiresChallenge === true;
+      // 与首次加载同款:界面只拿映射层给的用户语言,桥层「ArkWeb 请求超时。」这类原文只进日志。
+      this.footerMessage = friendlyFailure(result, { subject: '内容', action: '加载' });
+      Log.i(`${LOG_TAG} load more failed ${rawFailure(result)}`);
+    } catch (_) {
+      if (this.pageActive && queryEpoch === this.listQueryEpoch && requestEpoch === this.listRequestEpoch) {
+        this.footerMessage = '内容加载失败，请重试';
+      }
+    } finally {
+      if (requestEpoch === this.listRequestEpoch) {
+        this.isLoadingMore = false;
+        this.runPendingSessionRefresh();
+        this.runPendingIncomingRefresh();
+      }
     }
-
-    this.requiresChallenge = result.error?.requiresChallenge === true;
-    // 与首次加载同款:界面只拿映射层给的用户语言,桥层「ArkWeb 请求超时。」这类原文只进日志。
-    this.footerMessage = friendlyFailure(result, { subject: '内容', action: '加载' });
-    Log.i(`${LOG_TAG} load more failed ${rawFailure(result)}`);
-    this.runPendingSessionRefresh();
-    this.runPendingIncomingRefresh();
   }
 
   private handleSessionChanged(version: number): void {
@@ -1481,6 +1584,8 @@ export struct HomePage {
     }
 
     this.handledSessionVersion = version;
+    this.listQueryEpoch++;
+    this.clearIncomingTopicsState();
     Log.i(`${LOG_TAG} session changed version=${version}, refresh latest topics`);
     this.footerMessage = '会话已更新，正在刷新';
     if (!this.bridge.canFetch() || this.isRefreshing || this.isLoadingMore || this.isInitialLoading ||
@@ -1493,7 +1598,7 @@ export struct HomePage {
   }
 
   private runPendingSessionRefresh(): void {
-    if (!this.pendingSessionRefresh || !this.bridge.canFetch() ||
+    if (!this.pageActive || (!this.pendingSessionRefresh && !this.pendingListRefresh) || !this.bridge.canFetch() ||
       this.isRefreshing || this.isLoadingMore || this.isInitialLoading || this.isLoadingIncoming) {
       return;
     }
@@ -1503,7 +1608,7 @@ export struct HomePage {
   }
 
   private runPendingIncomingRefresh(): void {
-    if (!this.pendingIncomingRefresh || !this.bridge.canFetch() || this.isRefreshing ||
+    if (!this.pageActive || !this.pendingIncomingRefresh || !this.bridge.canFetch() || this.isRefreshing ||
       this.isLoadingMore || this.isInitialLoading || this.isLoadingIncoming) {
       return;
     }

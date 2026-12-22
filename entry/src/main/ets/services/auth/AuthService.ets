@@ -56,8 +56,8 @@ export interface SessionProbe {
   // **服务端亲口宣告这枚认证令牌已作废**（404 + `Discourse-Logged-Out`）。
   // 上层据此除「把界面切成游客态」之外，还要做隔离凭据的处置（钉指纹 + 清 cookie 仓）——
   // 见 SessionVerdict 文件头与 RootTabPage.handleDeadToken 的说明。
-  // 刻意只在 404 时为真：403 + 同一个头是**本机撞上按 IP 的限流**，令牌可能仍然有效，
-  // 按作废处置会把「等一分钟就好」误升级成「强制重登」。
+  // 刻意只在 404 时为真:403 可能来自鉴权、权限或限流,单独状态不能证明永久作废。
+  // 不可把暂时拒绝误升级成销毁本机凭据。
   tokenDeclaredDead?: boolean;
 }
 
@@ -102,8 +102,6 @@ export class AuthService {
   private async probeSessionOnce(): Promise<NetworkResult<SessionProbe>> {
     const response: NetworkResult<string> = await this.bridge.getJson(CURRENT_SESSION_PATH);
     const cookiePresence: CookiePresence = this.cookiePresence(AUTH_COOKIE_NAME);
-    // 与 verdict 用**同一个口径**（isTokenDeclaredDead）：这条证据决定上层要不要隔离凭据，
-    // 两处判断若漂出「清了登录态却没隔离凭据」，就会留下每次冷启动重放死令牌的入口。
     const declaredDead: boolean = isTokenDeclaredDead(response.statusCode, response.loggedOutByServer);
     if (!response.success) {
       const verdict: SessionVerdict = judgeSession({
@@ -119,6 +117,7 @@ export class AuthService {
           success: true,
           statusCode: response.statusCode,
           challengeState: response.challengeState,
+          loggedOutByServer: response.loggedOutByServer,
           data: { verdict: verdict, tokenDeclaredDead: declaredDead }
         };
       }
@@ -126,9 +125,8 @@ export class AuthService {
     }
 
     if (response.data === undefined) {
-      return unexpectedResponse<SessionProbe>(response.statusCode, response.challengeState, '站点当前会话响应为空。');
+      return this.unexpectedProbe(response, '站点当前会话响应为空。');
     }
-
     try {
       const payload: DiscourseCurrentSessionResponse = JSON.parse(response.data) as DiscourseCurrentSessionResponse;
       const sourceUser: DiscourseCurrentUser | null | undefined = payload.current_user;
@@ -137,59 +135,58 @@ export class AuthService {
           success: true,
           statusCode: response.statusCode,
           challengeState: response.challengeState,
+          loggedOutByServer: response.loggedOutByServer,
           data: { verdict: 'anonymous-confirmed', tokenDeclaredDead: declaredDead }
         };
       }
       if (typeof sourceUser.id !== 'number' || typeof sourceUser.username !== 'string') {
-        return unexpectedResponse<SessionProbe>(response.statusCode, response.challengeState, '站点当前用户响应字段无效。');
+        return this.unexpectedProbe(response, '站点当前用户响应字段无效。');
+      }
+      if (response.loggedOutByServer === true) {
+        // 拒签头不能被 200 或缓存的用户载荷洗掉;交给上层低频确认,不备份此身份。
+        return this.unexpectedProbe(response, '站点会话响应包含矛盾的登录与拒签信号。');
       }
       return {
         success: true,
         statusCode: response.statusCode,
         challengeState: response.challengeState,
-        data: {
-          verdict: 'logged-in',
-          user: this.mapCurrentUser(sourceUser)
-        }
+        loggedOutByServer: response.loggedOutByServer,
+        data: { verdict: 'logged-in', user: this.mapCurrentUser(sourceUser) }
       };
     } catch (error) {
-      return unexpectedResponse<SessionProbe>(response.statusCode, response.challengeState, '站点当前会话响应不是有效 JSON。');
+      return this.unexpectedProbe(response, '站点当前会话响应不是有效 JSON。');
     }
   }
 
-  // 兼容既有调用方(NotificationService 等)。只把**服务端正面证据**翻译成登出(data=undefined)：
-  //   · logged-in            → success + user
-  //   · anonymous-confirmed  → success + data=undefined(上层据此清态)
-  //   · anonymous-unconfirmed→ 失败(上层保留上一次登录态,等第二振)
-  //   · unknown              → 失败(同上)
+  private unexpectedProbe(response: NetworkResult<string>, message: string): NetworkResult<SessionProbe> {
+    const result: NetworkResult<SessionProbe> =
+      unexpectedResponse<SessionProbe>(response.statusCode, response.challengeState, message);
+    result.loggedOutByServer = response.loggedOutByServer;
+    result.notLoggedIn = response.notLoggedIn;
+    return result;
+  }
+
+  // 兼容只需要 User 的调用方,但原始拒签证据不能在包装中丢失。
   async getCurrentUser(): Promise<NetworkResult<User | undefined>> {
     const probe: NetworkResult<SessionProbe> = await this.probeSession();
     if (!probe.success) {
-      // ArkTS 的泛型推断比 TS 弱:显式给了第一个类型实参时,S 不会从入参推断(会退回默认 string),
-      // 所以这里两个都写全。
       return forwardFailure<User | undefined, SessionProbe>(probe);
     }
     const data: SessionProbe | undefined = probe.data;
-    if (data === undefined) {
-      return unexpectedResponse<User | undefined>(probe.statusCode, probe.challengeState, '站点当前会话探测响应为空。');
-    }
-    if (data.verdict === 'logged-in') {
+    if (data !== undefined && (data.verdict === 'logged-in' || data.verdict === 'anonymous-confirmed')) {
       return {
         success: true,
         statusCode: probe.statusCode,
         challengeState: probe.challengeState,
-        data: data.user
+        loggedOutByServer: probe.loggedOutByServer,
+        data: data.verdict === 'logged-in' ? data.user : undefined
       };
     }
-    if (data.verdict === 'anonymous-confirmed') {
-      return {
-        success: true,
-        statusCode: probe.statusCode,
-        challengeState: probe.challengeState,
-        data: undefined
-      };
-    }
-    return unexpectedResponse<User | undefined>(probe.statusCode, probe.challengeState, '会话状态不明确(保留上一次登录态)。');
+    const result: NetworkResult<User | undefined> = unexpectedResponse<User | undefined>(
+      probe.statusCode, probe.challengeState,
+      data === undefined ? '站点当前会话探测响应为空。' : '会话状态不明确(保留上一次登录态)。');
+    result.loggedOutByServer = probe.loggedOutByServer;
+    return result;
   }
 
   private mapCurrentUser(sourceUser: DiscourseCurrentUser): User {

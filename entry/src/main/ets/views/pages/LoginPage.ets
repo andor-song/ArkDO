@@ -1,4 +1,5 @@
 import { Log } from '../../services/logging/Log';
+import { WebResourceDiagnostics } from '../../services/web/WebResourceDiagnostics';
 import webview from '@ohos.web.webview';
 import { common } from '@kit.AbilityKit';
 import { AppConstants } from '../../common/constants/AppConstants';
@@ -31,6 +32,7 @@ export struct LoginPage {
   onClose: () => void = () => {};
   onLoginSuccess: () => void = () => {};
   private controller: webview.WebviewController = new webview.WebviewController();
+  private resourceDiagnostics: WebResourceDiagnostics = new WebResourceDiagnostics('LoginPage');
   // 收键盘桥:登录页专用,只暴露一个「请收起软键盘」的方法。见 LoginKeyboardBridge 的注释。
   private keyboardBridge: LoginKeyboardBridge = new LoginKeyboardBridge();
   private winClass: window.Window | undefined = undefined;
@@ -116,6 +118,7 @@ export struct LoginPage {
           WebSessionManager.applyUserAgent(this.controller, 'LoginPage');
         })
         .onPageBegin((event: OnPageBeginEvent) => {
+          this.resourceDiagnostics.beginNavigation();
           Log.i(`${LOG_TAG} page begin url=${event.url}`);
         })
         .onPageEnd((event: OnPageEndEvent) => {
@@ -127,10 +130,21 @@ export struct LoginPage {
           }
         })
         .onErrorReceive((event: OnErrorReceiveEvent) => {
+          try {
+            const diagnostic: string = this.resourceDiagnostics.failure(
+              event.request.getRequestUrl(), event.request.isMainFrame(), event.error.getErrorCode());
+            if (diagnostic.length > 0) Log.i(diagnostic);
+          } catch (_) {
+            // 诊断读取失败不能跳过原有登录重试判断。
+          }
           const rqUrl: string = this.safeRequestUrl(event.request);
           const errCode: number = this.safeErrorCode(event.error);
           Log.i(`${LOG_TAG} load error url=${rqUrl} code=${errCode} info=${this.safeErrorInfo(event.error)}`);
           this.maybeRetryAfterMainFrameRst(rqUrl, errCode);
+        })
+        .onResourceLoad((event: OnResourceLoadEvent) => {
+          const diagnostic: string = this.resourceDiagnostics.resource(event.url);
+          if (diagnostic.length > 0) Log.i(diagnostic);
         })
         .onInterceptRequest((event: OnInterceptRequestEvent) => {
           return this.interceptThirdPartyBlockers(event);

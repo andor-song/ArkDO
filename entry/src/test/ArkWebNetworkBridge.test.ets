@@ -124,5 +124,58 @@ export default function arkWebNetworkBridgeTest() {
 
       expect(receivedSource).assertEqual('');
     });
+
+    it('usesCreditSessionAndXhrWithoutDiscourseCsrfForManualClaim', 0, async () => {
+      const executor = new FakeJsonExecutor('{"statusCode":400,"contentType":"application/json","body":"{\\"error_msg\\":\\"红包已领完\\",\\"data\\":null}"}');
+      const bridge = new ArkWebNetworkBridge();
+      bridge.setExecutor(executor);
+      const result = await bridge.requestRedEnvelope('9007199254740993', true);
+      expect(result.statusCode).assertEqual(400);
+      expect(result.data).assertContain('红包已领完');
+      expect(executor.lastScript).assertContain('https://credit.linux.do');
+      expect(executor.lastScript).assertContain('/api/v1/redenvelope/claim');
+      expect(executor.lastScript).assertContain('9007199254740993');
+      expect(executor.lastScript).assertContain('XMLHttpRequest');
+      expect(executor.lastScript.includes('/session/csrf.json')).assertFalse();
+      expect(executor.lastScript.includes('Discourse-Logged-In')).assertFalse();
+    });
+
+    it('rejectsInvalidCreditIdBeforeExecutingScript', 0, async () => {
+      const executor = new FakeJsonExecutor('');
+      const bridge = new ArkWebNetworkBridge();
+      bridge.setExecutor(executor);
+      expect((await bridge.requestRedEnvelope('12/claim', true)).success).assertFalse();
+      expect(executor.lastScript).assertEqual('');
+    });
+
+    it('checksCreditLoginOnItsOwnOriginWithoutDiscourseCsrf', 0, async () => {
+      const executor = new FakeJsonExecutor('{"statusCode":200,"contentType":"application/json","body":"{\\"error_msg\\":\\"\\",\\"data\\":{\\"username\\":\\"alice\\"}}"}');
+      const bridge = new ArkWebNetworkBridge();
+      bridge.setExecutor(executor);
+      expect((await bridge.getCreditSession()).success).assertTrue();
+      expect(executor.lastScript).assertContain('/api/v1/oauth/user-info');
+      expect(executor.lastScript).assertContain('https://credit.linux.do');
+      expect(executor.lastScript.includes('/session/csrf.json')).assertFalse();
+    });
+
+    it('marksWrongCreditOriginAsDefinitelyNotSent', 0, async () => {
+      const executor = new FakeJsonExecutor('{"statusCode":0,"errorMessage":"Credit origin is not ready","failureKind":"local_abort"}');
+      const bridge = new ArkWebNetworkBridge();
+      bridge.setExecutor(executor);
+      const result = await bridge.requestRedEnvelope('123', true);
+      expect(result.error?.failureKind).assertEqual(NetworkFailureKind.LOCAL_ABORT);
+    });
+
+    it('keepsCreditChallengeInsideCreditPage', 0, async () => {
+      const executor = new FakeJsonExecutor('{"statusCode":403,"contentType":"text/html","body":"<html><title>Just a moment...</title>cf-chl</html>"}');
+      const bridge = new ArkWebNetworkBridge();
+      bridge.setExecutor(executor);
+      let notified: boolean = false;
+      const unsubscribe = ChallengeEventBus.subscribe(() => { notified = true; });
+      const result = await bridge.requestRedEnvelope('123', false);
+      unsubscribe();
+      expect(result.challengeState).assertEqual(ChallengeState.REQUIRED);
+      expect(notified).assertFalse();
+    });
   });
 }

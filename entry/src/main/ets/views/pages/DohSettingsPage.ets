@@ -149,6 +149,8 @@ export struct DohSettingsPage {
   @State private dohEnabled: boolean = true;
   @State private activeId: string = '';
   @State private mode: DohResolveMode = DohResolveMode.AUTO;
+  @State private siteScoped: boolean = false;
+  @State private activeServerName: string = '';
   private scroller: Scroller = new Scroller();
 
   private addDialog: CustomDialogController = new CustomDialogController({
@@ -210,7 +212,7 @@ export struct DohSettingsPage {
           .fontColor($r('app.color.text_faint'))
           .width('100%')
           .padding({ left: CARD_PADDING, right: CARD_PADDING, top: 14 })
-        Text('提醒:linux.do 在国内被污染,阿里/360/DNSPod 会解析到不可达 IP,所以论坛默认项保留「论坛优选」。国内三家适合 github/cdn 等大厂域名,可切进测速后用。')
+        Text('「论坛优选」和「系统默认」是 Linux.DO 专用配置。阿里云、360、DNSPod 和自定义服务器可用于其他站点，可先测速再选择。')
           .fontSize(12)
           .fontColor($r('app.color.text_faint'))
           .width('100%')
@@ -289,7 +291,8 @@ export struct DohSettingsPage {
             .fontSize(15)
             .fontColor($r('app.color.text_primary'))
             .width('100%')
-          Text('关闭后走系统 DNS(可能被污染)')
+          Text(!this.dohEnabled ? '当前已关闭，使用系统 DNS' :
+            this.siteScoped ? '当前站点使用系统 DNS' : '当前站点使用所选 DoH')
             .fontSize(12)
             .fontColor($r('app.color.text_faint'))
             .width('100%')
@@ -306,6 +309,11 @@ export struct DohSettingsPage {
       }
       .width('100%')
       .padding({ left: CARD_PADDING, right: CARD_PADDING, top: 12, bottom: 12 })
+      if (this.dohEnabled && this.siteScoped) {
+        Text(`已保留「${this.activeServerName}」选择，切回 Linux.DO 后自动使用。若要在当前站点启用 DoH，可选择公共或自定义服务器。`)
+          .fontSize(12).fontColor($r('app.color.text_secondary')).width('100%')
+          .padding({ left: CARD_PADDING, right: CARD_PADDING, bottom: 12 })
+      }
     }
     .cardStyle()
   }
@@ -527,13 +535,21 @@ export struct DohSettingsPage {
     this.dohEnabled = DohManager.isEnabled(context);
     this.activeId = DohManager.getActiveId(context);
     this.mode = DohManager.getMode(context);
+    this.refreshSiteScope();
+  }
+
+  private refreshSiteScope(): void {
+    const context: common.Context = this.hostContext();
+    this.siteScoped = !DohManager.isActiveServerAvailableForCurrentSite(context);
+    this.activeServerName = DohManager.getActiveServer(context).name;
   }
 
   private toggleEnabled(isOn: boolean): void {
     this.dohEnabled = isOn;
     DohManager.setEnabled(this.hostContext(), isOn);
+    this.refreshSiteScope();
     this.onDohApplied();
-    this.showToast(isOn ? 'DoH 已启用' : 'DoH 已关闭');
+    this.showToast(isOn ? (this.siteScoped ? '设置已保留，当前站点使用系统 DNS' : 'DoH 已启用') : 'DoH 已关闭');
   }
 
   private selectServer(id: string): void {
@@ -544,10 +560,11 @@ export struct DohSettingsPage {
     // 换新数组引用,促使 ForEach 按新 key(含选中位)重新比对,选中圆点才会更新。
     this.rows = this.rows.slice();
     DohManager.setActive(this.hostContext(), id);
+    this.refreshSiteScope();
     // DoH 未启用时仅记录选择(下次开启才生效),不重载宿主也不提示重载,避免误导。
     if (this.dohEnabled) {
       this.onDohApplied();
-      this.showToast('已切换 DoH,正在重载');
+      this.showToast(this.siteScoped ? '设置已保留，当前站点使用系统 DNS' : '已切换 DoH,正在重载');
     } else {
       this.showToast('已切换 DoH');
     }
@@ -668,6 +685,8 @@ export struct DohSettingsPage {
   }
 
   private modeHint(): string {
+    if (!this.dohEnabled) return '启用 DoH 后应用此模式';
+    if (this.siteScoped) return '此模式用于 Linux.DO，当前站点使用系统 DNS';
     return this.mode === DohResolveMode.SECURE_ONLY
       ? '只用 DoH,解析失败即加载失败'
       : 'DoH 失败时回退系统 DNS';

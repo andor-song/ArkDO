@@ -33,8 +33,8 @@ export struct MessageCutoutCapsule {
   @State private unread: number = 0;
   @State private highPriority: number = 0;
   private unsubscribeNotifications?: () => void = undefined;
-  // 容器实际宽度(vp):无挖孔退化居中要用。onAreaChange 的宽度是 px,手动除密度。
-  private containerWidthPx: number = 0;
+  // Area.width 已是 vp；响应式保存，让首次测量、旋转和分屏更新居中位置。
+  @State private containerWidthVp: number = 0;
 
   aboutToAppear(): void {
     this.unread = NotificationEventBus.current().unread;
@@ -62,8 +62,8 @@ export struct MessageCutoutCapsule {
     if (this.hasCutout()) {
       return this.cutoutLeftVp + this.cutoutWidthVp / 2;
     }
-    // 无挖孔退化:水平居中。容器占满窗宽,onAreaChange 给的是物理像素,经 UIContext 换回 vp。
-    return this.containerWidthPx === 0 ? 0 : this.getUIContext().px2vp(this.containerWidthPx) / 2;
+    // 无挖孔时使用同一 vp 坐标系，不再按屏幕密度重复换算。
+    return this.containerWidthVp / 2;
   }
 
   private capsuleTop(): number {
@@ -112,9 +112,9 @@ export struct MessageCutoutCapsule {
     .height('100%')
     .hitTestBehavior(HitTestMode.Transparent)
     .onAreaChange((_oldValue: Area, newValue: Area) => {
-      const widthPx: number = newValue.width as number;
-      if (widthPx > 0) {
-        this.containerWidthPx = widthPx;
+      const widthVp: number = newValue.width as number;
+      if (widthVp > 0) {
+        this.containerWidthVp = widthVp;
       }
     })
   }

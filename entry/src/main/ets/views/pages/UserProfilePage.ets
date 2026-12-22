@@ -60,6 +60,9 @@ import { ComposerPage } from './ComposerPage';
 import { bumpTick, PROFILE_PM_BACK_TICK_KEY, PROFILE_PM_VISIBLE_KEY } from '../../common/constants/StorageKeys';
 
 const LOG_TAG: string = '[ArkDO][UserProfile]';
+// 同时存活的资料页可能各有私信浮层；只有最后打开者可以清理全局返回标记。
+let privateComposerOwnerSequence: number = 0;
+let privateComposerOwner: number = 0;
 
 // Discourse 信任等级中文名(0-4),user.title 缺省时的兜底展示。与「我的」页同源。
 
@@ -127,6 +130,17 @@ export struct UserProfilePage {
   // 「赞过」段内容(user_actions filter=1):惰性加载,切到该分段才请求一次。
   @State private likedActivity: UserActivityItem[] = [];
   @State private likedLoaded: boolean = false;
+  @State private likedLoading: boolean = false;
+  @State private likedFailed: boolean = false;
+  @State private detailLoading: boolean = false;
+  @State private detailFailed: boolean = false;
+  @State private summaryLoading: boolean = false;
+  @State private summaryFailed: boolean = false;
+  @State private activityLoading: boolean = false;
+  @State private activityFailed: boolean = false;
+  @State private activityLoaded: boolean = false;
+  private profileEpoch: number = 0;
+  private privateComposerOwnerId: number = 0;
   @State private categories: TopicCategory[] = [];
   @State private selectedSegment: number = SEGMENT_TOP_TOPICS;
   @State private isTitleShown: boolean = false;
@@ -156,7 +170,7 @@ export struct UserProfilePage {
   // 返回键由 RootTabPage 的 USER_PROFILE 分支经 PROFILE_PM_BACK_TICK_KEY 消费。
   @State private showPrivateComposer: boolean = false;
   @StorageProp(PROFILE_PM_BACK_TICK_KEY) @Watch('onPrivateComposerBackTick') private pmBackTick: number = 0;
-  // 已加载的用户名:同一用户重进不重复拉取(缓存已按 username 分键)。
+  // 当前请求绑定的用户；同一用户只重试失败块，成功块继续显示。
   private loadedUsername: string = '';
   private categoryIndex: CategoryIndex = new CategoryIndex();
   private scroller: Scroller = new Scroller();
@@ -165,6 +179,13 @@ export struct UserProfilePage {
 
   aboutToAppear(): void {
     this.loadProfileData();
+  }
+
+  aboutToDisappear(): void {
+    this.profileEpoch++;
+    this.loadedUsername = '';
+    this.releasePrivateComposerOwner();
+    this.showPrivateComposer = false;
   }
 
   // 卡片分组容器:与「我的」页同款,灰底衬白卡,无描边。
@@ -726,6 +747,9 @@ export struct UserProfilePage {
         .padding({ left: CARD_PADDING, right: CARD_PADDING })
 
       // 操作区:认可 + 关注同一行(私信已移到头像右侧)。按插件字段条件显示。
+      if (this.detailFailed) {
+        this.RetryHint('资料加载失败，点此重试', () => this.loadProfileData())
+      }
       this.ActionButtons()
 
       // 关注/粉丝计数行(discourse-follow):detail 给了 total 才显示,可点进原生列表页。
@@ -736,9 +760,12 @@ export struct UserProfilePage {
       this.HairlineInset()
 
       // 统计区固定高度:加载占位与数据网格同高。
+      if (this.summaryFailed) {
+        this.RetryHint('论坛数据加载失败，点此重试', () => this.loadProfileData())
+      }
       if (this.summary) {
         this.StatsGrid(this.summary.stats)
-      } else {
+      } else if (!this.summaryFailed) {
         Row() {
           LoadingProgress()
             .width(16)
@@ -982,6 +1009,8 @@ export struct UserProfilePage {
           // 直接内联 if 读 this.summary,不经带参 @Builder——值参捕获初值不随 @State 重绘,
           // 会卡在「正在加载」直到手动切分段重建子树(用户反馈的 BUG)。
           this.EmptyHint('还没有发过话题')
+        } else if (this.summaryFailed) {
+          this.RetryHint('话题数据加载失败，点此重试', () => this.loadProfileData())
         } else {
           this.EmptyHint('正在加载')
         }
@@ -998,10 +1027,15 @@ export struct UserProfilePage {
           }, (item: UserTopReply) => `reply_${item.topicId}_${item.postNumber}`)
         } else if (this.summary !== undefined) {
           this.EmptyHint('还没有回复过')
+        } else if (this.summaryFailed) {
+          this.RetryHint('回复数据加载失败，点此重试', () => this.loadProfileData())
         } else {
           this.EmptyHint('正在加载')
         }
       } else if (this.selectedSegment === SEGMENT_RECENT) {
+        if (this.activityFailed) {
+          this.RetryHint('最近动态加载失败，点此重试', () => this.loadProfileData())
+        }
         if (this.recentActivity.length > 0) {
           ForEach(this.recentActivity, (item: UserActivityItem, index: number) => {
             Column() {
@@ -1012,8 +1046,10 @@ export struct UserProfilePage {
             }
             .width('100%')
           }, (item: UserActivityItem, index: number) => `act_${item.topicId}_${item.postNumber ?? 0}_${index}`)
-        } else {
+        } else if (!this.activityFailed && this.activityLoaded) {
           this.EmptyHint('最近没有动态')
+        } else if (!this.activityFailed) {
+          this.EmptyHint('正在加载')
         }
       } else {
         // 「赞过」:惰性拉取(filter=1),未加载完成显示加载中,加载完为空显示空态。
@@ -1027,6 +1063,8 @@ export struct UserProfilePage {
             }
             .width('100%')
           }, (item: UserActivityItem, index: number) => `liked_${item.topicId}_${item.postNumber ?? 0}_${index}`)
+        } else if (this.likedFailed) {
+          this.RetryHint('赞过内容加载失败，点此重试', () => this.ensureLikedLoaded())
         } else if (this.likedLoaded) {
           this.EmptyHint('还没有赞过')
         } else {
@@ -1294,6 +1332,8 @@ export struct UserProfilePage {
         .padding({ left: CARD_PADDING, right: CARD_PADDING, top: 10, bottom: CARD_PADDING })
       } else if (this.summary !== undefined) {
         this.EmptyHint('暂无徽章')
+      } else if (this.summaryFailed) {
+        this.RetryHint('徽章加载失败，点此重试', () => this.loadProfileData())
       } else {
         this.EmptyHint('正在加载')
       }
@@ -1302,6 +1342,17 @@ export struct UserProfilePage {
   }
 
   // ==================== 通用 ====================
+
+  @Builder
+  private RetryHint(message: string, onRetry: () => void) {
+    Text(message)
+      .fontSize(13)
+      .fontColor($r('app.color.ld_accent'))
+      .width('100%')
+      .constraintSize({ minHeight: 44 })
+      .padding({ left: CARD_PADDING, right: CARD_PADDING, top: 10, bottom: 10 })
+      .onClick(onRetry)
+  }
 
   @Builder
   private SectionHead(title: string, more: string, onMore: () => void) {
@@ -1341,14 +1392,32 @@ export struct UserProfilePage {
 
   // ==================== 数据加载 ====================
 
-  // 资料/摘要/活动/分类并行加载。完成时校验用户未变(loadedUsername),
-  // 避免互动圈递归跳转时旧响应污染新页面。
+  // 资料/摘要/活动/分类并行加载。用户名和代次一起校验，避免换人/卸载后旧响应污染新页面。
   // stale-while-revalidate:缓存已按 username 分键,先秒出上次数据,请求回来再原地更新。
   private loadProfileData(): void {
-    if (this.username.length === 0 || this.loadedUsername === this.username) {
+    if (this.username.length === 0) {
       return;
     }
+    if (this.loadedUsername === this.username) {
+      if (this.profileService) {
+        if (this.detailFailed) this.loadDetail(this.profileService, this.username);
+        if (this.summaryFailed) this.loadSummary(this.profileService, this.username);
+        if (this.activityFailed) this.loadActivity(this.profileService, this.username);
+      }
+      return;
+    }
+    this.profileEpoch++;
     this.loadedUsername = this.username;
+    this.detailLoading = false;
+    this.detailFailed = false;
+    this.summaryLoading = false;
+    this.summaryFailed = false;
+    this.activityLoading = false;
+    this.activityFailed = false;
+    this.likedActivity = [];
+    this.likedLoaded = false;
+    this.likedLoading = false;
+    this.likedFailed = false;
 
     const cachedDetail: UserProfileDetail | undefined = UserProfileCache.getDetail(this.username);
     const cachedSummary: UserSummary | undefined = UserProfileCache.getSummary(this.username);
@@ -1356,6 +1425,7 @@ export struct UserProfilePage {
     this.profileDetail = cachedDetail;
     this.summary = cachedSummary;
     this.recentActivity = cachedActivity ? cachedActivity : [];
+    this.activityLoaded = cachedActivity !== undefined;
     this.syncRelationState(cachedDetail);
 
     // 服务不在字段初始化器里 new:那时父注入的 bridge 还是空壳默认值(惰性注入)。
@@ -1369,18 +1439,29 @@ export struct UserProfilePage {
   }
 
   private async loadDetail(service: UserProfileService, username: string): Promise<void> {
-    const result: NetworkResult<UserProfileDetail> = await service.getProfileDetail(username);
-    if (this.loadedUsername !== username) {
-      return;
-    }
-    if (result.success && result.data) {
-      this.profileDetail = result.data;
-      this.syncRelationState(result.data);
-      UserProfileCache.setDetail(username, result.data);
-      Log.i(`${LOG_TAG} detail loaded user=${username} trustLevel=${result.data.trustLevel ?? -1} ` +
-        `canFollow=${result.data.canFollow ?? false} isFollowed=${result.data.isFollowed ?? false}`);
-    } else {
-      Log.i(`${LOG_TAG} detail load failed user=${username} status=${result.statusCode}`);
+    if (this.detailLoading) return;
+    const epoch: number = this.profileEpoch;
+    this.detailLoading = true;
+    this.detailFailed = false;
+    try {
+      const result: NetworkResult<UserProfileDetail> = await service.getProfileDetail(username);
+      if (this.loadedUsername !== username || epoch !== this.profileEpoch) {
+        return;
+      }
+      if (result.success && result.data) {
+        this.profileDetail = result.data;
+        this.syncRelationState(result.data);
+        UserProfileCache.setDetail(username, result.data);
+        Log.i(`${LOG_TAG} detail loaded user=${username} trustLevel=${result.data.trustLevel ?? -1} ` +
+          `canFollow=${result.data.canFollow ?? false} isFollowed=${result.data.isFollowed ?? false}`);
+      } else {
+        this.detailFailed = true;
+        Log.i(`${LOG_TAG} detail load failed user=${username} status=${result.statusCode}`);
+      }
+    } catch (_) {
+      if (epoch === this.profileEpoch) this.detailFailed = true;
+    } finally {
+      if (epoch === this.profileEpoch) this.detailLoading = false;
     }
   }
 
@@ -1484,30 +1565,53 @@ export struct UserProfilePage {
   }
 
   private async loadSummary(service: UserProfileService, username: string): Promise<void> {
-    const result: NetworkResult<UserSummary> = await service.getSummary(username);
-    if (this.loadedUsername !== username) {
-      return;
-    }
-    if (result.success && result.data) {
-      this.summary = result.data;
-      UserProfileCache.setSummary(username, result.data);
-      Log.i(`${LOG_TAG} summary loaded user=${username} topics=${result.data.topTopics.length} ` +
-        `replies=${result.data.topReplies.length} circle=${result.data.mostRepliedToUsers.length}`);
-    } else {
-      Log.i(`${LOG_TAG} summary load failed user=${username} status=${result.statusCode}`);
+    if (this.summaryLoading) return;
+    const epoch: number = this.profileEpoch;
+    this.summaryLoading = true;
+    this.summaryFailed = false;
+    try {
+      const result: NetworkResult<UserSummary> = await service.getSummary(username);
+      if (this.loadedUsername !== username || epoch !== this.profileEpoch) {
+        return;
+      }
+      if (result.success && result.data) {
+        this.summary = result.data;
+        UserProfileCache.setSummary(username, result.data);
+        Log.i(`${LOG_TAG} summary loaded user=${username} topics=${result.data.topTopics.length} ` +
+          `replies=${result.data.topReplies.length} circle=${result.data.mostRepliedToUsers.length}`);
+      } else {
+        this.summaryFailed = true;
+        Log.i(`${LOG_TAG} summary load failed user=${username} status=${result.statusCode}`);
+      }
+    } catch (_) {
+      if (epoch === this.profileEpoch) this.summaryFailed = true;
+    } finally {
+      if (epoch === this.profileEpoch) this.summaryLoading = false;
     }
   }
 
   private async loadActivity(service: UserProfileService, username: string): Promise<void> {
-    const result: NetworkResult<UserActivityItem[]> = await service.getRecentActivity(username);
-    if (this.loadedUsername !== username) {
-      return;
-    }
-    if (result.success && result.data) {
-      this.recentActivity = result.data;
-      UserProfileCache.setActivity(username, result.data);
-    } else {
-      Log.i(`${LOG_TAG} recent activity load failed user=${username} status=${result.statusCode}`);
+    if (this.activityLoading) return;
+    const epoch: number = this.profileEpoch;
+    this.activityLoading = true;
+    this.activityFailed = false;
+    try {
+      const result: NetworkResult<UserActivityItem[]> = await service.getRecentActivity(username);
+      if (this.loadedUsername !== username || epoch !== this.profileEpoch) {
+        return;
+      }
+      if (result.success && result.data) {
+        this.recentActivity = result.data;
+        this.activityLoaded = true;
+        UserProfileCache.setActivity(username, result.data);
+      } else {
+        this.activityFailed = true;
+        Log.i(`${LOG_TAG} recent activity load failed user=${username} status=${result.statusCode}`);
+      }
+    } catch (_) {
+      if (epoch === this.profileEpoch) this.activityFailed = true;
+    } finally {
+      if (epoch === this.profileEpoch) this.activityLoading = false;
     }
   }
 
@@ -1525,20 +1629,31 @@ export struct UserProfilePage {
     }
   }
 
-  // 「赞过」段惰性加载:首次切到该分段才拉 filter=1 一页。先置 likedLoaded 防并发重复请求;
-  // 失败按「已加载空态」处理(与最近活动一致,不反复重试)。
+  // 「赞过」独立区分在途、成功为空与失败；仅成功后记为已加载。
   private async ensureLikedLoaded(): Promise<void> {
-    if (this.likedLoaded || !this.profileService) {
+    if (this.likedLoaded || this.likedLoading || !this.profileService) {
       return;
     }
-    this.likedLoaded = true;
-    const result: NetworkResult<UserActivityPage> =
-      await this.profileService.getActivity(this.username, '1', 0);
-    if (this.loadedUsername !== this.username) {
-      return;
-    }
-    if (result.success && result.data) {
-      this.likedActivity = result.data.items;
+    const username: string = this.username;
+    const epoch: number = this.profileEpoch;
+    this.likedLoading = true;
+    this.likedFailed = false;
+    try {
+      const result: NetworkResult<UserActivityPage> =
+        await this.profileService.getActivity(username, '1', 0);
+      if (this.loadedUsername !== username || epoch !== this.profileEpoch) {
+        return;
+      }
+      if (result.success && result.data) {
+        this.likedActivity = result.data.items;
+        this.likedLoaded = true;
+      } else {
+        this.likedFailed = true;
+      }
+    } catch (_) {
+      if (epoch === this.profileEpoch) this.likedFailed = true;
+    } finally {
+      if (epoch === this.profileEpoch) this.likedLoading = false;
     }
   }
 
@@ -1581,6 +1696,8 @@ export struct UserProfilePage {
     if (!LoginGate.ensureLoggedIn()) {
       return;
     }
+    this.privateComposerOwnerId = ++privateComposerOwnerSequence;
+    privateComposerOwner = this.privateComposerOwnerId;
     AppStorage.setOrCreate(PROFILE_PM_VISIBLE_KEY, true);
     this.getUIContext().animateTo({ duration: 220, curve: Curve.EaseOut }, () => {
       this.showPrivateComposer = true;
@@ -1588,10 +1705,18 @@ export struct UserProfilePage {
   }
 
   private closePrivateComposer(): void {
-    AppStorage.setOrCreate(PROFILE_PM_VISIBLE_KEY, false);
+    this.releasePrivateComposerOwner();
     this.getUIContext().animateTo({ duration: 220, curve: Curve.EaseOut }, () => {
       this.showPrivateComposer = false;
     });
+  }
+
+  private releasePrivateComposerOwner(): void {
+    if (this.privateComposerOwnerId > 0 && privateComposerOwner === this.privateComposerOwnerId) {
+      AppStorage.setOrCreate(PROFILE_PM_VISIBLE_KEY, false);
+      privateComposerOwner = 0;
+    }
+    this.privateComposerOwnerId = 0;
   }
 
   // 系统返回键(RootTabPage 在 USER_PROFILE 分支 onBackPressed 里 bump tick):浮层开着就关。

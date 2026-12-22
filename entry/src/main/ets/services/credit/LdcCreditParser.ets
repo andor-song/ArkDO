@@ -42,7 +42,7 @@ export class LdcCreditParser {
       return null;
     }
     const raw: RawCreditUserInfo | undefined = envelope ? envelope.data : undefined;
-    if (!raw) {
+    if (!raw || envelope.error_msg !== '' || typeof raw.username !== 'string' || raw.username.length === 0) {
       return null;
     }
     return {

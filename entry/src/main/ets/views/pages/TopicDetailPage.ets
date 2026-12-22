@@ -41,7 +41,7 @@ import { REALTIME_POSTS_ENABLED_STORAGE_KEY } from '../../services/realtime/Real
 import { TopicPresenceService } from '../../services/presence/TopicPresenceService';
 import { DraftService } from '../../services/draft/DraftService';
 import { DraftEventBus } from '../../services/draft/DraftEventBus';
-import { DraftPublishRaceGuard } from '../../services/draft/DraftPublishRaceGuard';
+import { TopicDraftOwner, TopicDraftRecovery, TopicDraftSnapshot, TopicDraftState } from '../../services/draft/TopicDraftRecovery';
 import { ChallengeShortcutEventBus } from '../../services/challenge/ChallengeShortcutEventBus';
 import { ChallengeShortcutPrefs } from '../../services/challenge/ChallengeShortcutPrefs';
 import { BookmarkToggleResult, PostActions } from '../../services/topic/PostActions';
@@ -49,6 +49,7 @@ import { PostDataSource } from '../../services/topic/PostDataSource';
 import { PostStreamPager } from '../../services/topic/PostStreamPager';
 import { ReactionUsersPager } from '../../services/topic/ReactionUsersPager';
 import { CategoryIndex } from '../../services/site/CategoryIndex';
+import { CurrentSite } from '../../services/site/CurrentSite';
 import { LOTTERY_TIP_ENABLED_STORAGE_KEY } from '../../services/topic/LotteryTipPrefs';
 import { SiteCapabilities } from '../../services/site/SiteCapabilities';
 import {
@@ -102,6 +103,8 @@ import {
 } from '../../common/ui/SmartReachLayout';
 
 const LOG_TAG: string = '[ArkDO][TopicDetail]';
+let topicComposerOverlaySequence: number = 0;
+let topicComposerOverlayOwner: number = 0;
 
 // 帖内搜索 / 只看某人:同一块自绘浮层的两种模式。字符串而不是 enum,是因为它只在本文件里流转
 // (不进路由、不进存储),枚举反而多一层 import。
@@ -330,11 +333,13 @@ export struct TopicDetailPage {
   // 「保存请求成功回包」时置真,可它有一处必然失真:某次保存被我们自己的 15s 超时判死、
   // 服务端却写成了 —— 那种行既存在又拿不到序号,本地判据说没有。删除改成先问服务端现状
   // (DraftService#deleteDraftByServerState),本地这份记账就没有读者了,删掉比留着诚实。
-  // 在途的那次草稿保存。发表必须等它落地再删:不等就是日志里那次竞态
-  // (DELETE 用旧序号先走,POST /drafts 后到,把已发出的回复又写成草稿)。
-  private replyDraftInFlight: Promise<void> | null = null;
-  // 「发表 vs 草稿保存」的时序判定,纯逻辑,判定见 DraftPublishRaceGuard 文件头。
-  private draftRaceGuard: DraftPublishRaceGuard = new DraftPublishRaceGuard();
+  // 保存队列/发布代次在 TopicDraftRecovery 中按站点、账号、主题共享；页面只持退出状态。
+  private topicComposerOverlayOwnerId: number = 0;
+  private draftCloseInFlight: boolean = false;
+  private draftPageActive: boolean = true;
+  private draftInputRevision: number = 0;
+  // 开始编辑时绑定的身份；页面退出期间站点/账号变化不会改变这份正文的归属。
+  private draftOwner: TopicDraftOwner | undefined = undefined;
   // 输入框占位文字:回复话题「回复当前话题」/回复某楼「回复<昵称>」/发 boost「发一个 boost…」。
   @State private composerPlaceholder: string = '回复当前话题';
   // boost 输入目标楼 id:0 = 当前浮层是普通回复;>0 = 当前浮层是给该楼发 boost。
@@ -426,6 +431,7 @@ export struct TopicDetailPage {
   );
 
   aboutToAppear(): void {
+    this.draftPageActive = true;
     this.replyFabAlignRules = smartReachBottomAlignRules(this.smartReachLeftHanded);
     if (!this.unsubscribeSessionChanged) {
       this.unsubscribeSessionChanged = SessionEventBus.subscribe((version: number) => {
@@ -487,6 +493,12 @@ export struct TopicDetailPage {
   }
 
   aboutToDisappear(): void {
+    // 先捕获最后输入；销毁不等待网络，失败快照由 TopicDraftRecovery 保留到再次进入。
+    this.draftPageActive = false;
+    this.releaseComposerOverlay();
+    if (this.showComposer || this.showFullComposer || this.replyDraftTimer !== -1 || this.editDraftTimer !== -1) {
+      this.flushComposerDraft();
+    }
     if (this.unsubscribeAppStateForPresence) {
       this.unsubscribeAppStateForPresence();
       this.unsubscribeAppStateForPresence = undefined;
@@ -532,8 +544,7 @@ export struct TopicDetailPage {
       this.createdFetchTimer = -1;
     }
 
-    // 草稿防抖保存定时器：页面销毁后不再触发,避免在已销毁的页面上读/写草稿状态。
-    // 草稿数据已随每次保存实时落盘(replyDraftSequence 持久化),这里只需要停表。
+    // 最后输入已在上面捕获并排队；这里不再让防抖回调读取已卸载页面。
     if (this.replyDraftTimer !== -1) {
       clearTimeout(this.replyDraftTimer);
       this.replyDraftTimer = -1;
@@ -1163,9 +1174,7 @@ export struct TopicDetailPage {
           }
         },
         onClose: () => {
-          AppStorage.setOrCreate(COMPOSER_OVERLAY_VISIBLE_KEY, false);
-          this.showComposer = false;
-          this.resetComposerModes();
+          this.closeComposer();
         },
         // 展开按钮:仅普通回复显示(boost 短文本无需全屏编辑)。编辑态同样放行 —— 要改的往往是长文。
         showExpand: this.boostTargetPostId <= 0,
@@ -1661,11 +1670,12 @@ export struct TopicDetailPage {
     if (!LoginGate.ensureLoggedIn()) {
       return;
     }
+    this.beginDraftComposer();
     this.resetComposerModes();
     // 抽奖帖的顶层回复就是「参与抽奖」的那一条,占位文字直接问到点子上;定向回复某楼不改
     // (那是聊天不是参与,「回复<昵称>」更有用)。
     this.composerPlaceholder = this.showsLotteryNotice() ? LOTTERY_REPLY_PLACEHOLDER : '回复当前话题';
-    AppStorage.setOrCreate(COMPOSER_OVERLAY_VISIBLE_KEY, true);
+    this.claimComposerOverlay();
     this.showComposer = true;
   }
 
@@ -1675,10 +1685,11 @@ export struct TopicDetailPage {
     if (!LoginGate.ensureLoggedIn()) {
       return;
     }
+    this.beginDraftComposer();
     this.resetComposerModes();
     this.replyTargetPostNumber = post.postNumber;
     this.composerPlaceholder = `回复${this.resolveAuthorName(post)}`;
-    AppStorage.setOrCreate(COMPOSER_OVERLAY_VISIBLE_KEY, true);
+    this.claimComposerOverlay();
     this.showComposer = true;
   }
 
@@ -1689,6 +1700,7 @@ export struct TopicDetailPage {
     if (!LoginGate.ensureLoggedIn()) {
       return;
     }
+    this.beginDraftComposer();
     const quoted: string = (post.plainText ?? '').trim();
     const quoteBody: string = quoted.length > 0
       ? quoted.split('\n').map((line: string): string => {
@@ -1700,7 +1712,7 @@ export struct TopicDetailPage {
     this.composerPlaceholder = `回复${this.resolveAuthorName(post)}`;
     // 先写暂存再开浮层:CommentInputBar aboutToAppear 会读 initialText,顺序不能反。
     this.pendingReplyText = quoteBody;
-    AppStorage.setOrCreate(COMPOSER_OVERLAY_VISIBLE_KEY, true);
+    this.claimComposerOverlay();
     this.showComposer = true;
   }
 
@@ -1726,6 +1738,7 @@ export struct TopicDetailPage {
     if (!LoginGate.ensureLoggedIn()) {
       return;
     }
+    this.beginDraftComposer();
     if (this.editLoadingPostId > 0) {
       return;
     }
@@ -1745,7 +1758,7 @@ export struct TopicDetailPage {
     this.pendingEditText = result.data;
     // 没有内联条可作几何配对的起点(编辑是直接开全屏),键盘起始高度按 0 走普通淡入。
     this.composerInitialKb = 0;
-    AppStorage.setOrCreate(COMPOSER_OVERLAY_VISIBLE_KEY, true);
+    this.claimComposerOverlay();
     this.showFullComposer = true;
   }
 
@@ -1762,33 +1775,63 @@ export struct TopicDetailPage {
     }
     // 与回帖同一条 topic_<id> 草稿、同一个序号,所以起点也必须先立起来:
     // 编辑草稿的在途保存同样会在「保存成功之后」才落地,把已提交的改动留在草稿箱。
-    this.draftRaceGuard.beginPublish();
-    const result: NetworkResult<TopicPost> =
-      await new TopicService(this.bridge).updatePost(postId, topicId, text, this.editingOriginalRaw);
-    if (result.success && result.data) {
-      this.applyEditedPost(result.data);
-      // 已经存进服务端的编辑草稿要删掉,否则改完发出去了草稿列表里还挂着一条。
-      if (this.editDraftTimer !== -1) {
-        clearTimeout(this.editDraftTimer);
-        this.editDraftTimer = -1;
-      }
-      await this.settleReplyDraftInFlight();
-      // 无条件删:有没有行由服务端现状说,不按本地记账跳过(见上面字段处的说明)。
-      await this.deleteReplyDraft();
-      this.pendingEditText = '';
-      this.editingPostId = 0;
-      this.editingOriginalRaw = '';
-      this.showToastAfterComposerClose('已保存', 2000);
-      return true;
-    }
-    if (result.statusCode === 409) {
-      this.draftRaceGuard.noteUserEdit();
-      this.showComposerToast('这条回复已被改动，请重新打开编辑', 2500);
+    const owner: TopicDraftOwner = this.bindDraftOwner();
+    const state: TopicDraftState = this.draftState();
+    if (!this.isDraftOwnerCurrent(owner) || state.publishPending) {
+      this.showComposerToast('会话已更新或正在提交，请稍后重试', 2000);
       return false;
     }
-    this.draftRaceGuard.noteUserEdit();
-    this.showComposerToast('保存失败，请稍后重试', 2000);
-    return false;
+    const publishing: TopicDraftSnapshot | undefined = this.captureDraftSnapshot(true);
+    state.guard.beginPublish();
+    if (publishing !== undefined) {
+      publishing.reply = text;
+      publishing.generation = state.guard.getGeneration();
+      TopicDraftRecovery.keep(publishing);
+    }
+    state.publishPending = true;
+    try {
+      let result: NetworkResult<TopicPost>;
+      try {
+        result = await new TopicService(this.bridge).updatePost(postId, topicId, text, this.editingOriginalRaw);
+      } catch (err) {
+        state.guard.noteUserEdit();
+        this.showComposerToast('保存失败，内容已保留，请稍后重试', 2000);
+        return false;
+      }
+      if (result.success && result.data) {
+        // 发布结果已确定，草稿清理失败也不能把这份已发布的正文重新恢复。
+        TopicDraftRecovery.clear(owner.recoveryKey);
+        this.applyEditedPost(result.data);
+        // 已经存进服务端的编辑草稿要删掉,否则改完发出去了草稿列表里还挂着一条。
+        if (this.editDraftTimer !== -1) {
+          clearTimeout(this.editDraftTimer);
+          this.editDraftTimer = -1;
+        }
+        try {
+          await this.settleReplyDraftInFlight(state);
+          // 无条件删:有没有行由服务端现状说,不按本地记账跳过(见上面字段处的说明)。
+          await this.deleteReplyDraft(owner, state);
+        } catch (err) {
+          Log.i(`${LOG_TAG} published draft cleanup interrupted`);
+        }
+        this.pendingEditText = '';
+        this.editingPostId = 0;
+        this.editingOriginalRaw = '';
+        this.showToastAfterComposerClose('已保存', 2000);
+        TopicDraftRecovery.clear(owner.recoveryKey);
+        return true;
+      }
+      if (result.statusCode === 409) {
+        state.guard.noteUserEdit();
+        this.showComposerToast('这条回复已被改动，请重新打开编辑', 2500);
+        return false;
+      }
+      state.guard.noteUserEdit();
+      this.showComposerToast('保存失败，请稍后重试', 2000);
+      return false;
+    } finally {
+      state.publishPending = false;
+    }
   }
 
   // 把编辑后的楼层写回列表。TopicPost 是 @Observed,改字段即由 @ObjectLink 精准重渲染那一行,
@@ -1817,7 +1860,7 @@ export struct TopicDetailPage {
     this.resetComposerModes();
     this.boostTargetPostId = post.id;
     this.composerPlaceholder = '发一个 boost…';
-    AppStorage.setOrCreate(COMPOSER_OVERLAY_VISIBLE_KEY, true);
+    this.claimComposerOverlay();
     this.showComposer = true;
   }
 
@@ -1863,99 +1906,247 @@ export struct TopicDetailPage {
    * 交替保存时必有一方拿着过期序号被服务端拒。
    */
   private scheduleEditDraftSave(): void {
+    const state: TopicDraftState = this.draftState();
+    this.draftInputRevision++;
     if (this.editDraftTimer !== -1) {
       clearTimeout(this.editDraftTimer);
     }
-    if (this.pendingEditText.trim().length > 0) {
-      // 用户又改了内容:那是还没保存的编辑,草稿能力恢复(见 submitEdit 的抑制起点)。
-      this.draftRaceGuard.noteUserEdit();
+    if (!state.publishPending && this.pendingEditText.trim().length > 0) {
+      state.guard.noteUserEdit();
+    }
+    if (state.publishPending) {
+      const snapshot: TopicDraftSnapshot | undefined = this.captureDraftSnapshot(true, true);
+      if (snapshot !== undefined) {
+        TopicDraftRecovery.keep(snapshot);
+      }
     }
     this.editDraftTimer = setTimeout(() => {
       this.editDraftTimer = -1;
-      this.replyDraftInFlight = this.saveEditDraftNow();
+      this.saveEditDraftNow();
     }, REPLY_DRAFT_SAVE_DEBOUNCE_MS);
   }
 
-  private async saveEditDraftNow(): Promise<void> {
-    if (!this.detail || this.replyDraftSaving || this.editingPostId <= 0) {
-      return;
-    }
-    // 发表/编辑保存已在进行:别再写草稿,否则会把刚发出去的内容送回草稿箱。
-    if (this.draftRaceGuard.isSuppressed()) {
-      return;
-    }
-    // 没改动就别存:一进编辑框就存一条内容等于原文的草稿,会平白顶掉用户的回帖草稿。
-    if (this.pendingEditText === this.editingOriginalRaw || this.pendingEditText.trim().length === 0) {
-      return;
-    }
-    const startGeneration: number = this.draftRaceGuard.getGeneration();
-    this.replyDraftSaving = true;
-    const result: NetworkResult<number> = await new DraftService(this.bridge).saveEditDraft({
-      draftKey: `topic_${this.detail.id}`,
-      sequence: this.replyDraftSequence,
-      categoryId: this.detail.categoryId !== undefined ? this.detail.categoryId : -1,
-      reply: this.pendingEditText,
-      postId: this.editingPostId,
-      originalText: this.editingOriginalRaw,
-      composerTimeMs: 0,
-      typingTimeMs: 0
-    });
-    this.replyDraftSaving = false;
-    if (result.success && result.data !== undefined) {
-      this.replyDraftSequence = result.data;
-      if (this.draftRaceGuard.isLateSave(startGeneration)) {
-        await this.purgeLateDraft(`topic_${this.detail.id}`);
-        return;
-      }
-    }
+  private saveEditDraftNow(): Promise<boolean> {
+    return this.queueDraftSnapshot(this.captureDraftSnapshot(true));
   }
 
   private scheduleReplyDraftSave(): void {
+    const state: TopicDraftState = this.draftState();
+    this.draftInputRevision++;
     if (this.replyDraftTimer !== -1) {
       clearTimeout(this.replyDraftTimer);
     }
-    if (this.pendingReplyText.trim().length > 0) {
-      this.draftRaceGuard.noteUserEdit();
+    if (!state.publishPending && this.pendingReplyText.trim().length > 0) {
+      state.guard.noteUserEdit();
+    }
+    if (state.publishPending) {
+      const snapshot: TopicDraftSnapshot | undefined = this.captureDraftSnapshot(false, true);
+      if (snapshot !== undefined) {
+        TopicDraftRecovery.keep(snapshot);
+      }
     }
     this.replyDraftTimer = setTimeout(() => {
       this.replyDraftTimer = -1;
-      this.replyDraftInFlight = this.saveReplyDraftNow();
+      this.saveReplyDraftNow();
     }, REPLY_DRAFT_SAVE_DEBOUNCE_MS);
   }
 
-  private async saveReplyDraftNow(): Promise<void> {
-    if (!this.detail || this.replyDraftSaving) {
-      return;
-    }
-    if (this.draftRaceGuard.isSuppressed()) {
-      return;
-    }
-    if (this.pendingReplyText.trim().length === 0) {
-      return;
-    }
-    const startGeneration: number = this.draftRaceGuard.getGeneration();
-    this.replyDraftSaving = true;
-    const result: NetworkResult<number> = await new DraftService(this.bridge).saveReplyDraft({
-      draftKey: `topic_${this.detail.id}`,
-      sequence: this.replyDraftSequence,
-      categoryId: this.detail.categoryId !== undefined ? this.detail.categoryId : -1,
-      reply: this.pendingReplyText,
-      composerTimeMs: 0,
-      typingTimeMs: 0,
-      replyToPostNumber: this.replyTargetPostNumber > 0 ? this.replyTargetPostNumber : undefined
-    });
-    this.replyDraftSaving = false;
-    if (result.success && result.data !== undefined) {
-      // 服务端回的是下次该带的序号,不存回去下次会因序号过期被拒。
-      this.replyDraftSequence = result.data;
-      if (this.draftRaceGuard.isLateSave(startGeneration)) {
-        // 这次保存跨过了发表(真机日志:20:05:35.825 DELETE 先走、20:05:36.219 POST /drafts 后落地)。
-        // 提交侧那条删除用的是旧序号,Discourse 对不匹配的序号静默 no-op 却回 OK —— 僵尸草稿就是
-        // 这么留下的。谁写脏谁擦:拿这次刚落地的新序号删掉。
-        await this.purgeLateDraft(`topic_${this.detail.id}`);
-        return;
+  private saveReplyDraftNow(): Promise<boolean> {
+    return this.queueDraftSnapshot(this.captureDraftSnapshot(false));
+  }
+
+  private currentDraftRecoveryKey(): string {
+    return `${AppConstants.BASE_URL}:${this.currentUser.id}:topic_${this.detail?.id ?? this.param.topicId}`;
+  }
+
+  private beginDraftComposer(): void {
+    if (!this.showComposer && !this.showFullComposer) {
+      // 只有新的编辑会话可以重绑身份；已打开的草稿始终属于原账号。
+      if (this.draftOwner !== undefined &&
+        (this.draftOwner.baseUrl !== AppConstants.BASE_URL || this.draftOwner.userId !== this.currentUser.id)) {
+        this.pendingReplyText = '';
       }
+      this.draftOwner = undefined;
     }
+    this.bindDraftOwner();
+  }
+
+  private bindDraftOwner(): TopicDraftOwner {
+    if (this.draftOwner === undefined) {
+      const draftKey: string = `topic_${this.detail?.id ?? this.param.topicId}`;
+      this.draftOwner = {
+        recoveryKey: `${AppConstants.BASE_URL}:${this.currentUser.id}:${draftKey}`,
+        draftKey: draftKey, baseUrl: AppConstants.BASE_URL, userId: this.currentUser.id,
+        sessionVersion: SessionEventBus.getCurrentVersion(), siteEpoch: CurrentSite.epoch
+      };
+    }
+    return this.draftOwner;
+  }
+
+  private draftRecoveryKey(): string {
+    return this.bindDraftOwner().recoveryKey;
+  }
+
+  private draftState(): TopicDraftState {
+    return TopicDraftRecovery.state(this.draftRecoveryKey(), this.replyDraftSequence);
+  }
+
+  private isDraftOwnerCurrent(owner: TopicDraftOwner): boolean {
+    return owner.baseUrl === AppConstants.BASE_URL && owner.userId === this.currentUser.id &&
+      owner.sessionVersion === SessionEventBus.getCurrentVersion() && owner.siteEpoch === CurrentSite.epoch;
+  }
+
+  private captureDraftSnapshot(edit: boolean, allowPublishing: boolean = false): TopicDraftSnapshot | undefined {
+    const owner: TopicDraftOwner = this.bindDraftOwner();
+    const state: TopicDraftState = this.draftState();
+    if (!this.detail || !allowPublishing && (state.publishPending || state.guard.isSuppressed()) ||
+      this.boostTargetPostId > 0) {
+      return undefined;
+    }
+    const text: string = edit ? this.pendingEditText : this.pendingReplyText;
+    if (text.trim().length === 0 || edit && (this.editingPostId <= 0 || text === this.editingOriginalRaw)) {
+      return undefined;
+    }
+    return {
+      owner: owner,
+      recoveryKey: owner.recoveryKey,
+      draftKey: owner.draftKey,
+      sequence: state.sequence,
+      categoryId: this.detail.categoryId !== undefined ? this.detail.categoryId : -1,
+      reply: text,
+      postId: edit ? this.editingPostId : 0,
+      originalText: edit ? this.editingOriginalRaw : '',
+      replyToPostNumber: edit ? 0 : this.replyTargetPostNumber,
+      generation: state.guard.getGeneration()
+    };
+  }
+
+  // 回帖与编辑共用一个服务端 key；排队等待上一份序号，不能因 saving=true 丢掉后来的正文。
+  private queueDraftSnapshot(snapshot: TopicDraftSnapshot | undefined): Promise<boolean> {
+    if (snapshot === undefined) {
+      return Promise.resolve(true);
+    }
+    const state: TopicDraftState = TopicDraftRecovery.state(snapshot.recoveryKey, snapshot.sequence);
+    TopicDraftRecovery.keep(snapshot);
+    const previous: Promise<boolean> | null = state.inFlight;
+    const next: Promise<boolean> = this.persistDraftSnapshot(snapshot, previous, state);
+    state.inFlight = next;
+    next.then(() => {
+      if (state.inFlight === next) {
+        state.inFlight = null;
+      }
+    });
+    return next;
+  }
+
+  private async persistDraftSnapshot(snapshot: TopicDraftSnapshot,
+    previous: Promise<boolean> | null, state: TopicDraftState): Promise<boolean> {
+    if (previous !== null) {
+      await previous;
+    }
+    // 在排队期间开始发表的旧快照永远不再写回，即使发表失败后用户已再次编辑。
+    if (state.publishPending || state.guard.isSuppressed() || state.guard.isLateSave(snapshot.generation)) {
+      TopicDraftRecovery.release(snapshot);
+      return true;
+    }
+    if (!this.isDraftOwnerCurrent(snapshot.owner)) {
+      return false;
+    }
+    this.replyDraftSaving = true;
+    snapshot.sequence = state.sequence;
+    try {
+      const service: DraftService = new DraftService(this.bridge);
+      const result: NetworkResult<number> = snapshot.postId > 0
+        ? await service.saveEditDraft({
+          draftKey: snapshot.draftKey, sequence: snapshot.sequence, categoryId: snapshot.categoryId,
+          reply: snapshot.reply, postId: snapshot.postId, originalText: snapshot.originalText,
+          composerTimeMs: 0, typingTimeMs: 0
+        })
+        : await service.saveReplyDraft({
+          draftKey: snapshot.draftKey, sequence: snapshot.sequence, categoryId: snapshot.categoryId,
+          reply: snapshot.reply, composerTimeMs: 0, typingTimeMs: 0,
+          replyToPostNumber: snapshot.replyToPostNumber > 0 ? snapshot.replyToPostNumber : undefined
+        });
+      if (result.success && result.data !== undefined) {
+        state.sequence = result.data;
+        this.replyDraftSequence = result.data;
+        if (state.guard.isLateSave(snapshot.generation)) {
+          await this.purgeLateDraft(snapshot, state);
+        }
+        if (this.isDraftOwnerCurrent(snapshot.owner)) {
+          TopicDraftRecovery.release(snapshot);
+        }
+        return true;
+      }
+    } catch (err) {
+      Log.i(`${LOG_TAG} draft save interrupted`);
+    } finally {
+      this.replyDraftSaving = false;
+    }
+    // 发表已接管这份内容时不恢复旧草稿，也不报误导性的草稿失败。
+    if (state.guard.isLateSave(snapshot.generation)) {
+      TopicDraftRecovery.release(snapshot);
+      return true;
+    }
+    return false;
+  }
+
+  private clearDraftTimers(): void {
+    if (this.replyDraftTimer !== -1) {
+      clearTimeout(this.replyDraftTimer);
+      this.replyDraftTimer = -1;
+    }
+    if (this.editDraftTimer !== -1) {
+      clearTimeout(this.editDraftTimer);
+      this.editDraftTimer = -1;
+    }
+  }
+
+  private async flushComposerDraft(): Promise<boolean> {
+    const state: TopicDraftState = this.draftState();
+    const snapshot: TopicDraftSnapshot | undefined = this.captureDraftSnapshot(this.editingPostId > 0, state.publishPending);
+    this.clearDraftTimers();
+    if (state.publishPending) {
+      if (snapshot !== undefined) {
+        TopicDraftRecovery.keep(snapshot);
+      }
+      return true;
+    }
+    const saved: boolean = await this.queueDraftSnapshot(snapshot);
+    if (!saved && snapshot !== undefined && !this.isDraftOwnerCurrent(snapshot.owner)) {
+      // 已按原身份保留内存快照，允许关闭再进入；不能用新会话请求替原账号保存。
+      this.showComposerToast('会话已更新，草稿已保留，重新进入原话题可恢复', 2500);
+      return true;
+    }
+    if (!saved) {
+      this.showComposerToast(this.draftPageActive
+        ? '草稿保存失败，内容已保留，请重试关闭'
+        : '草稿保存失败，重新进入本话题可恢复内容', 2500);
+    }
+    return saved;
+  }
+
+  private restoreRecoverableDraft(): boolean {
+    const snapshot: TopicDraftSnapshot | undefined = TopicDraftRecovery.get(this.currentDraftRecoveryKey());
+    if (snapshot === undefined) {
+      return false;
+    }
+    this.beginDraftComposer();
+    this.resetComposerModes();
+    this.replyDraftSequence = snapshot.sequence;
+    if (snapshot.postId > 0) {
+      this.editingPostId = snapshot.postId;
+      this.editingOriginalRaw = snapshot.originalText;
+      this.pendingEditText = snapshot.reply;
+      this.composerHeaderTitle = '编辑';
+      this.composerFullPlaceholder = '编辑这条回复';
+    } else {
+      this.pendingReplyText = snapshot.reply;
+      this.replyTargetPostNumber = snapshot.replyToPostNumber;
+    }
+    this.draftComposerOpened = true;
+    this.openFullComposer(snapshot.reply, 0);
+    return true;
   }
 
   // 删掉一次「迟到但已写进服务端」的草稿。用当前 replyDraftSequence(= 刚落地的那条),
@@ -1964,21 +2155,26 @@ export struct TopicDetailPage {
   // 而 0 删得掉(上游 Draft#clear 比的是 DraftSequence.current,新 key 没建 draft_sequences 行时
   // current 就是 0)。**别拿序号是否为 0 当「有没有草稿」的判据**,那样短回复只存过一次的情况
   // 恰恰是最常见的漏删。
-  private async purgeLateDraft(draftKey: string): Promise<void> {
-    const sequence: number = this.replyDraftSequence;
+  private async purgeLateDraft(snapshot: TopicDraftSnapshot, state: TopicDraftState): Promise<void> {
+    if (!this.isDraftOwnerCurrent(snapshot.owner)) {
+      return;
+    }
+    const draftKey: string = snapshot.draftKey;
+    const sequence: number = state.sequence;
     Log.i(`${LOG_TAG} purge late draft key=${draftKey} seq=${sequence}`);
     const result: NetworkResult<boolean> = await new DraftService(this.bridge).deleteDraft(draftKey, sequence);
     if (result.success) {
+      state.sequence = 0;
       this.replyDraftSequence = 0;
     }
   }
 
   // 删掉本主题的回帖草稿(topic_<id>)。发表成功后调用。
-  private async deleteReplyDraft(): Promise<void> {
-    if (!this.detail) {
+  private async deleteReplyDraft(owner: TopicDraftOwner, state: TopicDraftState): Promise<void> {
+    if (!this.isDraftOwnerCurrent(owner)) {
       return;
     }
-    const draftKey: string = `topic_${this.detail.id}`;
+    const draftKey: string = owner.draftKey;
     // 先问服务端现状、再按权威序号删。不能直接拿本地 replyDraftSequence 去删:它可能因为一次
     // 「被我们 15s 超时判死、服务端却写成了」的保存而过期,而拿过期序号删除会**静默落空却回
     // {"success":"OK"}**(见 DraftService#deleteDraftByServerState)——用户看到的「回复过后草稿箱
@@ -1987,6 +2183,7 @@ export struct TopicDetailPage {
       await new DraftService(this.bridge).deleteDraftByServerState(draftKey);
     if (result.success) {
       const deletedRow: boolean = result.data === true;
+      state.sequence = 0;
       this.replyDraftSequence = 0;
       if (deletedRow) {
         DraftEventBus.notifyDeleted(draftKey);
@@ -1998,7 +2195,10 @@ export struct TopicDetailPage {
   // 续写来的草稿在发表成功后删除。只删一次(删完清空 key,防重复发表路径重复删)。
   // 注意:回帖草稿的 key 本就是 topic_<主题id>,与 deleteReplyDraft 删的是同一条——那条已用
   // 最新序号删过,这里必须跳过,否则会拿路由里的旧序号重复删一次(失败无害但会留假错误日志)。
-  private async deleteResumedDraftIfAny(): Promise<void> {
+  private async deleteResumedDraftIfAny(owner: TopicDraftOwner): Promise<void> {
+    if (!this.isDraftOwnerCurrent(owner)) {
+      return;
+    }
     const key: string | undefined = this.param.draftKey;
     if (key === undefined || key.length === 0) {
       return;
@@ -2016,6 +2216,9 @@ export struct TopicDetailPage {
 
   // 草稿续写:详情加载完后自动弹回复框(仅当路由带了草稿正文,且本次进入还没弹过)。
   private maybeOpenDraftComposer(): void {
+    if (!this.draftComposerOpened && this.restoreRecoverableDraft()) {
+      return;
+    }
     const draftReply: string | undefined = this.param.draftReply;
     if (this.draftComposerOpened || draftReply === undefined || draftReply.length === 0) {
       return;
@@ -2030,6 +2233,7 @@ export struct TopicDetailPage {
       this.resetComposerModes();
       this.editingPostId = editPostId;
       this.editingOriginalRaw = editOriginal;
+      this.pendingEditText = draftReply;
       this.composerHeaderTitle = '编辑';
       this.composerFullPlaceholder = '编辑这条回复';
       this.replyDraftSequence = this.param.draftSequence ?? 0;
@@ -2044,6 +2248,7 @@ export struct TopicDetailPage {
   }
 
   private openFullComposer(currentText: string, keyboardHeight: number): void {
+    this.beginDraftComposer();
     this.composerInitialText = currentText;
     this.composerInitialKb = keyboardHeight;
     const replyTo: number = this.replyTargetPostNumber;
@@ -2052,23 +2257,65 @@ export struct TopicDetailPage {
       this.composerHeaderTitle = replyTo > 0 ? `回复 #${replyTo} 楼` : '回复';
       this.composerFullPlaceholder = replyTo > 0 ? `回复 #${replyTo} 楼…` : '写下你的回复…';
     }
-    AppStorage.setOrCreate(COMPOSER_OVERLAY_VISIBLE_KEY, true);
+    this.claimComposerOverlay();
     this.getUIContext().animateTo({ duration: COMPOSER_ANIM_MS, curve: Curve.Friction }, () => {
       this.showComposer = false;
       this.showFullComposer = true;
     });
   }
 
-  // 关闭全屏编辑器:统一淡出回到帖子(提交成功新楼已在列表;取消即放弃)。不重现内联输入条——
-  // 否则它 aboutToAppear 又自动弹键盘、按键盘高度上移,观感是"回复条跑到上面";键盘由
-  // ComposerPage 卸载时主动收起,避免详情页被 OFFSET 顶起。
+  private claimComposerOverlay(): void {
+    this.topicComposerOverlayOwnerId = ++topicComposerOverlaySequence;
+    topicComposerOverlayOwner = this.topicComposerOverlayOwnerId;
+    AppStorage.setOrCreate(COMPOSER_OVERLAY_VISIBLE_KEY, true);
+  }
+
+  private releaseComposerOverlay(): void {
+    if (this.topicComposerOverlayOwnerId > 0 && topicComposerOverlayOwner === this.topicComposerOverlayOwnerId) {
+      AppStorage.setOrCreate(COMPOSER_OVERLAY_VISIBLE_KEY, false);
+      topicComposerOverlayOwner = 0;
+    }
+    this.topicComposerOverlayOwnerId = 0;
+  }
+
+  // 内联/全屏共用退出收尾。保存失败保留可见输入与原模式，用户可以继续编辑或重试。
   private closeFullComposer(): void {
-    AppStorage.setOrCreate(COMPOSER_OVERLAY_VISIBLE_KEY, false);
-    this.getUIContext().animateTo({ duration: COMPOSER_ANIM_MS, curve: Curve.Friction }, () => {
-      this.showFullComposer = false;
-      this.showComposer = false;
-      this.resetComposerModes();
-    });
+    this.closeComposer();
+  }
+
+  private async closeComposer(): Promise<void> {
+    const state: TopicDraftState = this.draftState();
+    if (state.publishPending) {
+      this.showComposerToast('正在提交，请稍候', 1500);
+      return;
+    }
+    if (this.draftCloseInFlight) {
+      return;
+    }
+    this.draftCloseInFlight = true;
+    try {
+      while (this.draftPageActive) {
+        const revision: number = this.draftInputRevision;
+        if (!await this.flushComposerDraft()) {
+          return;
+        }
+        // 等待期间继续输入的最后几个字也必须落地，不能保存旧正文后关掉新正文。
+        if (revision === this.draftInputRevision) {
+          break;
+        }
+      }
+      if (!this.draftPageActive || state.publishPending) {
+        return;
+      }
+      this.releaseComposerOverlay();
+      this.getUIContext().animateTo({ duration: COMPOSER_ANIM_MS, curve: Curve.Friction }, () => {
+        this.showFullComposer = false;
+        this.showComposer = false;
+        this.resetComposerModes();
+      });
+    } finally {
+      this.draftCloseInFlight = false;
+    }
   }
 
   // 系统返回键(RootTabPage 在详情页 NavDestination.onBackPressed 里 bump tick):浮层开着就关。
@@ -2116,61 +2363,95 @@ export struct TopicDetailPage {
       this.replyTargetPostNumber > 0 ? this.replyTargetPostNumber : undefined;
     // 发起点必须在网络请求之前:这样任何在途的草稿保存回包时都能认出自己跨过了发表
     // (见 saveReplyDraftNow 的 isLateSave 分支),同时挡住新的保存不再把内容写回去。
-    this.draftRaceGuard.beginPublish();
-    const result: NetworkResult<CreateReplyOutcome> = await new TopicService(this.bridge)
-      .createReply(topicId, categoryId, text, typingMs, composerMs, replyToPostNumber);
-
-    if (result.success && result.data) {
-      this.replyTargetPostNumber = 0;
-      if (result.data.pending) {
-        // 进入审核队列:不会成为楼层,但服务端把待审帖快照(id/raw/created_at)随响应回带了,
-        // 直接乐观追加到底部待审区,不等下次刷新 topic.json。老站点/异常响应没这个快照时只提示。
-        if (result.data.pendingPost) {
-          this.pendingPosts = this.pendingPosts.concat([result.data.pendingPost]);
-        }
-        this.showToastAfterComposerClose('评论已提交，等待审核', 2000);
-      } else if (result.data.post) {
-        // 直接发布:追加到楼层末尾(数据源精准通知,列表只新建这一条)。
-        this.dataSource.appendPosts([result.data.post]);
-        this.postCount = this.dataSource.totalCount();
-        this.showToastAfterComposerClose('评论已发表', 1500);
-      }
-      // 发表成功:清掉未发出内容的暂存 + 停掉待发的草稿保存,再删服务端草稿——
-      // 否则已发出的回帖还会以草稿身份留在草稿列表里。
-      this.pendingReplyText = '';
-      if (this.replyDraftTimer !== -1) {
-        clearTimeout(this.replyDraftTimer);
-        this.replyDraftTimer = -1;
-      }
-      // 等已经在飞的那次保存落地,再发删除。不等就会出现日志里那种次序:
-      // DELETE(旧序号,静默 no-op) → POST /drafts 落地 → 草稿箱留下已发出的内容。
-      await this.settleReplyDraftInFlight();
-      await this.deleteReplyDraft();
-      // 若本次是从草稿页续写进来的,顺带删掉那条(key 可能与本主题草稿不同,如带楼号的旧草稿)。
-      await this.deleteResumedDraftIfAny();
-      return true;
+    const owner: TopicDraftOwner = this.bindDraftOwner();
+    const state: TopicDraftState = this.draftState();
+    if (!this.isDraftOwnerCurrent(owner) || state.publishPending) {
+      this.showComposerToast('会话已更新或正在提交，请稍后重试', 2000);
+      return false;
     }
+    const publishing: TopicDraftSnapshot | undefined = this.captureDraftSnapshot(false);
+    state.guard.beginPublish();
+    if (publishing !== undefined) {
+      publishing.reply = text;
+      publishing.generation = state.guard.getGeneration();
+      TopicDraftRecovery.keep(publishing);
+    }
+    state.publishPending = true;
+    try {
+      let result: NetworkResult<CreateReplyOutcome>;
+      try {
+        result = await new TopicService(this.bridge)
+          .createReply(topicId, categoryId, text, typingMs, composerMs, replyToPostNumber);
+      } catch (err) {
+        state.guard.noteUserEdit();
+        this.showComposerToast('发表失败，内容已保留，请稍后重试', 2000);
+        return false;
+      }
 
-    // 发表失败:文本还在输入框里等用户重试,那仍是「没发出去的草稿」,恢复保存能力。
-    this.draftRaceGuard.noteUserEdit();
-    // 发表失败最常见的是站点校验(字数/频率/附件),站点原文已在 userReason 里,优先透出。
-    this.showComposerToast(friendlyFailure(result, { subject: '回复', action: '发表' }), 2000);
-    Log.i(`${LOG_TAG} createReply failed ${rawFailure(result)}`);
-    return false;
+      if (result.success && result.data) {
+        // 发布结果已确定，草稿清理失败也不能把这份已发布的正文重新恢复。
+        TopicDraftRecovery.clear(owner.recoveryKey);
+        this.replyTargetPostNumber = 0;
+        if (result.data.pending) {
+          // 进入审核队列:不会成为楼层,但服务端把待审帖快照(id/raw/created_at)随响应回带了,
+          // 直接乐观追加到底部待审区,不等下次刷新 topic.json。老站点/异常响应没这个快照时只提示。
+          if (result.data.pendingPost) {
+            this.pendingPosts = this.pendingPosts.concat([result.data.pendingPost]);
+          }
+          this.showToastAfterComposerClose('评论已提交，等待审核', 2000);
+        } else if (result.data.post) {
+          // 直接发布:追加到楼层末尾(数据源精准通知,列表只新建这一条)。
+          this.dataSource.appendPosts([result.data.post]);
+          this.postCount = this.dataSource.totalCount();
+          this.showToastAfterComposerClose('评论已发表', 1500);
+        }
+        // 发表成功:清掉未发出内容的暂存 + 停掉待发的草稿保存,再删服务端草稿——
+        // 否则已发出的回帖还会以草稿身份留在草稿列表里。
+        this.pendingReplyText = '';
+        if (this.replyDraftTimer !== -1) {
+          clearTimeout(this.replyDraftTimer);
+          this.replyDraftTimer = -1;
+        }
+        // 等已经在飞的那次保存落地,再发删除。不等就会出现日志里那种次序:
+        // DELETE(旧序号,静默 no-op) → POST /drafts 落地 → 草稿箱留下已发出的内容。
+        try {
+          await this.settleReplyDraftInFlight(state);
+          await this.deleteReplyDraft(owner, state);
+          // 若本次是从草稿页续写进来的,顺带删掉那条(key 可能与本主题草稿不同,如带楼号的旧草稿)。
+          await this.deleteResumedDraftIfAny(owner);
+        } catch (err) {
+          Log.i(`${LOG_TAG} published draft cleanup interrupted`);
+        }
+        TopicDraftRecovery.clear(owner.recoveryKey);
+        return true;
+      }
+
+      // 发表失败:文本还在输入框里等用户重试,那仍是「没发出去的草稿」,恢复保存能力。
+      state.guard.noteUserEdit();
+      // 发表失败最常见的是站点校验(字数/频率/附件),站点原文已在 userReason 里,优先透出。
+      this.showComposerToast(friendlyFailure(result, { subject: '回复', action: '发表' }), 2000);
+      Log.i(`${LOG_TAG} createReply failed ${rawFailure(result)}`);
+      return false;
+    } finally {
+      state.publishPending = false;
+    }
   }
 
   // 收尾在途的草稿保存(回帖/编辑共用同一条 topic_<id> 草稿与同一个序号)。
   // 只在发表链路里调用:让「保存 → 删除」在服务端保持这个次序,删除才能命中最新序号。
-  private async settleReplyDraftInFlight(): Promise<void> {
-    const pending: Promise<void> | null = this.replyDraftInFlight;
+  private async settleReplyDraftInFlight(state: TopicDraftState): Promise<void> {
+    const pending: Promise<boolean> | null = state.inFlight;
     if (pending === null) {
       return;
     }
-    this.replyDraftInFlight = null;
     try {
       await pending;
     } catch (err) {
       // 草稿是兜底能力,收尾失败不能拖累发表本身。
+    } finally {
+      if (state.inFlight === pending) {
+        state.inFlight = null;
+      }
     }
   }
   // 发送 boost:POST /discourse-boosts/posts/{id}/boosts。成功后把返回的 boost 乐观追加到该楼,

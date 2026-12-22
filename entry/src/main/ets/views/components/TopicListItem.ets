@@ -223,9 +223,23 @@ export struct TopicListItem {
             .margin({ top: blurbGap(this.rowPadding) })
           }
 
-          // 分类 / 标签 与 时间同一行:徽标占剩余宽度可横向滚动,时间固定在最右侧。
-          // 置顶药丸也挂在这一行,所以它单独出现时这一行也得在(否则置顶帖在无徽标/无时间时看不出置顶)。
-          if (this.hasBadges() || this.getRelativeTime().length > 0 || this.topic.pinned === true) {
+          // 分类 / 标签独占文字列宽度,避免大字号的回复数和时间把徽标视口挤到半个字。
+          // 超长标签仍沿用徽标组件的横向滚动与点击筛选行为。
+          if (this.hasBadges()) {
+            TopicMetadataBadges({
+              category: this.category,
+              parentCategory: this.parentCategory,
+              tags: this.topic.tags,
+              badgesTappable: this.badgesTappable,
+              onTagClick: this.onTagClick,
+              onCategoryClick: this.onCategoryClick
+            })
+              .width('100%')
+              .margin({ top: metaRowGap(this.rowPadding) })
+          }
+
+          // 置顶与统计另起紧凑页脚;只有回复数、没有有效时间时也保留统计。
+          if (this.replyCountText().length > 0 || this.getRelativeTime().length > 0 || this.topic.pinned === true) {
             Row() {
               // 置顶标记:分区标题只在首页列表顶部出现一次,而置顶帖在滚动后仍需一眼可辨
               // (尤其分页把置顶帖带到第二屏之后时)。药丸比图标省地方,也不与书签标记抢位置。
@@ -238,38 +252,29 @@ export struct TopicListItem {
                   .padding({ left: 5, right: 5, top: 1, bottom: 1 })
                   .margin({ right: 6 })
               }
-              if (this.hasBadges()) {
-                TopicMetadataBadges({
-                  category: this.category,
-                  parentCategory: this.parentCategory,
-                  tags: this.topic.tags,
-                  badgesTappable: this.badgesTappable,
-                  onTagClick: this.onTagClick,
-                  onCategoryClick: this.onCategoryClick
-                })
-                .layoutWeight(1)
-              } else {
-                Blank()
-              }
+              // 窄屏或系统大字体下,回复/日期整项换行,不压缩成截断的半个字。
+              Flex({ wrap: FlexWrap.Wrap, justifyContent: FlexAlign.End, alignItems: ItemAlign.Center }) {
+                if (this.replyCountText().length > 0) {
+                  Text(this.replyCountText())
+                    .fontSize(secondaryFontSize(this.titleFontSize))
+                    .fontColor($r('app.color.text_secondary'))
+                    .margin({ left: 8 })
+                    .flexShrink(0)
+                }
 
-              // 回复数(卡右时间左侧):postsCount/replyCount 都有值且 >0 才显示,否则不占位。
-              if (this.replyCountText().length > 0) {
-                Text(this.replyCountText())
-                  .fontSize(secondaryFontSize(this.titleFontSize))
-                  .fontColor($r('app.color.text_secondary'))
-                  .margin({ left: 8 })
+                if (this.getRelativeTime().length > 0) {
+                  Text(this.getRelativeTime())
+                    .fontSize(secondaryFontSize(this.titleFontSize))
+                    .fontColor($r('app.color.text_secondary'))
+                    .margin({ left: 8 })
+                    .flexShrink(0)
+                }
               }
-
-              if (this.getRelativeTime().length > 0) {
-                Text(this.getRelativeTime())
-                  .fontSize(secondaryFontSize(this.titleFontSize))
-                  .fontColor($r('app.color.text_secondary'))
-                  .margin({ left: 8 })
-              }
+              .layoutWeight(1)
             }
             .width('100%')
             .alignItems(VerticalAlign.Center)
-            .margin({ top: metaRowGap(this.rowPadding) })
+            .margin({ top: this.hasBadges() ? 2 : metaRowGap(this.rowPadding) })
           }
           }
           .layoutWeight(1)

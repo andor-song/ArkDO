@@ -1,4 +1,5 @@
 import { TopicCategory } from '../../models/Topic';
+import { RedEnvelopeLink } from '../credit/RedEnvelopeLink';
 import { findClosingTag, findOpenTag, findTagEnd, getTagName, isBlockTag, isClosingTag,
   isHeadingTag } from './html/HtmlLexer';
 import { bestSrcFromTag, extractAttr, hasClass, hasClassContaining, parsePositiveNumber } from './html/HtmlAttrs';
@@ -128,14 +129,9 @@ export class CookedHtmlParser {
     let pendingInlineHtml: string = '';
 
     const flushPendingInline = (): void => {
-      const inlines: RichInlineNode[] = parseInlines(pendingInlineHtml);
+      const paragraphs: RichBlock[] = CookedHtmlParser.paragraphBlocks(pendingInlineHtml);
       pendingInlineHtml = '';
-      if (hasVisibleInlines(inlines)) {
-        blocks.push({
-          type: RichBlockType.PARAGRAPH,
-          inlines
-        });
-      }
+      blocks.push(...paragraphs);
     };
 
     while (index < html.length) {
@@ -372,6 +368,15 @@ export class CookedHtmlParser {
     const inlines: RichInlineNode[] = parseInlines(html);
     if (!hasVisibleInlines(inlines)) {
       return [];
+    }
+    // 只有独立的红包链接提升为卡片；句子内的链接保留文字、格式与上下文。
+    const visible: RichInlineNode[] = inlines.filter((node: RichInlineNode) =>
+      node.type !== RichInlineType.LINE_BREAK && (node.type !== RichInlineType.TEXT || node.text.trim().length > 0));
+    if (visible.length === 1 && visible[0].type === RichInlineType.LINK && !visible[0].spoiler) {
+      const id: string = RedEnvelopeLink.idFromUrl(visible[0].href || '');
+      if (id.length > 0) {
+        return [{ type: RichBlockType.RED_ENVELOPE, href: RedEnvelopeLink.url(id) }];
+      }
     }
     return [{
       type: RichBlockType.PARAGRAPH,
@@ -808,6 +813,10 @@ export class CookedHtmlParser {
     }
 
     const href: string = titleHref.length > 0 ? titleHref : sourceHref;
+    const redEnvelopeId: string = RedEnvelopeLink.idFromUrl(href);
+    if (redEnvelopeId.length > 0) {
+      return { type: RichBlockType.RED_ENVELOPE, href: RedEnvelopeLink.url(redEnvelopeId) };
+    }
     if (href.length > 0) {
       block.href = href;
     }
@@ -891,7 +900,12 @@ export class CookedHtmlParser {
     const linkedImageMatch: RegExpMatchArray | null = withoutBreaks.match(/^<a\b[^>]*>(<img\b[^>]*>)<\/a>$/i);
     if (linkedImageMatch) {
       const linkMatch: RegExpMatchArray | null = withoutBreaks.match(/^<a\b[^>]*>/i);
-      return CookedHtmlParser.imageBlockFromTag(linkedImageMatch[1], linkMatch ? extractAttr(linkMatch[0], 'href') : '');
+      const href: string = linkMatch ? extractAttr(linkMatch[0], 'href') : '';
+      const envelopeId: string = RedEnvelopeLink.idFromUrl(href);
+      if (envelopeId.length > 0) {
+        return { type: RichBlockType.RED_ENVELOPE, href: RedEnvelopeLink.url(envelopeId) };
+      }
+      return CookedHtmlParser.imageBlockFromTag(linkedImageMatch[1], href);
     }
 
     const uploadPreviewMatch: RegExpMatchArray | null =

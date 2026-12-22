@@ -349,6 +349,8 @@ export struct PostRichContent {
       this.PollBlock(block, index > 0 ? 12 : 0)
     } else if (block.type === RichBlockType.ONEBOX) {
       this.OneboxBlock(block, index > 0 ? 12 : 0)
+    } else if (block.type === RichBlockType.RED_ENVELOPE) {
+      this.RedEnvelopeBlock(block, index > 0 ? 12 : 0)
     } else if (block.type === RichBlockType.AUDIO) {
       this.AudioBlock(block, index > 0 ? 12 : 0)
     } else if (block.type === RichBlockType.VIDEO) {
@@ -388,7 +390,7 @@ export struct PostRichContent {
   private InlineTextBlock(inlines: RichInlineNode[], marginTop: number, path: string) {
     Text() {
       ForEach(inlines, (token: RichInlineNode, index: number) => {
-        this.InlineToken(token, path, this.readingBodyFontSize, false)
+        this.InlineToken(token, path, 0)
       }, (token: RichInlineNode, index: number) => this.inlineKey(token, index))
     }
     .fontSize(this.readingBodyFontSize)
@@ -440,10 +442,10 @@ export struct PostRichContent {
     }
   }
 
-  // baseSize/baseBold:普通文本 Span 的基准字号与加粗。Span 自身属性会覆盖外层 Text,故标题这类
-  // 需放大/加粗的容器必须把字号粗细传进来,否则被 Span 写死的 15/Normal 盖掉(标题不生效的根因)。
+  // headingLevel 为 0 时是正文,大于 0 时保留标题层级与加粗。字号必须在 Span 的更新闭包内
+  // 读取响应式状态:Builder 多参数按值传递,ForEach 复用节点时不会更新首次捕获的计算字号。
   @Builder
-  private InlineToken(token: RichInlineNode, path: string, baseSize: number, baseBold: boolean) {
+  private InlineToken(token: RichInlineNode, path: string, headingLevel: number) {
     if (token.spoiler && !this.isSpoilerRevealed(path)) {
       // 行内剧透未揭示:逐字符替换成 ░ 打码,点击揭示同段全部剧透。
       // 复制到的也只是 ░,不会漏真实文字。
@@ -550,9 +552,9 @@ export struct PostRichContent {
         })
     } else {
       Span(token.text)
-        .fontSize(baseSize)
+        .fontSize(headingLevel > 0 ? this.headingFontSize(headingLevel) : this.readingBodyFontSize)
         .fontColor($r('app.color.text_body'))
-        .fontWeight((baseBold || token.bold) ? FontWeight.Bold : FontWeight.Normal)
+        .fontWeight((headingLevel > 0 || token.bold) ? FontWeight.Bold : FontWeight.Normal)
         .fontStyle(token.italic ? FontStyle.Italic : FontStyle.Normal)
     }
   }
@@ -561,7 +563,7 @@ export struct PostRichContent {
   private HeadingBlock(block: RichBlock, marginTop: number, path: string) {
     Text() {
       ForEach(this.safeInlines(block), (token: RichInlineNode, index: number) => {
-        this.InlineToken(token, path, this.headingFontSize(block.level ? block.level : 2), true)
+        this.InlineToken(token, path, block.level ? block.level : 2)
       }, (token: RichInlineNode, index: number) => this.inlineKey(token, index))
     }
     .fontSize(this.headingFontSize(block.level ? block.level : 2))
@@ -1158,6 +1160,38 @@ export struct PostRichContent {
   // 链接预览卡片(onebox)。白底 + 双层描边，颜色跟随帖子正文嵌入层主题资源，
   // 2px 圆角、16px 内边距。外层留 4px 内边距给 outline 让位,避免被父容器裁掉。
   @Builder
+  private RedEnvelopeBlock(block: RichBlock, marginTop: number) {
+    Button({ type: ButtonType.Normal }) {
+      Row({ space: 14 }) {
+        Text('福')
+          .fontSize(28).fontWeight(FontWeight.Bold)
+          .fontColor('#FFE3BD')
+          .width(48).height(56)
+          .textAlign(TextAlign.Center)
+          .border({ width: 1, color: '#ECA970', radius: 10 })
+        Column({ space: 6 }) {
+          Text('LDC 红包')
+            .fontSize(17).fontWeight(FontWeight.Bold).fontColor(Color.White)
+          Text('点击查看红包与领取状态')
+            .fontSize(13).fontColor('#FFE3BD')
+            .maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis })
+          Text('LINUX DO Credit')
+            .fontSize(11).fontColor('#FFE3BD')
+        }
+        .layoutWeight(1).alignItems(HorizontalAlign.Start)
+        SymbolGlyph($r('sys.symbol.chevron_right'))
+          .fontSize(16).fontColor(['#FFE3BD'])
+      }
+      .width('100%').padding(16)
+    }
+    .width('100%').borderRadius(14)
+    .backgroundColor('#A93330')
+    .margin({ top: marginTop })
+    .accessibilityText('LDC 红包，点击查看详情')
+    .onClick(() => this.openTrackedLink(block.href || ''))
+  }
+
+  @Builder
   private OneboxBlock(block: RichBlock, marginTop: number) {
     Column() {
       Column() {
@@ -1316,7 +1350,7 @@ export struct PostRichContent {
                 } else {
                   Text() {
                     ForEach(cell.inlines, (token: RichInlineNode, t: number) => {
-                      this.InlineToken(token, `${path}-r${r}c${c}`, this.readingBodyFontSize, false)
+                      this.InlineToken(token, `${path}-r${r}c${c}`, 0)
                     }, (token: RichInlineNode, t: number) => this.inlineKey(token, t))
                   }
                   .fontSize(14)

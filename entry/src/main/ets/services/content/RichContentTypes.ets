@@ -21,6 +21,7 @@ export enum RichBlockType {
   DIVIDER = 'divider',
   POLL = 'poll',
   ONEBOX = 'onebox',
+  RED_ENVELOPE = 'red_envelope',
   // <audio>/<video>:原生播放器就地播放。src 为解析后的媒体 URL(和图片同源 /uploads/),
   // 直接喂给 AVPlayer / Video 组件流式播放。
   AUDIO = 'audio',

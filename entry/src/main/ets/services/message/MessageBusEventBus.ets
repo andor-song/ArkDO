@@ -1,6 +1,7 @@
 import { Log } from '../logging/Log';
 import { ChallengeEventBus } from '../challenge/ChallengeEventBus';
 import { ChallengeState } from '../network/NetworkTypes';
+import { SessionEventBus } from '../session/SessionEventBus';
 
 const LOG_TAG: string = '[ArkDO][MessageBus]';
 
@@ -67,6 +68,8 @@ export interface MessageBusData {
 
 export interface MessageBusEvent {
   type: string;
+  siteEpoch?: number;
+  sessionVersion?: number;
   channel?: string;
   messageId?: number;
   data?: MessageBusData;
@@ -266,7 +269,20 @@ export class MessageBusEventBus {
       Log.i(`${LOG_TAG} ignored malformed bridge payload`);
       return;
     }
-    if (event.type === 'challenge') {
+    if (event.type === 'session-rejected') {
+      // 拒签事件必须带发起时的作用域;不能把旧文档的提示盖到新站/新登录上。
+      if (typeof event.siteEpoch !== 'number' || !Number.isFinite(event.siteEpoch) ||
+        typeof event.sessionVersion !== 'number' || !Number.isFinite(event.sessionVersion)) {
+        return;
+      }
+      const statusCode: number = typeof event.statusCode === 'number' && Number.isFinite(event.statusCode)
+        ? event.statusCode : 0;
+      SessionEventBus.notifySessionRejected({
+        source: '/message-bus', statusCode: statusCode,
+        siteEpoch: event.siteEpoch, sessionVersion: event.sessionVersion,
+        anonymousConfirmed: false, tokenDeclaredDead: false, loggedOutByServer: true
+      });
+    } else if (event.type === 'challenge') {
       const statusCode: number = event.statusCode !== undefined && Number.isFinite(event.statusCode)
         ? event.statusCode : 0;
       ChallengeEventBus.notifyChallengeRequired('/message-bus', statusCode, ChallengeState.REQUIRED);

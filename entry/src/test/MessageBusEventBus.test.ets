@@ -11,6 +11,8 @@ import {
 } from '../main/ets/services/message/MessageBusEventBus';
 import { ChallengeEventBus, ChallengeRequiredEvent } from '../main/ets/services/challenge/ChallengeEventBus';
 import { ChallengeState } from '../main/ets/services/network/NetworkTypes';
+import { CurrentSite } from '../main/ets/services/site/CurrentSite';
+import { SessionEventBus, SessionRejectedEvent } from '../main/ets/services/session/SessionEventBus';
 
 export default function messageBusEventBusTest() {
   describe('messageBusEventBusTest', () => {
@@ -136,6 +138,38 @@ export default function messageBusEventBusTest() {
       expect(receivedStatusCode).assertEqual(403);
       expect(receivedState).assertEqual(ChallengeState.REQUIRED);
     });
+    it('routesScopedRejectionForConfirmationWithoutChallengeOrReload', 0, () => {
+      const sessionVersion: number = SessionEventBus.getCurrentVersion();
+      const challengeVersion: number = ChallengeEventBus.getCurrentVersion();
+      let received: SessionRejectedEvent | undefined = undefined;
+      const unsubscribe: () => void = SessionEventBus.subscribeRejected((event: SessionRejectedEvent) => {
+        received = event;
+      });
+      MessageBusEventBus.publishPayload(JSON.stringify({
+        type: 'session-rejected', statusCode: 403,
+        siteEpoch: CurrentSite.epoch, sessionVersion: sessionVersion
+      }));
+      unsubscribe();
+      expect(received?.source).assertEqual('/message-bus');
+      expect(received?.statusCode).assertEqual(403);
+      expect(received?.anonymousConfirmed).assertFalse();
+      expect(received?.tokenDeclaredDead).assertFalse();
+      expect(SessionEventBus.getCurrentVersion()).assertEqual(sessionVersion);
+      expect(ChallengeEventBus.getCurrentVersion()).assertEqual(challengeVersion);
+    });
+
+    it('doesNotPromoteStaleOrUnscopedBridgeRejections', 0, () => {
+      let received: number = 0;
+      const unsubscribe: () => void = SessionEventBus.subscribeRejected(() => { received++; });
+      MessageBusEventBus.publishPayload('{"type":"session-rejected","statusCode":404}');
+      MessageBusEventBus.publishPayload(JSON.stringify({
+        type: 'session-rejected', statusCode: 404, siteEpoch: -1,
+        sessionVersion: SessionEventBus.getCurrentVersion()
+      }));
+      unsubscribe();
+      expect(received).assertEqual(0);
+    });
+
     // ---- /topic/<id> 楼层变更解析（真机/上游判据见 MessageBusEventBus 注释）----
 
     it('extractsCreatedChangeWithPostNumber', 0, () => {

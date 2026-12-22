@@ -1,7 +1,9 @@
 // MessageBus long poll 必须完整地留在 ArkWeb 文档中运行。ArkTS 只接收轻量事件，
 // 避免占用一次性 JSON 请求通道，也不受原生请求超时限制。
-export function buildMessageBusScript(): string {
+export function buildMessageBusScript(siteEpoch: number = 0, sessionVersion: number = 0): string {
   return `(() => {
+      const siteEpoch = ${JSON.stringify(siteEpoch)};
+      const sessionVersion = ${JSON.stringify(sessionVersion)};
       // 注入即代表"要运行"：清掉可能残留的停止请求，让本次循环正常起跑。
       window.__arkdoMessageBusStopRequested = false;
       // 详情页等临时频道：持久集合(跨同文档内的循环重启存活) + 运行时增删入口。
@@ -27,11 +29,10 @@ export function buildMessageBusScript(): string {
       };
       const emit = (event) => {
         try {
-          window.ArkDOBridge.onBusEvent(JSON.stringify(event));
+          window.ArkDOBridge.onBusEvent(JSON.stringify({ ...event, siteEpoch, sessionVersion }));
         } catch (_) {
         }
       };
-      const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
       const uniqueId = () => 'xxxxxxxxxxxx4xxxyxxxxxxxxxxxxxxx'.replace(/[xy]/g, (char) => {
         const random = (Math.random() * 16) | 0;
         const value = char === 'x' ? random : (random & 0x3) | 0x8;
@@ -73,7 +74,7 @@ export function buildMessageBusScript(): string {
         }
         return '';
       };
-      const resolvePollBaseUrl = async () => {
+      const resolvePollBaseUrl = async (readResponse, isCurrent) => {
         const fallback = new URL('/', window.location.origin).toString();
         const fallbackConfig = {
           baseUrl: fallback,
@@ -81,20 +82,29 @@ export function buildMessageBusScript(): string {
           currentUserId: 0,
           source: 'fallback'
         };
+        let stage = 'config-request';
         try {
-          const response = await fetch(fallback, {
+          const result = await readResponse(fallback, {
             credentials: 'include',
             cache: 'no-store',
             headers: {
               'Accept': 'text/html',
               'X-Requested-With': 'XMLHttpRequest'
             }
-          });
+          }, 15000);
+          if (!isCurrent()) return fallbackConfig;
+          const response = result.response;
+          if (result.loggedOut) {
+            fallbackConfig.source = 'session-rejected';
+            fallbackConfig.statusCode = response.status;
+            return fallbackConfig;
+          }
           if (!response.ok) {
             fallbackConfig.source = 'http-' + response.status;
             return fallbackConfig;
           }
-          const html = await response.text();
+          const html = result.text;
+          stage = 'config-parse';
           const documentRoot = new DOMParser().parseFromString(html, 'text/html');
           const preload = documentRoot.querySelector('#data-preloaded');
           const rawPreloaded = preload
@@ -136,8 +146,12 @@ export function buildMessageBusScript(): string {
             currentUserId: currentUserId,
             source: 'site-settings'
           };
-        } catch (_) {
-          fallbackConfig.source = 'parse-error';
+        } catch (error) {
+          if (isCurrent()) {
+            emit({ type: 'error', stage: stage, statusCode: 0,
+              message: stage === 'config-request' ? String(error) : 'message bus configuration parse failed' });
+          }
+          fallbackConfig.source = stage === 'config-request' ? 'request-failed' : 'parse-error';
           return fallbackConfig;
         }
       };
@@ -148,6 +162,10 @@ export function buildMessageBusScript(): string {
         }
         if (window.__arkdoMessageBusStarted) {
           return;
+        }
+        // 清掉上一代的在途请求/退避/挑战重启任务,快速前后台切换也只有一条活跃循环。
+        if (window.__arkdoMessageBusCancel) {
+          window.__arkdoMessageBusCancel();
         }
         window.__arkdoMessageBusStarted = true;
         // 本次循环的代次：stop 与新的 start 都会 bump 全局代次，旧循环据此在下一轮自然退出。
@@ -164,12 +182,92 @@ export function buildMessageBusScript(): string {
           // /new 不做成按需订阅:它得跟着首页排序增删,而首页一卸载(进详情页)就会退订,回来又没人补订,
           // 提示条从此不涨。常驻的代价只是 poll body 多一个键 —— /new 比 /latest 安静一个数量级。
           channels: { '/latest': -1, '/new': -1 },
+          readyChannels: {},
           seq: 0,
           running: true,
           retryDelayMs: 1000
         };
+        const isCurrent = () => !window.__arkdoMessageBusStopRequested &&
+          generation === window.__arkdoMessageBusGeneration;
+        let requestController;
+        let requestTimer;
+        let delayTimer;
+        let finishDelay;
+        let restartTimer;
+        window.__arkdoMessageBusCancel = () => {
+          state.running = false;
+          if (requestController) requestController.abort();
+          clearTimeout(requestTimer);
+          clearTimeout(delayTimer);
+          clearTimeout(restartTimer);
+          // 结束等待,让旧循环自行退栈；不能遗留永不落定的 Promise。
+          if (finishDelay) finishDelay();
+        };
+        const delay = (ms) => new Promise((resolve) => {
+          finishDelay = resolve;
+          delayTimer = setTimeout(() => {
+            finishDelay = undefined;
+            resolve();
+          }, ms);
+        });
+        // 配置 GET 与长轮询都覆盖 fetch + body 读取全过程。长轮询留足服务端挂起时间,
+        // 不复用普通 JSON 接口的 15s 超时；超时只取消这次订阅读取,不重发任何业务写操作。
+        const readResponse = async (url, options, timeoutMs) => {
+          const controller = new AbortController();
+          requestController = controller;
+          let timedOut = false;
+          const timer = setTimeout(() => {
+            timedOut = true;
+            controller.abort();
+          }, timeoutMs);
+          requestTimer = timer;
+          try {
+            const response = await fetch(url, { ...options, signal: controller.signal });
+            const loggedOut = response.headers
+              ? (response.headers.get('discourse-logged-out') || '').length > 0 : false;
+            if (loggedOut) {
+              // 收到拒签头即可断路,不要等正文/超时后把证据洗成传输失败。
+              controller.abort();
+              return { response, text: '', loggedOut: true };
+            }
+            const text = await response.text();
+            return { response, text, loggedOut: false };
+          } catch (_) {
+            // 不透传异常全文/完整 URL,避免记录共享密钥、查询串或路径中的用户数据。
+            throw new Error('message bus ' + (timedOut ? 'timeout' : 'transport failure') +
+              ' host=' + new URL(url).hostname + ' generation=' + generation + ' seq=' + state.seq);
+          } finally {
+            clearTimeout(timer);
+            if (requestController === controller) requestController = undefined;
+          }
+        };
+        const backoff = async () => {
+          const waitMs = state.retryDelayMs;
+          state.retryDelayMs = Math.min(state.retryDelayMs * 2, 30000);
+          await delay(waitMs);
+        };
+        const stopForRejection = (statusCode, stage) => {
+          if (!isCurrent()) return;
+          state.running = false;
+          window.__arkdoMessageBusStarted = false;
+          window.__arkdoMessageBusStopRequested = true;
+          window.__arkdoMessageBusCancel();
+          emit({ type: 'session-rejected', stage, statusCode });
+        };
         emit({ type: 'status', stage: 'started', message: 'message bus loop started' });
-        const pollConfig = await resolvePollBaseUrl();
+        let pollConfig;
+        do {
+          pollConfig = await resolvePollBaseUrl(readResponse, isCurrent);
+          if (!isCurrent()) return;
+          if (pollConfig.source === 'session-rejected') {
+            stopForRejection(pollConfig.statusCode, 'config-auth');
+            return;
+          }
+          // 配置仅因网络/超时未取回时必须重读,不能带着 userId=0 永久跑默认订阅。
+          if (pollConfig.source === 'request-failed') await backoff();
+        } while (isCurrent() && pollConfig.source === 'request-failed');
+        if (!isCurrent()) return;
+        state.retryDelayMs = 1000;
         state.baseUrl = pollConfig.baseUrl;
         state.sharedSessionKey = pollConfig.sharedSessionKey;
         // 已登录才订阅通知频道；游标 -1=只收新消息（旧通知无需回放，权威计数由 ArkTS 侧 refresh 兜底）。
@@ -195,16 +293,11 @@ export function buildMessageBusScript(): string {
             ' clientId=' + String(state.clientId) +
             ' channels=' + Object.keys(state.channels).join(',')
         });
-        const backoff = async () => {
-          const waitMs = state.retryDelayMs;
-          state.retryDelayMs = Math.min(state.retryDelayMs * 2, 30000);
-          await delay(waitMs);
-        };
         const stopForChallenge = (event) => {
           emit(event);
           state.running = false;
           window.__arkdoMessageBusStarted = false;
-          setTimeout(start, 30000);
+          restartTimer = setTimeout(start, 30000);
         };
 
         const poll = async () => {
@@ -226,7 +319,7 @@ export function buildMessageBusScript(): string {
               if (state.sharedSessionKey && new URL(state.baseUrl).origin !== window.location.origin) {
                 headers['X-Shared-Session-Key'] = state.sharedSessionKey;
               }
-              const response = await fetch(
+              const result = await readResponse(
                 new URL('message-bus/' + encodeURIComponent(state.clientId) + '/poll', state.baseUrl).toString(),
                 {
                   method: 'POST',
@@ -234,9 +327,17 @@ export function buildMessageBusScript(): string {
                   cache: 'no-store',
                   headers: headers,
                   body: body.toString()
-                }
+                },
+                65000
               );
-              const responseText = await response.text();
+              // 取消可能与浏览器回包同时发生。每次 await 后重验代次,旧回包不能广播消息或挑战。
+              if (!isCurrent()) return;
+              const response = result.response;
+              const responseText = result.text;
+              if (result.loggedOut) {
+                stopForRejection(response.status, 'poll-auth');
+                return;
+              }
               if (response.status === 403 || response.status === 429) {
                 stopForChallenge({ type: 'challenge', statusCode: response.status, message: 'message bus blocked' });
                 return;
@@ -283,13 +384,19 @@ export function buildMessageBusScript(): string {
                   Object.keys(state.channels).forEach((channel) => {
                     if (typeof message.data[channel] === 'number') {
                       state.channels[channel] = message.data[channel];
-                      emit({
-                        type: 'status',
-                        stage: 'cursor-ready',
-                        channel: channel,
-                        messageId: message.data[channel],
-                        message: 'message bus cursor initialized'
-                      });
+                      if (Object.prototype.hasOwnProperty.call(window.__arkdoMessageBusChannels, channel)) {
+                        window.__arkdoMessageBusChannels[channel] = message.data[channel];
+                      }
+                      if (!state.readyChannels[channel]) {
+                        state.readyChannels[channel] = true;
+                        emit({
+                          type: 'status',
+                          stage: 'cursor-ready',
+                          channel: channel,
+                          messageId: message.data[channel],
+                          message: 'message bus cursor initialized'
+                        });
+                      }
                     }
                   });
                   continue;
@@ -313,7 +420,8 @@ export function buildMessageBusScript(): string {
                 });
               }
             } catch (error) {
-              emit({ type: 'error', statusCode: 0, message: String(error) });
+              if (!isCurrent()) return;
+              emit({ type: 'error', stage: 'poll-request', statusCode: 0, message: String(error) });
               await backoff();
             }
           }
@@ -331,4 +439,16 @@ export function buildMessageBusScript(): string {
       start();
       return 'started';
     })();`;
+}
+
+// 切后台/退出宿主时立即取消网络读取和计时器。先作废代次,取消引发的 reject 不得变成错误提示。
+export function buildMessageBusStopScript(): string {
+  return `(() => {
+    window.__arkdoMessageBusStopRequested = true;
+    window.__arkdoMessageBusStarted = false;
+    window.__arkdoMessageBusGeneration = (window.__arkdoMessageBusGeneration || 0) + 1;
+    if (window.__arkdoMessageBusCancel) window.__arkdoMessageBusCancel();
+    window.__arkdoMessageBusActiveState = undefined;
+    window.__arkdoMessageBusClientId = '';
+  })();`;
 }

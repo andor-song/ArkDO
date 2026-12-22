@@ -13,6 +13,7 @@ const MIME_BY_EXT: Record<string, string> = {
   'md': 'text/markdown',
   'csv': 'text/csv',
   'pdf': 'application/pdf',
+  'torrent': 'application/x-bittorrent',
   'zip': 'application/zip',
   'rar': 'application/x-rar-compressed',
   '7z': 'application/x-7z-compressed',
@@ -34,7 +35,7 @@ const MIME_BY_EXT: Record<string, string> = {
 // 本类只负责下载完成后「用系统打开/分享」以及类型推断,因为文件落在应用沙箱、系统「文件」App 不可见。
 export class DownloadService {
   // 下载完成后拉起系统「打开方式/分享」面板。沙箱文件转 file:// uri,并授临时读权限给目标应用。
-  static openWithSystem(context: common.UIAbilityContext, filePath: string): void {
+  static openWithSystem(context: common.UIAbilityContext, filePath: string, onFailure: () => void = () => {}): void {
     try {
       const uri: string = fileUri.getUriFromPath(filePath);
       const want: Want = {
@@ -45,10 +46,12 @@ export class DownloadService {
       };
       context.startAbility(want).catch((err: BusinessError) => {
         Log.i(`${LOG_TAG} open ability failed code=${err.code} msg=${err.message}`);
+        onFailure();
       });
     } catch (err) {
       const error: BusinessError = err as BusinessError;
       Log.i(`${LOG_TAG} open with system failed code=${error.code}`);
+      onFailure();
     }
   }
 

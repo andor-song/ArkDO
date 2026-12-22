@@ -5,49 +5,63 @@ import {
   BadgesRouteParam,
   buildActivityRouteParam,
   buildBadgesRouteParam,
+  buildFollowListRouteParam,
   buildSolvedRouteParam,
   buildTopicDetailRouteParam,
+  buildUserHistoryRouteParam,
   buildUserProfileRouteParam,
   buildWebRouteParam,
   isActivityRouteParam,
   isBadgesRouteParam,
+  isFollowListRouteParam,
   isSolvedRouteParam,
   isTopicDetailRouteParam,
+  isUserHistoryRouteParam,
   isUserProfileRouteParam,
   isWebRouteParam,
+  FollowListRouteParam,
   SolvedRouteParam,
   TopicDetailRouteParam,
+  UserHistoryRouteParam,
   UserProfileRouteParam,
   WebRouteParam
 } from '../../navigation/AppRoutes';
 import { LinkRouter, LinkTarget, LinkTargetKind } from '../../services/content/LinkRouter';
 import { ArkWebNetworkBridge } from '../../services/network/ArkWebNetworkBridge';
-import { bumpTick, COMPOSER_OVERLAY_BACK_TICK_KEY, COMPOSER_OVERLAY_VISIBLE_KEY } from '../../common/constants/StorageKeys';
 import { SearchOverlay } from './SearchOverlay';
 import { ViewerImage } from './ImageViewer';
 import { ActivityListPage } from '../pages/ActivityListPage';
 import { BadgesPage } from '../pages/BadgesPage';
+import { FollowersListPage } from '../pages/FollowersListPage';
 import { SolvedPostsPage } from '../pages/SolvedPostsPage';
 import { TopicDetailPage } from '../pages/TopicDetailPage';
+import { UserHistoryListPage } from '../pages/UserHistoryListPage';
 import { UserProfilePage } from '../pages/UserProfilePage';
 import { WebViewPage } from '../pages/WebViewPage';
+import { RedEnvelopePage } from '../pages/RedEnvelopePage';
+import { buildRedEnvelopeRouteParam, isRedEnvelopeRouteParam, RedEnvelopeRouteParam } from '../../navigation/AppRoutes';
 
 const SEARCH_FLOW_TOPIC_DETAIL: string = 'searchTopicDetail';
 const SEARCH_FLOW_WEB: string = 'searchWeb';
+const SEARCH_FLOW_RED_ENVELOPE: string = 'searchRedEnvelope';
 // 个人主页及其下级页面都在搜索自己的栈里打开:点搜索结果里的用户不再关掉搜索页,
 // 与「点帖子进详情」一致,返回即回到原来的搜索结果。
 const SEARCH_FLOW_USER_PROFILE: string = 'searchUserProfile';
 const SEARCH_FLOW_ACTIVITY: string = 'searchUserActivity';
 const SEARCH_FLOW_BADGES: string = 'searchUserBadges';
 const SEARCH_FLOW_SOLVED: string = 'searchUserSolved';
+const SEARCH_FLOW_USER_HISTORY: string = 'searchUserHistory';
+const SEARCH_FLOW_FOLLOW_LIST: string = 'searchFollowList';
 
 @Component
 export struct SearchFlow {
+  @State private redEnvelopeResumeTick: number = 0;
   bridge: ArkWebNetworkBridge = new ArkWebNetworkBridge();
   @Prop isArkWebReady: boolean = false;
   @Prop currentUser: User = { id: 0, username: '' };
   @Prop @Watch('handleBackTickChanged') backTick: number = 0;
-  @StorageProp(COMPOSER_OVERLAY_VISIBLE_KEY) private composerVisible: boolean = false;
+  // 根级图片与页内编辑/私信浮层复用宿主的返回优先级,消费后不能再弹搜索内部页面。
+  onConsumeOverlayBack: () => boolean = () => false;
   onClose: () => void = () => {};
   onOpenChallenge: () => void = () => {};
   onOpenImages: (images: ViewerImage[], startIndex: number) => void = () => {};
@@ -94,7 +108,7 @@ export struct SearchFlow {
           isArkWebReady: this.isArkWebReady,
           currentUser: this.currentUser,
           onBack: () => {
-            this.popInternal();
+            this.consumeBack();
           },
           onOpenChallenge: () => {
             this.onOpenChallenge();
@@ -111,7 +125,7 @@ export struct SearchFlow {
         })
       }
       .hideTitleBar(true)
-      .onBackPressed(() => this.consumeTopicDetailBack())
+      .onBackPressed(() => this.consumeBack())
       .backgroundColor($r('app.color.topic_detail_page_bg'))
     } else if (name === SEARCH_FLOW_USER_PROFILE && isUserProfileRouteParam(param)) {
       NavDestination() {
@@ -123,7 +137,7 @@ export struct SearchFlow {
           seedAvatarTemplate: (param as UserProfileRouteParam).avatarTemplate ?? '',
           seedUserId: (param as UserProfileRouteParam).userId ?? 0,
           onBack: () => {
-            this.popInternal();
+            this.consumeBack();
           },
           onOpenTopic: (topicId: number, title: string, postNumber?: number) => {
             this.navPathStack.pushPath(new NavPathInfo(
@@ -143,6 +157,22 @@ export struct SearchFlow {
           onOpenSolved: (username: string, solvedCount: number) => {
             this.navPathStack.pushPath(new NavPathInfo(SEARCH_FLOW_SOLVED, buildSolvedRouteParam(username, solvedCount)));
           },
+          onOpenBoosts: (username: string) => {
+            this.navPathStack.pushPath(new NavPathInfo(SEARCH_FLOW_USER_HISTORY,
+              buildUserHistoryRouteParam(username, 'boosts', `Boost · ${username}`)));
+          },
+          onOpenReactions: (username: string) => {
+            this.navPathStack.pushPath(new NavPathInfo(SEARCH_FLOW_USER_HISTORY,
+              buildUserHistoryRouteParam(username, 'reactions', `回应 · ${username}`)));
+          },
+          onOpenVotes: (username: string) => {
+            this.navPathStack.pushPath(new NavPathInfo(SEARCH_FLOW_USER_HISTORY,
+              buildUserHistoryRouteParam(username, 'votes', `投票 · ${username}`)));
+          },
+          onOpenFollowList: (username: string, kind: string, title: string) => {
+            this.navPathStack.pushPath(new NavPathInfo(SEARCH_FLOW_FOLLOW_LIST,
+              buildFollowListRouteParam(username, kind, title)));
+          },
           // 互动圈头像可点:递归 push 同一路由,栈自然记住来路。
           onOpenUser: (username: string, displayName: string, avatarTemplate: string, userId: number) => {
             this.openUserProfile(username, displayName, avatarTemplate, userId);
@@ -157,6 +187,7 @@ export struct SearchFlow {
         })
       }
       .hideTitleBar(true)
+      .onBackPressed(() => this.consumeBack())
       .backgroundColor($r('app.color.page_bg'))
     } else if (name === SEARCH_FLOW_ACTIVITY && isActivityRouteParam(param)) {
       NavDestination() {
@@ -167,7 +198,7 @@ export struct SearchFlow {
           filter: (param as ActivityRouteParam).filter,
           pageTitle: (param as ActivityRouteParam).title,
           onBack: () => {
-            this.popInternal();
+            this.consumeBack();
           },
           onOpenTopic: (topicId: number, title: string, postNumber?: number) => {
             this.navPathStack.pushPath(new NavPathInfo(
@@ -187,7 +218,7 @@ export struct SearchFlow {
           username: (param as BadgesRouteParam).username,
           badgeCount: (param as BadgesRouteParam).badgeCount,
           onBack: () => {
-            this.popInternal();
+            this.consumeBack();
           }
         })
       }
@@ -201,7 +232,7 @@ export struct SearchFlow {
           username: (param as SolvedRouteParam).username,
           solvedCount: (param as SolvedRouteParam).solvedCount,
           onBack: () => {
-            this.popInternal();
+            this.consumeBack();
           },
           onOpenTopic: (topicId: number, title: string, postNumber?: number) => {
             this.navPathStack.pushPath(new NavPathInfo(
@@ -213,13 +244,64 @@ export struct SearchFlow {
       }
       .hideTitleBar(true)
       .backgroundColor($r('app.color.page_bg'))
+    } else if (name === SEARCH_FLOW_USER_HISTORY && isUserHistoryRouteParam(param)) {
+      NavDestination() {
+        UserHistoryListPage({
+          bridge: this.bridge,
+          isArkWebReady: this.isArkWebReady,
+          username: (param as UserHistoryRouteParam).username,
+          kind: (param as UserHistoryRouteParam).kind,
+          pageTitle: (param as UserHistoryRouteParam).title,
+          onBack: () => {
+            this.consumeBack();
+          },
+          onOpenTopic: (topicId: number, title: string, postNumber?: number) => {
+            this.navPathStack.pushPath(new NavPathInfo(SEARCH_FLOW_TOPIC_DETAIL,
+              buildTopicDetailRouteParam(topicId, undefined, title, postNumber, postNumber !== undefined)));
+          }
+        })
+      }
+      .hideTitleBar(true)
+      .backgroundColor($r('app.color.page_bg'))
+    } else if (name === SEARCH_FLOW_FOLLOW_LIST && isFollowListRouteParam(param)) {
+      NavDestination() {
+        FollowersListPage({
+          bridge: this.bridge,
+          isArkWebReady: this.isArkWebReady,
+          username: (param as FollowListRouteParam).username,
+          kind: (param as FollowListRouteParam).kind,
+          pageTitle: (param as FollowListRouteParam).title,
+          onBack: () => {
+            this.consumeBack();
+          },
+          onOpenUser: (user: User) => {
+            this.openUserProfile(user.username, user.displayName ?? '', user.avatarTemplate ?? '', user.id);
+          }
+        })
+      }
+      .hideTitleBar(true)
+      .backgroundColor($r('app.color.page_bg'))
+    } else if (name === SEARCH_FLOW_RED_ENVELOPE && isRedEnvelopeRouteParam(param)) {
+      NavDestination() {
+        RedEnvelopePage({
+          envelopeId: (param as RedEnvelopeRouteParam).id,
+          resumeTick: this.redEnvelopeResumeTick,
+          onBack: () => { this.consumeBack(); },
+          onOpenWeb: (url: string) => {
+            this.navPathStack.pushPath(new NavPathInfo(SEARCH_FLOW_WEB, buildWebRouteParam(url, 'LDC 红包')));
+          }
+        })
+      }
+      .hideTitleBar(true)
+      .onShown(() => { this.redEnvelopeResumeTick++; })
+      .backgroundColor($r('app.color.page_bg'))
     } else if (name === SEARCH_FLOW_WEB && isWebRouteParam(param)) {
       NavDestination() {
         WebViewPage({
           url: (param as WebRouteParam).url,
           pageTitle: (param as WebRouteParam).title ?? '',
           onBack: () => {
-            this.popInternal();
+            this.consumeBack();
           }
         })
       }
@@ -259,12 +341,7 @@ export struct SearchFlow {
   }
 
   private handleBackTickChanged(): void {
-    if (this.composerVisible) {
-      bumpTick(COMPOSER_OVERLAY_BACK_TICK_KEY);
-      return;
-    }
-    if (this.navPathStack.size() > 0) {
-      this.popInternal();
+    if (this.consumeBack()) {
       return;
     }
     // @Watch 正处于 AppStorage 状态刷新事务中，直接关闭会吞掉外层 opacity 动画。
@@ -274,19 +351,15 @@ export struct SearchFlow {
     }, 0);
   }
 
-  private consumeTopicDetailBack(): boolean {
-    if (this.composerVisible) {
-      bumpTick(COMPOSER_OVERLAY_BACK_TICK_KEY);
+  private consumeBack(): boolean {
+    if (this.onConsumeOverlayBack()) {
       return true;
     }
-    this.popInternal();
-    return true;
-  }
-
-  private popInternal(): void {
     if (this.navPathStack.size() > 0) {
       this.navPathStack.pop();
+      return true;
     }
+    return false;
   }
 
   private closeSearchFlow(): void {
@@ -298,6 +371,10 @@ export struct SearchFlow {
   // 于是正文里点个 @某人,整个搜索结果就没了——与「点帖子能返回」自相矛盾。
   private handleOpenLink(url: string): void {
     const target: LinkTarget = LinkRouter.resolve(url);
+    if (target.kind === LinkTargetKind.RED_ENVELOPE && target.redEnvelopeId) {
+      this.navPathStack.pushPath(new NavPathInfo(SEARCH_FLOW_RED_ENVELOPE, buildRedEnvelopeRouteParam(target.redEnvelopeId)));
+      return;
+    }
     if (target.kind === LinkTargetKind.TOPIC && target.topicId !== undefined) {
       // 标题从链接里拿不到,留空由详情页自己加载;带楼号的链接落地即高亮该楼(对齐官网 anchor)。
       this.navPathStack.pushPath(new NavPathInfo(

@@ -1,4 +1,5 @@
 import { Log } from '../logging/Log';
+import { AppConstants, LINUX_DO_HOST } from '../../common/constants/AppConstants';
 import { common } from '@kit.AbilityKit';
 import { preferences } from '@kit.ArkData';
 import { webview } from '@kit.ArkWeb';
@@ -60,8 +61,8 @@ export interface DohServer {
  * 集中管理 DoH 配置:preferences 持久化服务器列表/当前选择/开关/模式,并把当前选择
  * 通过 webview.WebviewController.setHttpDns 下发到 ArkWeb 引擎(全 app 所有 Web 组件生效)。
  *
- * setHttpDns 是全局静态方法,可在 initializeWebEngine 之前调用并被引擎捕获,因此在
- * EntryAbility.onCreate 里 init 一次即可保证宿主 webview 首次加载 linux.do 时 DoH 已就位。
+ * setHttpDns 是全局静态方法。EntryAbility 在当前站点与引擎初始化后调用 init,
+ * 根页挂载与切站时重新下发,避免 L 站专用解析器影响其他论坛。
  */
 export class DohManager {
   private static getStore(context: common.Context): preferences.Preferences {
@@ -79,7 +80,7 @@ export class DohManager {
         store.putSync(PREF_KEY_SERVERS, JSON.stringify(seed));
         store.putSync(PREF_KEY_ACTIVE_ID, DOH_EDGE_ID);
         store.putSync(PREF_KEY_ENABLED, true);
-        // 默认 SECURE_ONLY:强制所有解析走 DoH,首屏不踩污染系统 DNS(AUTO 冷启动会先踩、卡 ~12s)。
+        // L 站默认 SECURE_ONLY:首屏不踩污染系统 DNS。专用解析器在其他站点不生效。
         // challenges.cloudflare.com 的覆盖问题改由"过盾期间临时借用 AUTO"解决(见 applyTransientMode)。
         store.putSync(PREF_KEY_MODE, DohResolveMode.SECURE_ONLY);
         store.flush();
@@ -143,6 +144,11 @@ export class DohManager {
     return servers[0];
   }
 
+  /** 当前保存的服务器是否适用于当前站点,独立于总开关。 */
+  static isActiveServerAvailableForCurrentSite(context: common.Context): boolean {
+    return DohManager.serverMatchesCurrentSite(DohManager.getActiveServer(context));
+  }
+
   static setEnabled(context: common.Context, enabled: boolean): void {
     DohManager.putBool(context, PREF_KEY_ENABLED, enabled);
     DohManager.applyActive(context);
@@ -201,24 +207,9 @@ export class DohManager {
     DohManager.applyActive(context);
   }
 
-  /** 把当前选择下发到 ArkWeb 引擎:未启用或无选中则撤销(走系统 DNS)。 */
+  /** 按当前站点下发用户选择;不改写用户保存的服务器、开关或模式。 */
   static applyActive(context: common.Context): void {
-    const enabled: boolean = DohManager.isEnabled(context);
-    const active: DohServer = DohManager.getActiveServer(context);
-    try {
-      if (!enabled || active.url.length === 0) {
-        webview.WebviewController.setHttpDns(webview.SecureDnsMode.OFF, '');
-        Log.i(`${LOG_TAG} setHttpDns OFF`);
-        return;
-      }
-      const mode: DohResolveMode = DohManager.getMode(context);
-      const secureMode: webview.SecureDnsMode =
-        mode === DohResolveMode.SECURE_ONLY ? webview.SecureDnsMode.SECURE_ONLY : webview.SecureDnsMode.AUTO;
-      webview.WebviewController.setHttpDns(secureMode, active.url);
-      Log.i(`${LOG_TAG} setHttpDns mode=${mode} name=${active.name}`);
-    } catch (err) {
-      Log.e(`${LOG_TAG} setHttpDns failed: ${JSON.stringify(err)}`);
-    }
+    DohManager.applyMode(context, DohManager.getMode(context), false);
   }
 
   /**
@@ -228,20 +219,38 @@ export class DohManager {
    * 不写 preferences,用户持久化设置不变;此时已非冷启动、DoH 探测早完成,故无首屏那 12s 卡顿。
    */
   static applyTransientMode(context: common.Context, mode: DohResolveMode): void {
+    DohManager.applyMode(context, mode, true);
+  }
+
+  private static applyMode(context: common.Context, mode: DohResolveMode, transient: boolean): void {
     const enabled: boolean = DohManager.isEnabled(context);
     const active: DohServer = DohManager.getActiveServer(context);
-    if (!enabled || active.url.length === 0) {
-      // DoH 已关闭:全程系统 DNS,challenges.cloudflare.com 本就能解,无需介入。
-      return;
-    }
+    const siteScoped: boolean = !DohManager.serverMatchesCurrentSite(active);
     try {
+      if (!enabled || active.url.length === 0 || siteScoped) {
+        // ArkWeb 即使在 OFF 模式也验证配置必须为 HTTPS;空串抛 401,旧的全局 DoH 会继续生效。
+        // OFF 不使用此端点解析,这里只提供 API 所要求的合法配置以真正撤销上一站的设置。
+        webview.WebviewController.setHttpDns(webview.SecureDnsMode.OFF, DOH_ALI_URL);
+        Log.i(`${LOG_TAG} setHttpDns OFF siteScoped=${siteScoped} transient=${transient}`);
+        return;
+      }
       const secureMode: webview.SecureDnsMode =
         mode === DohResolveMode.SECURE_ONLY ? webview.SecureDnsMode.SECURE_ONLY : webview.SecureDnsMode.AUTO;
       webview.WebviewController.setHttpDns(secureMode, active.url);
-      Log.i(`${LOG_TAG} setHttpDns transient mode=${mode} name=${active.name}`);
+      Log.i(`${LOG_TAG} setHttpDns mode=${mode} name=${active.name} transient=${transient}`);
     } catch (err) {
-      Log.e(`${LOG_TAG} setHttpDns transient failed: ${JSON.stringify(err)}`);
+      Log.e(`${LOG_TAG} setHttpDns failed: ${JSON.stringify(err)}`);
     }
+  }
+
+  private static isLinuxDoServer(server: DohServer): boolean {
+    // 只限定内置专用项;公共预设和用户自定义服务器继续按用户选择应用。
+    return (server.id === DOH_EDGE_ID && server.url === DOH_EDGE_URL) ||
+      (server.id === DOH_BUILTIN_ID && server.url === DOH_BUILTIN_URL);
+  }
+
+  private static serverMatchesCurrentSite(server: DohServer): boolean {
+    return AppConstants.HOST === LINUX_DO_HOST || !DohManager.isLinuxDoServer(server);
   }
 
   // ==================== 私有辅助 ====================

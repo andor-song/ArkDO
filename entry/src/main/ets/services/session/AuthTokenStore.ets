@@ -6,6 +6,7 @@ import { CurrentSite } from '../site/CurrentSite';
 import { CookiePresence, NO_COOKIE, credentialFingerprint, presenceFromHeader } from '../web/CookieProbe';
 import { WebSessionManager } from '../web/WebSessionManager';
 import { AuthSecretStore } from './AuthSecretStore';
+import { SessionEventBus } from './SessionEventBus';
 
 const LOG_TAG: string = '[ArkDO][AuthToken]';
 
@@ -34,6 +35,8 @@ const LOG_TAG: string = '[ArkDO][AuthToken]';
 // 需要备份的认证 cookie。两个都要备：`_t` 是 remember-me 令牌（服务端据此重建会话），
 // `_forum_session` 是承载会话的 session cookie；只补其中一个，真机实测仍可能判匿名。
 export const PERSISTED_AUTH_COOKIES: string[] = ['_t', '_forum_session'];
+// 页面会话代次的守卫:异步密钥库读取不能把迟到清理带进新登录。
+export type AuthTokenStillCurrent = () => boolean;
 // remember-me 令牌的 cookie 名。恢复策略对它单独对待，见 restoreIntoCookieJar 的注释。
 const AUTH_TOKEN_COOKIE: string = '_t';
 
@@ -66,7 +69,7 @@ export interface AuthTokenSnapshot {
 // 冷启动「要不要把备份写回 jar」的决策结果。抽成纯函数是因为**决策本身**出过一次真 bug
 // (用更旧的备份覆盖了 jar 里更新的 `_t`),而它藏在系统 API 调用中间时无法用单测钉住。
 export enum RestoreDecision {
-  // 备份是已知的死令牌:跳过,并按值删掉它。
+  // 备份是已知的死令牌:跳过,保留隔离直到有效新备份覆盖。
   SKIP_DEAD_BACKUP = 'skip_dead_backup',
   // jar 里已有一枚可用令牌:保留它,不覆盖。
   KEEP_JAR = 'keep_jar',
@@ -207,8 +210,9 @@ export class AuthTokenStore {
    * **刻意不删密钥库里的备份。** 直觉上"当场销毁"更彻底，其实不安全:本方法的删除发生在
    * `await loadBackup(...)` 之后,而从"读完"到"删掉"之间用户可能刚好重新登录并备份一枚**新的
    * 有效凭据**(同一个别名、同一个 key),而删除按**别名**生效 —— 新备份会被连坐抹掉。
-   * 名单没这个问题:它钉的是"值"的属性,新备份指纹不同、天然不受影响。所以真正的删除留给唯一
-   * 能精确认出"就是这一枚"的那一步(restoreIntoCookieJar → removeBackupIfSame),判定与清理同一条件。
+   * 名单钉的是值的属性,新备份指纹不同、天然不受影响。Asset Store 没有原子比较删除,
+   * 不能把 query 的旧快照当成按值删除:恢复只跳过被隔离的加密备份,直到有效新备份覆盖。
+   * 每站仍只有两个固定别名,不会因保留旧值而无界增长。
    *
    * 顺带一句:备份会不会本来就是**比 jar 更新**的有效令牌?不会 —— 备份是从 jar 抄出来的
    * (backupCurrentCookies 只读 jar),只可能等于或落后于它,所以"这枚是死的"对备份同样成立。
@@ -217,34 +221,41 @@ export class AuthTokenStore {
    * 走这里会把「等一分钟就好」误升级成「强制重登」—— 判据见 SessionVerdict.isTokenDeclaredDead。
    *
    * ## 万一指纹撞车（把有效令牌钉进了名单）
-   * 32 位指纹对上百字符的令牌，碰撞概率极低；真撞上的后果也**不是永久焊死**：
-   * 这一次不恢复 → 服务端 404 → 界面落到游客态 → 用户重新登录 → 会话检查拿到 logged-in
-   * 时 clearDeadMarks 把整份名单清掉。失败模式是"多登录一次"，不是"再也登不上"。
+   * 碰撞时仍可重新登录,并在当前 jar 可见且会话确认成功后解除该值的标记。
+   * 当前值不可见时则保留旧备份隔离;不能为了清误标而重新放行已知死值。
    */
-  static async rejectAll(context: common.Context): Promise<void> {
-    await AuthTokenStore.quarantineAll(context, true);
+  static async rejectAll(context: common.Context, stillCurrent?: AuthTokenStillCurrent): Promise<void> {
+    await AuthTokenStore.quarantineAll(context, true, stillCurrent);
   }
 
-  /** rejectedByServer 只影响"要不要记进拒签时间线",隔离动作本身两者相同。 */
-  private static async quarantineAll(context: common.Context, rejectedByServer: boolean): Promise<void> {
+  /** rejectedByServer 只影响拒签时间线;同步断路后才允许读取密钥库。 */
+  private static async quarantineAll(context: common.Context, rejectedByServer: boolean,
+    stillCurrent?: AuthTokenStillCurrent): Promise<void> {
+    const epoch: number = CurrentSite.epoch;
+    const baseUrl: string = AppConstants.BASE_URL;
+    const current: AuthTokenStillCurrent = (): boolean => CurrentSite.isCurrentEpoch(epoch) &&
+      (stillCurrent === undefined || stillCurrent());
+    if (!current()) {
+      return;
+    }
+    // 第一段不能 await:否则旧凭据仍被自动请求携带,重登的新 jar 也可能被迟到删除。
     for (let index: number = 0; index < PERSISTED_AUTH_COOKIES.length; index++) {
       const cookieName: string = PERSISTED_AUTH_COOKIES[index];
-      const jarValue: string | undefined = WebSessionManager.readCookieValue(AppConstants.BASE_URL, cookieName);
-      // 传 rejectedByServer 而不是写死 true:用户主动退出走的是同一个 quarantineAll,
-      // 把"退出登录"记成"被服务端拒签"会让下次排查把两件性质相反的事看成一件
-      // (revokeLocalSession 事后会删掉时间线,但日志里那行 reason= 仍是错的)。
+      const jarValue: string | undefined = WebSessionManager.readCookieValue(baseUrl, cookieName);
       AuthTokenStore.markRejectedValue(context, cookieName, jarValue, rejectedByServer);
-      const backupValue: string | undefined = await AuthTokenStore.loadBackup(context, cookieName);
+      // HttpOnly 读不到不等于不存在,无条件发删除指令。
+      WebSessionManager.deleteCookie(baseUrl, cookieName);
+      AppSettingsStore.remove(context, AuthTokenStore.legacyCookieKey(cookieName));
+    }
+    for (let index: number = 0; index < PERSISTED_AUTH_COOKIES.length; index++) {
+      const cookieName: string = PERSISTED_AUTH_COOKIES[index];
+      const backupValue: string | undefined = await AuthTokenStore.loadBackup(context, cookieName, current);
+      if (!current()) {
+        return;
+      }
       if (backupValue !== undefined) {
         AuthTokenStore.markRejectedValue(context, cookieName, backupValue, rejectedByServer);
       }
-      // **无条件**删 cookie 仓里那一枚，不先看 jar 里有没有：`_t` 是 HttpOnly，而
-      // fetchCookieSync 没有 includeHttpOnly 参数（见 WebSessionManager.deleteCookie），
-      // 所以「读不到」是常态而不是「不存在」。拿读不到当闸门，恰好会把最关键的那一枚放行。
-      WebSessionManager.deleteCookie(AppConstants.BASE_URL, cookieName);
-      // 旧版明文键：只有 1.0.7 之前的版本写过、我们从不写它，删它没有竞态；留着的话
-      // loadBackup 在密钥库读不到时会回落到它、把这枚死令牌重新迁移进密钥库。
-      AppSettingsStore.remove(context, AuthTokenStore.legacyCookieKey(cookieName));
     }
     Log.i(`${LOG_TAG} credentials quarantined (fingerprints pinned, cookie jar cleared)`);
   }
@@ -261,16 +272,24 @@ export class AuthTokenStore {
     return AuthTokenStore.deadListContains(list, credentialFingerprint(value));
   }
 
-  /** 会话重新建立 = 手里是一枚全新的凭据，旧标记不该继续拦它。 */
+  /**
+   * 权威登录成功时,只解除 jar 中本次可见凭据的标记。
+   * 新 HttpOnly 值读不到时,旧备份可能仍在密钥库里:不能抹掉它的隔离再在冷启动重放。
+   */
   static clearDeadMarks(context: common.Context): void {
     for (let index: number = 0; index < PERSISTED_AUTH_COOKIES.length; index++) {
-      const key: string = AuthTokenStore.deadTokenKey(PERSISTED_AUTH_COOKIES[index]);
-      // 先读再删:这个方法挂在**每次**会话检查成功上(前台、下拉刷新、看门狗都会走),
-      // 而判死标记是极少写的东西 —— 无脑删等于每次成功检查都为两个不存在的键各做一次
-      // 磁盘 flush。读是内存操作，只在确实存着时才付那次写的代价。
-      const stored: string | undefined = AppSettingsStore.getString(context, key);
-      if (stored !== undefined && stored.length > 0) {
+      const cookieName: string = PERSISTED_AUTH_COOKIES[index];
+      const key: string = AuthTokenStore.deadTokenKey(cookieName);
+      const stored: string = AppSettingsStore.getString(context, key) ?? '';
+      const fingerprint: string = credentialFingerprint(WebSessionManager.readCookieValue(AppConstants.BASE_URL, cookieName));
+      if (!AuthTokenStore.deadListContains(stored, fingerprint)) {
+        continue;
+      }
+      const kept: string = stored.split(',').filter((item: string) => item !== fingerprint).join(',');
+      if (kept.length === 0) {
         AppSettingsStore.remove(context, key);
+      } else {
+        AppSettingsStore.putString(context, key, kept);
       }
     }
   }
@@ -278,7 +297,7 @@ export class AuthTokenStore {
   /**
    * 用户主动退出登录时的本机处置。
    *
-   * 与 rejectAll 走**同一套隔离动作**（钉指纹 + 清 jar；备份交给恢复那一步按值删）：
+   * 与 rejectAll 走**同一套隔离动作**（钉指纹 + 发 jar 删除指令；加密旧备份不再恢复）：
    * 服务端在那次 `DELETE /session/{username}` 里已经销毁了这枚令牌，它与"被服务端判死"的
    * 令牌在本机该受到的待遇完全一样 —— 绝不能再被写回 cookie 仓。
    *
@@ -286,12 +305,18 @@ export class AuthTokenStore {
    * 那枚已注销的凭据就还在，下次冷启动会原样把它灌回去、把人"自动登录"回一个已经不存在的会话。
    * 现在同一枚的指纹先被钉进名单，restoreIntoCookieJar 见到它就跳过 —— 删没删成都拦得住。
    *
-   * 之后用户重新登录成功时，会话链路会调 clearDeadMarks 把名单清掉，所以不会挡住新令牌。
+   * 之后确认新登录只解除当前可见值的标记;旧备份的指纹保留,不会挡住不同值的新凭据。
    * 拒签时间线（诊断用）在这里**不写**：用户主动退出不是"被服务端拒签"，写进去会让下次排查把
    * 两条性质相反的事看成一件；顺手把**历史**记录抹掉，同理。
    */
-  static async revokeLocalSession(context: common.Context): Promise<void> {
-    await AuthTokenStore.quarantineAll(context, false);
+  static async revokeLocalSession(context: common.Context, stillCurrent?: AuthTokenStillCurrent): Promise<void> {
+    const epoch: number = CurrentSite.epoch;
+    const current: AuthTokenStillCurrent = (): boolean => CurrentSite.isCurrentEpoch(epoch) &&
+      (stillCurrent === undefined || stillCurrent());
+    await AuthTokenStore.quarantineAll(context, false, current);
+    if (!current()) {
+      return;
+    }
     AppSettingsStore.remove(context, AuthTokenStore.lastRejectTimeKey());
     AppSettingsStore.remove(context, AuthTokenStore.lastRejectFingerprintKey());
   }
@@ -317,39 +342,32 @@ export class AuthTokenStore {
   }
 
   /** 读备份；备份缺失时顺带把旧版明文迁进密钥库并删掉明文副本（一次性）。 */
-  static async loadBackup(context: common.Context, cookieName: string): Promise<string | undefined> {
-    const stored: string | undefined = await AuthSecretStore.load(AuthTokenStore.secretAlias(cookieName));
+  static async loadBackup(context: common.Context, cookieName: string,
+    stillCurrent?: AuthTokenStillCurrent): Promise<string | undefined> {
+    const alias: string = AuthTokenStore.secretAlias(cookieName);
+    const legacyKey: string = AuthTokenStore.legacyCookieKey(cookieName);
+    if (stillCurrent !== undefined && !stillCurrent()) {
+      return undefined;
+    }
+    const stored: string | undefined = await AuthSecretStore.load(alias);
+    if (stillCurrent !== undefined && !stillCurrent()) {
+      return undefined;
+    }
     if (stored !== undefined) {
       return stored;
     }
-    const legacy: string | undefined = AppSettingsStore.getString(context, AuthTokenStore.legacyCookieKey(cookieName));
+    // 隔离读取只观察备份,绝不把等待期间出现的新凭据/旧明文再写回。
+    if (stillCurrent !== undefined) {
+      return undefined;
+    }
+    const legacy: string | undefined = AppSettingsStore.getString(context, legacyKey);
     if (legacy === undefined) {
       return undefined;
     }
-    await AuthSecretStore.save(AuthTokenStore.secretAlias(cookieName), legacy);
-    AppSettingsStore.remove(context, AuthTokenStore.legacyCookieKey(cookieName));
+    await AuthSecretStore.save(alias, legacy);
+    AppSettingsStore.remove(context, legacyKey);
     Log.i(`${LOG_TAG} migrated legacy plaintext backup name=${cookieName}`);
     return legacy;
-  }
-
-  private static async removeBackup(cookieName: string): Promise<void> {
-    await AuthSecretStore.remove(AuthTokenStore.secretAlias(cookieName));
-  }
-
-  /**
-   * 仅当「当前存的确实还是这个值」时才删 —— **值作用域**的删除。
-   *
-   * 必要性:本服务所有删除都发生在 await 之后，而写备份（backupCurrentCookies）随时可能发生。
-   * 按别名删会把期间刚写入的**新有效凭据**一起抹掉。宁可漏删（下次冷启动再删，反正名单已经
-   * 让它不被使用），也绝不误删。
-   */
-  static async removeBackupIfSame(cookieName: string, value: string): Promise<void> {
-    const current: string | undefined = await AuthSecretStore.load(AuthTokenStore.secretAlias(cookieName));
-    if (current !== value) {
-      Log.i(`${LOG_TAG} backup changed before delete, kept name=${cookieName}`);
-      return;
-    }
-    await AuthTokenStore.removeBackup(cookieName);
   }
 
 
@@ -371,10 +389,16 @@ export class AuthTokenStore {
    * 只在 jar 里没有值、或那枚已被判死时，才用备份兜底。
    */
   static async restoreIntoCookieJar(context: common.Context): Promise<void> {
+    const epoch: number = CurrentSite.epoch;
+    const sessionVersion: number = SessionEventBus.getCurrentVersion();
+    const baseUrl: string = AppConstants.BASE_URL;
     for (let index: number = 0; index < PERSISTED_AUTH_COOKIES.length; index++) {
       const cookieName: string = PERSISTED_AUTH_COOKIES[index];
       const value: string | undefined = await AuthTokenStore.loadBackup(context, cookieName);
-      const jarValue: string | undefined = WebSessionManager.readCookieValue(AppConstants.BASE_URL, cookieName);
+      if (!CurrentSite.isCurrentEpoch(epoch) || sessionVersion !== SessionEventBus.getCurrentVersion()) {
+        return;
+      }
+      const jarValue: string | undefined = WebSessionManager.readCookieValue(baseUrl, cookieName);
       const backupDead: boolean = value !== undefined && AuthTokenStore.isMarkedDead(context, cookieName, value);
       const jarDead: boolean = jarValue !== undefined && AuthTokenStore.isMarkedDead(context, cookieName, jarValue);
       const decision: RestoreDecision =
@@ -385,9 +409,8 @@ export class AuthTokenStore {
           continue;
         }
         Log.i(`${LOG_TAG} backup is a known-dead token, not restoring name=${cookieName}`);
-        // 删的是**刚读出来这一份值**，不是"这个别名下的当前值":异步删除之间若有新备份写入
-        // (用户刚好登录成功并备份了新凭据)，按别名删会把有效凭据连坐删掉。值对上了才动手。
-        await AuthTokenStore.removeBackupIfSame(cookieName, value);
+        // 加密备份按值隔离即可,正常的新备份会覆盖它。Asset query + remove 不是比较交换:
+        // 查询返回旧快照时按别名删除,仍可能抹掉等待期间刚写入的有效备份。
         continue;
       }
 
@@ -403,7 +426,7 @@ export class AuthTokenStore {
         continue;
       }
       Log.i(`${LOG_TAG} restoring backup name=${cookieName} token=${credentialFingerprint(value)}`);
-      WebSessionManager.restoreCookie(AppConstants.BASE_URL, cookieName, value);
+      WebSessionManager.restoreCookie(baseUrl, cookieName, value);
     }
   }
 

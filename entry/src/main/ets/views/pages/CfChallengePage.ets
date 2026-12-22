@@ -1,4 +1,5 @@
 import { Log } from '../../services/logging/Log';
+import { WebResourceDiagnostics } from '../../services/web/WebResourceDiagnostics';
 import webview from '@ohos.web.webview';
 import { AppConstants } from '../../common/constants/AppConstants';
 import { isChallengeCompletionResponse } from '../../services/challenge/ChallengeCompletionDetector';
@@ -25,6 +26,7 @@ export struct CfChallengePage {
   onClose: () => void = () => {};
   onChallengeResolved: () => void = () => {};
   private controller: webview.WebviewController = new webview.WebviewController();
+  private resourceDiagnostics: WebResourceDiagnostics = new WebResourceDiagnostics('CfChallengePage');
   private challengePollTimer: number = -1;
   private challengePollCount: number = 0;
   private hasResolved: boolean = false;
@@ -132,6 +134,7 @@ export struct CfChallengePage {
           WebSessionManager.applyUserAgent(this.controller, 'CfChallengePage');
         })
         .onPageBegin((event: OnPageBeginEvent) => {
+          this.resourceDiagnostics.beginNavigation();
           Log.i(`${LOG_TAG} page begin url=${this.safeUrlLabel(event.url)}`);
           this.logDiagnostic('pageBegin', `url=${this.safeUrlLabel(event.url)}`);
           this.startChallengeCookiePolling();
@@ -144,6 +147,8 @@ export struct CfChallengePage {
         })
         // 【测量】每个子资源加载都会回调:命中 challenges.cloudflare.com 即证明 CF 真的弹了人机验证控件。
         .onResourceLoad((event: OnResourceLoadEvent) => {
+          const diagnostic: string = this.resourceDiagnostics.resource(event.url);
+          if (diagnostic.length > 0) Log.i(diagnostic);
           const label: string = this.safeUrlLabel(event.url);
           if (label === 'cloudflare_challenge_resource') {
             if (!this.sawChallengeWidget) {
@@ -156,6 +161,13 @@ export struct CfChallengePage {
           }
         })
         .onErrorReceive((event: OnErrorReceiveEvent) => {
+          try {
+            const diagnostic: string = this.resourceDiagnostics.failure(
+              event.request.getRequestUrl(), event.request.isMainFrame(), event.error.getErrorCode());
+            if (diagnostic.length > 0) Log.i(diagnostic);
+          } catch (_) {
+            // 诊断读取失败不能跳过原有验证失败计数与恢复。
+          }
           const url: string = this.safeRequestUrl(event.request);
           const code: number = this.safeErrorCode(event.error);
           Log.i(`${LOG_TAG} load error url=${this.safeUrlLabel(url)} code=${code} info=${this.safeErrorInfo(event.error)}`);

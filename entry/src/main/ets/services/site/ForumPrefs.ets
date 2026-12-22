@@ -1,5 +1,6 @@
 import { Log } from '../logging/Log';
 import { SiteUrl } from './SiteUrl';
+import { ForumProvider } from './ForumProvider';
 import { common } from '@kit.AbilityKit';
 import { preferences } from '@kit.ArkData';
 
@@ -12,7 +13,7 @@ const PREF_KEY_FORUMS: string = 'native_forums';
 const PREF_KEY_ACTIVE_ID: string = 'active_forum_id';
 
 /**
- * 用户添加的论坛(App 原生浏览的 Discourse 站点)。
+ * 用户添加的主站(Discourse、不可躺、吾爱破解)。
  *
  * 与 SiteDef 的区别:ForumDef 是「原生浏览的主站点」,可切换,切换后全 app 的接口地址、
  * 登录态、缓存都跟着走;SiteDef 是「用 WebView 打开的生态站点快捷方式」,不影响主站。
@@ -32,7 +33,7 @@ export interface ForumUpdateResult {
   reason: string;
 }
 
-/** 首启引导用的候选论坛。都是公开的 Discourse 站点,仅作为示例供用户点选,不预置进列表。 */
+/** 首启与设置的候选站点。点选后添加，不自动预置进用户列表。 */
 export interface ForumSuggestion {
   name: string;
   baseUrl: string;
@@ -40,6 +41,8 @@ export interface ForumSuggestion {
 }
 
 export const FORUM_SUGGESTIONS: ForumSuggestion[] = [
+  { name: '不可躺', baseUrl: 'https://www.tangpt.top', desc: 'TangPT 首页、种子与论坛' },
+  { name: '吾爱破解', baseUrl: 'https://www.52pojie.cn', desc: '软件安全与技术交流社区' },
   { name: 'Discourse Meta', baseUrl: 'https://meta.discourse.org', desc: 'Discourse 官方社区' },
   { name: 'Python 官方论坛', baseUrl: 'https://discuss.python.org', desc: 'Python 语言官方讨论区' },
   { name: 'Home Assistant', baseUrl: 'https://community.home-assistant.io', desc: '智能家居社区' },
@@ -51,7 +54,7 @@ export const FORUM_SUGGESTIONS: ForumSuggestion[] = [
  * 论坛列表与「当前论坛」的持久化读写。只管存取与校验,不持有运行时状态
  * ——运行时状态在 CurrentSite。
  *
- * 不预置任何论坛:App 是通用 Discourse 客户端,只做容器,站点全部由用户自己添加。
+ * 不预置任何论坛；由 ForumProvider 决定所选站点的原生页面类型。
  */
 export class ForumPrefs {
   private static getStore(context: common.Context): preferences.Preferences {
@@ -99,7 +102,7 @@ export class ForumPrefs {
    * ——同一个站点被加两遍会出现「两个入口、两份缓存、同一份登录态」的怪状态。
    */
   static addForum(context: common.Context, name: string, urlInput: string): ForumDef | undefined {
-    const baseUrl: string = SiteUrl.toBaseUrl(urlInput);
+    const baseUrl: string = ForumProvider.normalize(urlInput);
     if (baseUrl.length === 0) {
       return undefined;
     }
@@ -113,7 +116,7 @@ export class ForumPrefs {
     const trimmedName: string = name.trim();
     const added: ForumDef = {
       id: ForumPrefs.newId(),
-      name: trimmedName.length > 0 ? trimmedName : host,
+      name: trimmedName.length > 0 ? trimmedName : ForumProvider.defaultName(baseUrl),
       baseUrl: baseUrl
     };
     forums.push(added);
@@ -129,7 +132,7 @@ export class ForumPrefs {
    * 登录态」的怪状态。
    */
   static updateForum(context: common.Context, id: string, name: string, urlInput: string): ForumUpdateResult {
-    const baseUrl: string = SiteUrl.toBaseUrl(urlInput);
+    const baseUrl: string = ForumProvider.normalize(urlInput);
     if (baseUrl.length === 0) {
       return { ok: false, reason: '地址不正确，请填形如 example.com 的论坛域名' };
     }
@@ -151,7 +154,7 @@ export class ForumPrefs {
     const trimmedName: string = name.trim();
     forums[targetIndex] = {
       id: id,
-      name: trimmedName.length > 0 ? trimmedName : host,
+      name: trimmedName.length > 0 ? trimmedName : ForumProvider.defaultName(baseUrl),
       baseUrl: baseUrl
     };
     ForumPrefs.setForums(context, forums);
@@ -223,7 +226,7 @@ export class ForumPrefs {
     if (typeof candidate.baseUrl !== 'string') {
       return undefined;
     }
-    const baseUrl: string = SiteUrl.toBaseUrl(candidate.baseUrl);
+    const baseUrl: string = ForumProvider.normalize(candidate.baseUrl);
     if (baseUrl.length === 0) {
       return undefined;
     }

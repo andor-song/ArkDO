@@ -1,6 +1,7 @@
 import { ArkWebNetworkBridge } from '../network/ArkWebNetworkBridge';
 import { CategoryIndex } from './CategoryIndex';
 import { CurrentSite } from './CurrentSite';
+import { ForumProvider } from './ForumProvider';
 import { DohManager } from '../network/DohManager';
 import { LoginGate } from '../session/LoginGate';
 import { Log } from '../logging/Log';
@@ -19,8 +20,8 @@ const LOG_TAG: string = '[ArkDO][SiteSwitch]';
  *    界面会用上一个论坛的登录身份(能点赞、能发帖),点下去必然 403。
  *    注意:这只是 App 侧的判断位,**不动任何 cookie**。各论坛的 cookie 由系统按域名分仓
  *    存放,原论坛的登录不受影响,切回来仍然是登录态。
- * 3. **然后重下发 DoH**。DoH 是按域名解析的,新站的域名要重新走一遍当前的 DoH 配置,
- *    否则首个请求会以系统 DNS 出去(可能被污染/超时)。
+ * 3. **然后按新站重下发 DoH**。L 站专用解析器只用于 L 站;其他站点按其适用范围
+ *    撤销专用配置,公共/自定义解析器继续采用用户设置。必须早于新站首个请求。
  * 4. **最后重载宿主 webview**。它必须是最后一步:reloadHost 会加载新站的
  *    HOST_BOOTSTRAP_URL(该 getter 此刻已指向新站)拿到一个新 origin 的同源文档,而排队中
  *    的注入式 fetch 会在重载后的 onPageEnd 一起放行 —— 前面几步没做完就放行,请求会带着
@@ -40,6 +41,7 @@ export class SiteSwitchCoordinator {
     Log.i(`${LOG_TAG} begin target=${target} epoch=${CurrentSite.epoch}`);
 
     CategoryIndex.clearCache();
+    LoginGate.clearUserPrivileges();
 
     // 只在「原本判定为已登录」时才需要翻回未登录:未登录切未登录不必惊动订阅者。
     if (LoginGate.isLoggedIn()) {
@@ -53,9 +55,9 @@ export class SiteSwitchCoordinator {
       Log.e(`${LOG_TAG} re-apply DoH failed: ${JSON.stringify(err)}`);
     }
 
-    if (target.length === 0) {
-      // 论坛被删空:没有可引导的地址,不要拿空 URL 去 loadUrl。Index 此时已切回引导页。
-      Log.i(`${LOG_TAG} no active site, skip host reload`);
+    if (target.length === 0 || ForumProvider.kind(target) !== 'discourse') {
+      // 空配置交给引导页；NexusPHP/Discuz 使用独立的原生阅读宿主。
+      Log.i(`${LOG_TAG} target does not use Discourse, skip host reload`);
       return;
     }
     // reloadHost 内部已 markHostLoadIssued(关门闩 + 记一笔在途重载),不必在外面再关一次。

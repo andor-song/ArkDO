@@ -72,8 +72,12 @@ import linkRouterTest from './LinkRouter.test';
 import notificationTitleTest from './NotificationTitle.test';
 import csrfFailurePolicyTest from './CsrfFailurePolicy.test';
 import csrfScriptTemplateTest from './CsrfScriptTemplate.test';
+import redEnvelopeTest from './RedEnvelope.test';
+import webResourceDiagnosticsTest from './WebResourceDiagnostics.test';
 
 export default function testsuite() {
+  webResourceDiagnosticsTest();
+  redEnvelopeTest();
   architectureSkeletonTest();
   challengeDetectorTest();
   arkWebNetworkBridgeTest();

@@ -52,7 +52,7 @@ export struct ForumOnboardingPage {
         .fontWeight(FontWeight.Bold)
         .fontColor($r('app.color.text_primary'))
 
-      Text('ArkDO 是通用的论坛客户端，支持基于 Discourse（开源论坛程序）搭建的站点。填入论坛地址即可开始浏览。')
+      Text('支持 Discourse 论坛、不可躺（TangPT）和吾爱破解。选择或添加论坛后，主界面会显示该站点的内容。')
         .fontSize(14)
         .lineHeight(21)
         .fontColor($r('app.color.text_secondary'))

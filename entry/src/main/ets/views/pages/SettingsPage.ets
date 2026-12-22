@@ -48,6 +48,7 @@ const OFFICIAL_SITE_URL: string = 'https://arkdo.app';
 // 只看得到一枚「最新」。整组连同拖拽排序一起删了,五个入口现在恒显。
 @Component
 export struct SettingsPage {
+  siteReader: boolean = false;
   // 窗口常驻全屏布局:内容层自行避让状态栏(背景层已天然铺满整屏,含状态栏条)。
   @StorageProp(SYS_TOP_INSET_KEY) private sysTopInset: number = 0;
   onBack: () => void = () => {};
@@ -228,7 +229,7 @@ export struct SettingsPage {
           .fontSize(15)
           .fontColor($r('app.color.text_primary'))
           .width('100%')
-        Text('播放动图头像与角标；关闭则只显示静止画面')
+        Text('关闭后显示静态头像与角标')
           .fontSize(12)
           .fontColor($r('app.color.text_faint'))
           .width('100%')
@@ -412,6 +413,22 @@ export struct SettingsPage {
   @Builder
   private SettingsContent() {
     Column() {
+      if (this.siteReader) {
+        Column() {
+          this.AppearanceCell()
+          this.HairlineInset()
+          this.SettingCell($r('sys.symbol.textformat'), '帖子列表样式', '', () => this.onOpenTopicListStyle())
+          this.HairlineInset()
+          this.SettingCell($r('sys.symbol.textformat'), '阅读字号', '', () => this.onOpenReadingFontSize())
+        }.cardStyle()
+        Column() {
+          this.ForumCell()
+          this.HairlineInset()
+          this.SettingCell($r('sys.symbol.wifi'), '网络与连接', '', () => this.onOpenNetwork())
+          this.HairlineInset()
+          this.SettingCell($r('sys.symbol.doc_text'), '存储与缓存', '', () => this.onOpenStorage())
+        }.cardStyle()
+      } else {
       // 卡片:外观(高频,内联)
       Column() {
         this.AppearanceCell()
@@ -491,6 +508,7 @@ export struct SettingsPage {
       .cardStyle()
 
       this.AboutGroup()
+      }
 
       Row()
         .width('100%')
@@ -587,7 +605,7 @@ export struct SettingsPage {
           .fontSize(15)
           .fontColor($r('app.color.text_primary'))
           .width('100%')
-        Text('首页与详情页右下角按钮显示毛玻璃背景')
+        Text('为悬浮按钮添加毛玻璃背景')
           .fontSize(13)
           .fontColor($r('app.color.text_faint'))
           .width('100%')

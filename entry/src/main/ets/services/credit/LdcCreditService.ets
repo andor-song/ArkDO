@@ -13,7 +13,6 @@ const CREDIT_HEADERS: HttpHeaderEntry[] = [
   { name: 'X-Requested-With', value: 'XMLHttpRequest' }
 ];
 
-const USER_INFO_PATH: string = '/api/v1/oauth/user-info';
 const DAILY_STATS_PATH: string = '/api/v1/dashboard/stats/daily';
 
 /**
@@ -28,8 +27,7 @@ export class LdcCreditService {
   }
 
   async getUserInfo(): Promise<NetworkResult<LdcUserInfo>> {
-    const result: NetworkResult<string> = await this.bridge.getJsonWithHeaders(
-      USER_INFO_PATH, CREDIT_HEADERS, LinuxDoConstants.CREDIT_HOME_URL);
+    const result: NetworkResult<string> = await this.bridge.getCreditSession();
     if (!result.success || result.data === undefined) {
       Log.i(`${LOG_TAG} user-info failed status=${result.statusCode} challenge=${result.challengeState}`);
       return LdcCreditService.failureOf(result);
