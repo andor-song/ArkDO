@@ -57,12 +57,14 @@ interface RelayTestRequest {
 export class HttpPushRelayClient implements PushRelayClient {
   private baseUrl: string;
   private apiKey: string;
+  private siteHost: string;
 
   // 地址与密钥一律由调用方注入(来自随包的 relay-config.json 或用户自填),
   // 源码里不留任何真实部署信息——本仓库开源,中继地址与密钥属于部署配置。
-  constructor(baseUrl: string, apiKey: string = '') {
+  constructor(baseUrl: string, apiKey: string = '', siteHost: string = AppConstants.HOST) {
     this.baseUrl = baseUrl.replace(/\/+$/, '');
     this.apiKey = apiKey;
+    this.siteHost = siteHost;
   }
 
   private buildHeaders(): Record<string, string> {
@@ -82,7 +84,7 @@ export class HttpPushRelayClient implements PushRelayClient {
       user_id: user.userId,
       username: user.username,
       sub_id: existingSubId ?? '',
-      site_host: AppConstants.HOST
+      site_host: this.siteHost
     };
     return this.postRegistration('/subscription/ensure', payload);
   }
@@ -95,7 +97,7 @@ export class HttpPushRelayClient implements PushRelayClient {
         endpoint: registration.endpoint,
         user_id: user?.userId ?? 0,
         username: user?.username ?? '',
-        site_host: AppConstants.HOST
+        site_host: this.siteHost
       };
       Log.i(`${LOG_TAG} disable start subId=${registration.subId ?? ''} endpointLength=${registration.endpoint.length}`);
       const response: http.HttpResponse = await request.request(`${this.baseUrl}/subscription/disable`, {
@@ -129,7 +131,7 @@ export class HttpPushRelayClient implements PushRelayClient {
         endpoint: registration.endpoint,
         user_id: user.userId,
         username: user.username,
-        site_host: AppConstants.HOST
+        site_host: this.siteHost
       };
       Log.i(`${LOG_TAG} test start subId=${registration.subId ?? ''} endpointLength=${registration.endpoint.length} tokenLength=${deviceToken.length} userId=${user.userId}`);
       const response: http.HttpResponse = await request.request(`${this.baseUrl}/subscription/test`, {

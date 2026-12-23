@@ -1,4 +1,5 @@
-import { Log } from '../../services/logging/Log';
+import { SessionEventBus } from '../../services/session/SessionEventBus';
+import { CurrentSite } from '../../services/site/CurrentSite';
 import { HdsNavigation, HdsNavigationTitleMode } from '@kit.UIDesignKit';
 import { ProfileEditableData, UserProfileDetail } from '../../models/UserProfile';
 import { UserProfileService } from '../../services/user/UserProfileService';
@@ -6,7 +7,7 @@ import { UserProfileCache } from '../../services/user/UserProfileCache';
 import { ArkWebNetworkBridge } from '../../services/network/ArkWebNetworkBridge';
 import { UploadOutcome, UploadService } from '../../services/upload/UploadService';
 import { NetworkResult } from '../../services/network/NetworkTypes';
-import { friendlyFailure, rawFailure } from '../../services/network/UserFacingError';
+import { friendlyFailure } from '../../services/network/UserFacingError';
 import { SYS_TOP_INSET_KEY } from '../../common/utils/ImmersiveWindow';
 import { showToast as promptToast } from '../../common/utils/Toast';
 import { CARD_GAP, CARD_PADDING, CARD_RADIUS, PAGE_MARGIN } from '../../common/theme/Metrics';
@@ -18,12 +19,9 @@ import {
 } from '../../common/ui/ImmersiveLightMaterial';
 import { buildImmersiveTitleBarStyle } from '../../common/ui/ImmersiveTitleBarStyle';
 
-const LOG_TAG: string = '[ArkDO][ProfileEdit]';
-
 /**
  * 个人资料编辑页:登录本人专用。字段 = Discourse 资料设置(姓名/头衔/网站/所在地/简介)。
- * 预填来自 /u/{username}.json 的 user + user.user_profile;保存走 PUT /u/{username}.json
- * (user[name] 等 form 字段),成功后刷新缓存并回退,名字改动由 RootTabPage 重查会话同步到全局。
+ * 预填来自 user 顶层字段；资料和头像分别确认成功，回包只归属发起它的页面和会话。
  */
 @Component
 export struct ProfileEditPage {
@@ -34,6 +32,7 @@ export struct ProfileEditPage {
   onBack: () => void = () => {};
   // 保存成功后由 RootTabPage 接住:刷新会话/缓存,再 pop。
   onSaved: () => void = () => {};
+  isRouteActive: () => boolean = () => true;
 
   @State private name: string = '';
   @State private title: string = '';
@@ -45,93 +44,198 @@ export struct ProfileEditPage {
   @State private saving: boolean = false;
   // 当前头像模板({size} 占位),预填自 /u/{u}.json;换头像成功后改为真实直链。
   @State private avatarTemplate: string = '';
-  // 本次会话新上传的头像 upload id;0=未换头像(保存时不带 uploaded_avatar_id)。
+  // 本次会话新上传的头像 upload id；保存资料后独立 pick，0=未换头像。
   @State private avatarUploadId: number = 0;
   // 选图上传中(防重复点击 + 显示「上传中…」)。
   @State private avatarUploading: boolean = false;
   private scroller: Scroller = new Scroller();
 
+  @State private editorExpired: boolean = false;
+  private unsubscribeEditorSession?: () => void = undefined;
+  private pageActive: boolean = false;
+  private pageEpoch: number = 0;
+  private sessionVersion: number = -1;
+  private siteEpoch: number = -1;
+
   aboutToAppear(): void {
+    this.pageActive = true;
+    this.pageEpoch++;
+    this.sessionVersion = SessionEventBus.getCurrentVersion();
+    this.siteEpoch = CurrentSite.epoch;
+    this.editorExpired = false;
+    this.unsubscribeEditorSession?.();
+    this.unsubscribeEditorSession = SessionEventBus.subscribe(() => {
+      if (!this.pageActive) return;
+      // 版本变化未必已确认同一账号，不自动重新绑定旧表单或重发未知结果。
+      this.editorExpired = true;
+      this.pageEpoch++;
+    });
     this.loadEditable();
   }
 
+  aboutToDisappear(): void {
+    this.unsubscribeEditorSession?.();
+    this.unsubscribeEditorSession = undefined;
+    this.pageActive = false;
+    this.pageEpoch++;
+  }
+
+  private isPageCurrent(epoch: number): boolean {
+    return this.pageActive && !this.editorExpired && epoch === this.pageEpoch &&
+      this.sessionVersion === SessionEventBus.getCurrentVersion() && CurrentSite.isCurrentEpoch(this.siteEpoch);
+  }
+
+  private isEditorCurrent(epoch: number): boolean {
+    return this.isPageCurrent(epoch) && this.isRouteActive();
+  }
+
+  private goBack(): void {
+    this.aboutToDisappear();
+    this.onBack();
+  }
+
+  private canSave(): boolean {
+    return this.isEditorCurrent(this.pageEpoch) && !this.loading && !this.loadFailed &&
+      !this.saving && !this.avatarUploading;
+  }
+
   private async loadEditable(): Promise<void> {
+    if (!this.isEditorCurrent(this.pageEpoch) || this.saving || this.avatarUploading) {
+      return;
+    }
+    const epoch: number = ++this.pageEpoch;
     this.loading = true;
     this.loadFailed = false;
-    const service: UserProfileService = new UserProfileService(this.bridge);
-    const result: NetworkResult<ProfileEditableData> = await service.getProfileEditable(this.username);
-    this.loading = false;
-    if (result.success && result.data) {
-      const data: ProfileEditableData = result.data;
-      this.name = data.name;
-      this.title = data.title;
-      this.website = data.website;
-      this.location = data.location;
-      this.bioRaw = data.bioRaw;
-      this.avatarTemplate = data.avatarTemplate ? data.avatarTemplate : '';
-      this.avatarUploadId = 0;
-      Log.i(`${LOG_TAG} editable loaded username=${data.username}`);
-    } else {
-      this.loadFailed = true;
-      promptToast(this.getUIContext(), friendlyFailure(result, { subject: '资料', action: '加载' }), 2500);
-      Log.i(`${LOG_TAG} editable load failed ${rawFailure(result)}`);
+    try {
+      const result: NetworkResult<ProfileEditableData> =
+        await new UserProfileService(this.bridge).getProfileEditable(this.username);
+      if (!this.isEditorCurrent(epoch)) {
+        return;
+      }
+      if (result.success && result.data) {
+        const data: ProfileEditableData = result.data;
+        this.name = data.name;
+        this.title = data.title;
+        this.website = data.website;
+        this.location = data.location;
+        this.bioRaw = data.bioRaw;
+        this.avatarTemplate = data.avatarTemplate ? data.avatarTemplate : '';
+        this.avatarUploadId = 0;
+      } else {
+        this.loadFailed = true;
+        promptToast(this.getUIContext(), friendlyFailure(result, { subject: '资料', action: '加载' }), 2500);
+      }
+    } catch (_) {
+      if (this.isEditorCurrent(epoch)) {
+        this.loadFailed = true;
+        promptToast(this.getUIContext(), '资料加载失败，请重试', 2500);
+      }
+    } finally {
+      if (this.isPageCurrent(epoch)) {
+        // 覆盖期间不接收表单数据；返回后必须明确重试，不能提交未预填的空值。
+        if (!this.isRouteActive()) {
+          this.loadFailed = true;
+        }
+        this.loading = false;
+      }
     }
   }
 
-  // 换头像:相册选一张 → 走既有图片上传优化链路 → 记 upload id,保存资料时随 PUT 提交。
-  // 上传失败(超限/白名单/网络)复用 UploadOutcome.error 直接展示,不让用户猜。
+  // 从打开系统选图开始即占用忙态，离页/换号后不得继续上传或改变预览。
   private async pickAvatar(): Promise<void> {
-    if (this.avatarUploading) {
+    if (!this.canSave()) {
       return;
     }
-    const uploadService: UploadService = new UploadService(this.bridge);
-    const uris: string[] = await uploadService.pickImages(1);
-    if (uris.length === 0) {
-      return; // 用户取消
-    }
+    const epoch: number = this.pageEpoch;
     this.avatarUploading = true;
     try {
+      const uploadService: UploadService = new UploadService(this.bridge);
+      const uris: string[] = await uploadService.pickImages(1);
+      if (!this.isEditorCurrent(epoch) || uris.length === 0) {
+        return;
+      }
       const outcome: UploadOutcome = await uploadService.uploadImageUri(uris[0]);
+      if (!this.isEditorCurrent(epoch)) {
+        return;
+      }
       if (outcome.file && outcome.file.id > 0) {
         this.avatarUploadId = outcome.file.id;
-        // 立即用真实 CDN 直链预览,不等保存成功。
         this.avatarTemplate = outcome.file.url;
       } else {
         promptToast(this.getUIContext(), outcome.error ? outcome.error : '图片上传失败', 2500);
       }
+    } catch (_) {
+      if (this.isEditorCurrent(epoch)) {
+        promptToast(this.getUIContext(), '头像上传失败，请重试', 2500);
+      }
     } finally {
-      this.avatarUploading = false;
+      if (this.isPageCurrent(epoch)) {
+        this.avatarUploading = false;
+      }
     }
   }
 
   private async save(): Promise<void> {
-    if (this.saving) {
+    if (!this.canSave()) {
       return;
     }
+    const epoch: number = this.pageEpoch;
+    const username: string = this.username;
+    const avatarUploadId: number = this.avatarUploadId;
     this.saving = true;
-    const fields: ProfileEditableData = {
-      name: this.name.trim(),
-      title: this.title.trim(),
-      website: this.website.trim(),
-      location: this.location.trim(),
-      bioRaw: this.bioRaw.trim(),
-      username: this.username
-    };
-    const service: UserProfileService = new UserProfileService(this.bridge);
-    const result: NetworkResult<boolean> = await service.updateProfile(this.username, fields, this.avatarUploadId);
-    this.saving = false;
-    if (result.success && result.data) {
-      // 服务端返回的详情刷新缓存:回退时「我的」页/他人主页能看到新简介与名字。
-      const fresh: NetworkResult<UserProfileDetail> =
-        await service.getProfileDetail(this.username);
+    let profileSaved: boolean = false;
+    let avatarSaved: boolean = avatarUploadId <= 0;
+    try {
+      const fields: ProfileEditableData = {
+        name: this.name.trim(), title: this.title.trim(), website: this.website.trim(),
+        location: this.location.trim(), bioRaw: this.bioRaw.trim(), username: username
+      };
+      const service: UserProfileService = new UserProfileService(this.bridge);
+      const result: NetworkResult<boolean> = await service.updateProfile(username, fields);
+      if (!this.isEditorCurrent(epoch)) {
+        return;
+      }
+      if (!result.success || !result.data) {
+        promptToast(this.getUIContext(), friendlyFailure(result, { subject: '资料', action: '保存' }), 2500);
+        return;
+      }
+      profileSaved = true;
+      if (avatarUploadId > 0) {
+        const avatar: NetworkResult<boolean> = await service.pickUploadedAvatar(username, avatarUploadId);
+        if (!this.isEditorCurrent(epoch)) {
+          return;
+        }
+        avatarSaved = avatar.success && avatar.data === true;
+        if (avatarSaved) {
+          this.avatarUploadId = 0;
+        }
+      }
+      // 保存忙态覆盖刷新，失败不把一次成功写入变成可重入的发送窗口。
+      const fresh: NetworkResult<UserProfileDetail> = await service.getProfileDetail(username);
+      if (!this.isEditorCurrent(epoch)) {
+        return;
+      }
       if (fresh.success && fresh.data) {
-        UserProfileCache.setDetail(this.username, fresh.data);
+        UserProfileCache.setDetail(username, fresh.data);
+      }
+      if (!avatarSaved) {
+        promptToast(this.getUIContext(), '资料已保存，但头像未能确认更新，请重试保存', 2500);
+        return;
       }
       promptToast(this.getUIContext(), '资料已保存', 1500);
+      // 同步失效，避免回调触发路由转场前再次保存/返回。
+      this.aboutToDisappear();
       this.onSaved();
-    } else {
-      promptToast(this.getUIContext(), friendlyFailure(result, { subject: '资料', action: '保存' }), 2500);
-      Log.i(`${LOG_TAG} profile update failed ${rawFailure(result)}`);
+    } catch (_) {
+      if (this.isEditorCurrent(epoch)) {
+        promptToast(this.getUIContext(), profileSaved
+          ? (avatarSaved ? '资料已保存，刷新失败，请重新打开查看' : '资料已保存，但头像未能确认更新，请重试保存')
+          : '资料保存未能确认，请重新加载核对后再试', 2500);
+      }
+    } finally {
+      if (this.isPageCurrent(epoch)) {
+        this.saving = false;
+      }
     }
   }
 
@@ -161,7 +265,18 @@ export struct ProfileEditPage {
         Blank()
           .height(immersiveTitleBarContentTopSpacer(this.sysTopInset))
 
-        if (this.loading) {
+        if (this.editorExpired) {
+          Column() {
+            Text('会话已更新，请返回后重新打开资料编辑；如已保存，请先核对资料。')
+              .fontSize(14)
+              .fontColor($r('app.color.text_secondary'))
+            Button('返回')
+              .margin({ top: 12 })
+              .onClick(() => { this.goBack(); })
+          }
+          .width('100%')
+          .padding({ top: 60, bottom: 60 })
+        } else if (this.loading) {
           Row() {
             LoadingProgress()
               .width(18)
@@ -323,7 +438,7 @@ export struct ProfileEditPage {
       .backgroundColor($r('app.color.brand'))
       .borderRadius(24)
       .margin({ top: CARD_GAP + 4 })
-      .enabled(!this.saving)
+      .enabled(this.canSave())
       .onClick(() => {
         this.save();
       })
@@ -348,7 +463,7 @@ export struct ProfileEditPage {
           icon: $r('sys.symbol.chevron_left'),
           label: '返回',
           action: () => {
-            this.onBack();
+            this.goBack();
           }
         },
         menu: {
@@ -356,7 +471,7 @@ export struct ProfileEditPage {
             content: {
               icon: $r('sys.symbol.checkmark'),
               label: '保存',
-              isEnabled: !this.saving,
+              isEnabled: this.canSave(),
               action: () => {
                 this.save();
               }

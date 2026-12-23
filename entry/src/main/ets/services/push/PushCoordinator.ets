@@ -1,80 +1,74 @@
 import { common } from '@kit.AbilityKit';
+import { AppConstants } from '../../common/constants/AppConstants';
 import { Log } from '../logging/Log';
 import { User } from '../../models/User';
 import { JsonNetworkClient } from '../network/NetworkTypes';
+import { PushNotificationPermissionResult, PushNotificationPermissionService } from './PushNotificationPermissionService';
 import {
-  PushNotificationPermissionResult,
-  PushNotificationPermissionService
-} from './PushNotificationPermissionService';
-import {
-  PushRegistrationResult,
-  PushRelayClient,
-  PushRelayRegistration,
-  PushRelayUser,
-  PushStatusResult,
-  PushSubscriptionService
+  PushRegistrationGuard, PushRegistrationResult, PushRelayClient, PushRelayRegistration, PushRelayUser,
+  PushStatusResult, PushSubscriptionService
 } from './PushSubscriptionService';
 import { HarmonyPushTokenProvider } from './HarmonyPushTokenProvider';
 import { HttpPushRelayClient } from './PushRelayClient';
 import { needsRelayConsent, PushRelayConfig, resolvePushRelayConfig } from './PushRelayConfig';
 import { PushSubscriptionStore, StoredPushSubscription } from './PushSubscriptionStore';
+import { PushCleanupRecord, PushCleanupStore, PushRegistrationSource } from './PushCleanupStore';
 import { SiteScope } from '../site/SiteScope';
+import { CurrentSite } from '../site/CurrentSite';
+import { SessionEventBus } from '../session/SessionEventBus';
 
 const LOG_TAG: string = '[ArkDO][PushCoordinator]';
-
-// 同一账号连续自愈失败的重试上限。到顶就停手,等下次启动或 token 轮换再说,
-// 免得每轮会话轮询都白打一次网络。
 const PUSH_RECONCILE_MAX_ATTEMPTS: number = 3;
-
 export type ContextFn = () => common.UIAbilityContext | undefined;
 export type CurrentUserFn = () => User | undefined;
 export type BridgeFn = () => JsonNetworkClient;
 
-// Token 获取也有异步边界：在真正外发前再次核对同意与中继身份，而不是只在入口检查。
-// 退订不受此门限制，撤回同意后仍必须能清理既有订阅。
+interface PushOperation {
+  epoch: number;
+  siteEpoch: number;
+  sessionVersion: number;
+  source: PushRegistrationSource;
+}
+
+interface PushCheckpoint {
+  record?: PushCleanupRecord;
+}
+
+// Token await 后、真正外发前再核对。退订不受同意门限制，撤回后仍可清理。
 class ConsentCheckedRelayClient implements PushRelayClient {
   private relay: PushRelayClient;
   private checkAccess: () => void;
-
   constructor(relay: PushRelayClient, checkAccess: () => void) {
     this.relay = relay;
     this.checkAccess = checkAccess;
   }
-
-  ensure(deviceToken: string, user: PushRelayUser, existingSubId?: string): Promise<PushRelayRegistration> {
+  ensure(token: string, user: PushRelayUser, subId?: string): Promise<PushRelayRegistration> {
     this.checkAccess();
-    return this.relay.ensure(deviceToken, user, existingSubId);
+    return this.relay.ensure(token, user, subId);
   }
-
   disable(registration: PushRelayRegistration, user?: PushRelayUser): Promise<void> {
     return this.relay.disable(registration, user);
   }
-
-  sendTest(registration: PushRelayRegistration, user: PushRelayUser, deviceToken: string): Promise<void> {
+  sendTest(registration: PushRelayRegistration, user: PushRelayUser, token: string): Promise<void> {
     this.checkAccess();
-    return this.relay.sendTest(registration, user, deviceToken);
+    return this.relay.sendTest(registration, user, token);
   }
 }
 
-// 系统推送的开关/状态/自愈/登出清理。
-//
-// 从 RootTabPage 抽出——那里原本是 238 行、占该文件 13.7%,而它与页面渲染毫无关系:
-// 不读也不写任何 @State,全部状态是三个普通字段(在途标志 + 账号键 + 重试计数)。
-// RootTabPage 是全项目改动最频繁的文件(半年 48 次),把这块搬走能显著减少它的噪音。
-//
-// 三个依赖全部经闭包惰性读取,不在字段初始化器里按值捕获:
-// RootTabPage 创建本类时,父组件注入的 bridge prop 还没覆盖默认值,按值捕获会拿到
-// 未连接宿主的空壳(项目里已实测翻车过,PostActions 的注释记录了同一个坑)。
-// context 同理:UIAbility 上下文要在 UI 就绪后才取得到。
+/** 依赖仍按闭包惰性取值；所有登记／清理串行，关闭在入队前同步作废旧操作。 */
 export class PushCoordinator {
   private getContext: ContextFn;
   private getUser: CurrentUserFn;
   private getBridge: BridgeFn;
   private permissionService: PushNotificationPermissionService = new PushNotificationPermissionService();
-  // 自愈在途闸:调用方是即发即忘,不加这个会在会话轮询密集时并发重跑。
+  private operationEpoch: number = 0;
+  private queue: Promise<void> = Promise.resolve();
   private reconcileInFlight: boolean = false;
+  private reconcileGeneration: number = 0;
   private reconcileAccountKey: string = '';
   private reconcileAttempts: number = 0;
+  // 仅在磁盘同时不可写、远端同时离线时兜底；不能将这种情况报告为安全关闭。
+  private emergencyCleanup: PushCleanupRecord[] = [];
 
   constructor(getContext: ContextFn, getUser: CurrentUserFn, getBridge: BridgeFn) {
     this.getContext = getContext;
@@ -82,278 +76,326 @@ export class PushCoordinator {
     this.getBridge = getBridge;
   }
 
-  async enable(): Promise<PushRegistrationResult> {
-    return this.ensure(true);
-  }
+  async enable(): Promise<PushRegistrationResult> { return this.ensure(true); }
 
   async refreshStatus(): Promise<PushStatusResult> {
     const context: common.UIAbilityContext | undefined = this.getContext();
     const user: User | undefined = this.getUser();
-    if (!context || user === undefined || user.id <= 0 || user.username.length === 0) {
+    if (!context || !user || user.id <= 0 || !user.username) {
       return { enabled: false, message: '请先登录论坛账号' };
     }
-
-    const stored: StoredPushSubscription = PushSubscriptionStore.get(context, user.id);
-    if (!stored.desiredEnabled || PushSubscriptionStore.toRegistration(stored) === undefined) {
-      return { enabled: false, message: '未开启' };
+    try {
+      if (PushCleanupStore.list(context).some((record: PushCleanupRecord) =>
+        !record.active && record.source.siteHost === AppConstants.HOST && record.source.user.userId === user.id)) {
+        return { enabled: false, message: '关闭待完成，联网后将重试清理原中继' };
+      }
+      const stored: StoredPushSubscription = PushSubscriptionStore.get(context, user.id);
+      if (!stored.desiredEnabled || !PushSubscriptionStore.toRegistration(stored)) {
+        return { enabled: false, message: '未开启' };
+      }
+      const operation: PushOperation = this.capture(user, resolvePushRelayConfig(context));
+      const permission: PushNotificationPermissionResult = await this.permissionService.checkEnabled();
+      if (!this.identityCurrent(operation)) { return { enabled: false, message: '账号或推送操作已变更，请重试' }; }
+      return { enabled: true, message: permission.enabled ? '已开启' : permission.message };
+    } catch (_) {
+      return { enabled: false, message: '推送状态读取失败，请检查清理记录' };
     }
-
-    // 只报状态,不重注册。以前这里跑的是完整 ensure(取 token→中继→linux.do 写请求),
-    // 于是离线或中继暂时不可达时进一次设置页,就把开关误翻成"关闭"——而服务端订阅其实还在。
-    // 订阅的保活/自愈交给 reconcilePushSubscription 在后台静默做,不参与本页开关的显示。
-    const permission: PushNotificationPermissionResult = await this.permissionService.checkEnabled();
-    if (!permission.enabled) {
-      // 订阅还在,只是系统通知权限被关了:开关保持"开",但把原因说清楚。
-      return { enabled: true, message: permission.message };
-    }
-
-    return {
-      enabled: true,
-      message: '已开启'
-    };
   }
 
   async ensure(requestPermission: boolean): Promise<PushRegistrationResult> {
     const context: common.UIAbilityContext | undefined = this.getContext();
-    if (!context) {
-      return {
-        success: false,
-        message: '通知权限申请失败：缺少 AbilityContext'
-      };
-    }
     const user: User | undefined = this.getUser();
-    if (user === undefined || user.id <= 0 || user.username.length === 0) {
-      return {
-        success: false,
-        message: '请先登录论坛账号'
-      };
-    }
-    // 中继地址来自随包配置(不进版本控制)或用户自填。自行编译且没配的话推送不可用,
-    // 这里明确说清楚,免得用户以为是网络或账号问题。
+    if (!context) { return { success: false, message: '通知权限申请失败：缺少 AbilityContext' }; }
+    if (!user || user.id <= 0 || !user.username) { return { success: false, message: '请先登录论坛账号' }; }
     const config: PushRelayConfig = resolvePushRelayConfig(context);
-    if (config.baseUrl.length === 0) {
-      return {
-        success: false,
-        message: '未配置推送中继，请在设置中填写中继地址'
-      };
-    }
-    // 所有登记入口共用此门，包括后台自愈和测试推送。用户清空自填中继后可能回落到
-    // 随包中继，不能因为以前开过推送就跳过告知；拒绝时保留其开关意向，也不申请系统权限。
-    if (needsRelayConsent(context)) {
-      return {
-        success: false,
-        message: '请先在设置中阅读并同意推送中继说明'
-      };
-    }
-
-    const permission: PushNotificationPermissionResult = requestPermission
-      ? await this.permissionService.ensureEnabled(context)
-      : await this.permissionService.checkEnabled();
-    if (!permission.enabled) {
-      return {
-        success: false,
-        message: permission.message
-      };
-    }
+    if (!config.baseUrl) { return { success: false, message: '未配置推送中继，请在设置中填写中继地址' }; }
     const accessError: string = this.relayAccessError(context, config);
-    if (accessError.length > 0) {
-      return { success: false, message: accessError };
-    }
-
-    const stored: StoredPushSubscription = PushSubscriptionStore.get(context, user.id);
-    const relayUser: PushRelayUser = {
-      userId: user.id,
-      username: user.username
-    };
-    const result: PushRegistrationResult = await this.serviceRef(context, config).enable(relayUser, stored.subId);
-    if (result.success && result.endpoint !== undefined && result.p256dh !== undefined && result.auth !== undefined) {
-      PushSubscriptionStore.saveEnabled(context, user.id, {
-        subId: result.subId,
-        endpoint: result.endpoint,
-        p256dh: result.p256dh,
-        auth: result.auth
-      });
-    }
-    return result;
+    if (accessError) { return { success: false, message: accessError }; }
+    const operation: PushOperation = this.capture(user, config);
+    return this.enqueue(async (): Promise<PushRegistrationResult> => {
+      const checkpoint: PushCheckpoint = {};
+      let committed: boolean = false;
+      try {
+        this.checkOperation(context, operation);
+        const permission: PushNotificationPermissionResult = requestPermission
+          ? await this.permissionService.ensureEnabled(context) : await this.permissionService.checkEnabled();
+        this.checkOperation(context, operation);
+        if (!permission.enabled) { return { success: false, message: permission.message }; }
+        if (!await this.retryRecords(context, operation.source)) {
+          return { success: false, message: '原推送订阅尚未清理，请联网后重试关闭' };
+        }
+        this.checkOperation(context, operation);
+        const stored: StoredPushSubscription = PushSubscriptionStore.get(context, operation.source.user.userId, operation.source.siteHost);
+        const known: PushCleanupRecord | undefined = this.findRecord(context, operation.source, stored.endpoint);
+        if (PushSubscriptionStore.toRegistration(stored) && !known) {
+          return { success: false, message: '旧版订阅缺少中继来源，请先核对原中继并清理，未发送旧凭据' };
+        }
+        const guard: PushRegistrationGuard = {
+          check: (): void => this.checkOperation(context, operation),
+          registered: async (registration: PushRelayRegistration): Promise<void> => {
+            const reusedActive: boolean = known?.active === true && this.sameCredentials(known.registration, registration);
+            checkpoint.record = { source: operation.source, registration: registration, active: reusedActive };
+            await PushCleanupStore.remember(context, operation.source, registration, reusedActive);
+          }
+        };
+        const result: PushRegistrationResult = await this.serviceRef(context, config,
+          (): void => this.checkOperation(context, operation), guard, operation.source.siteHost)
+          .enable(operation.source.user, known?.registration.subId);
+        if (!result.success) {
+          if (checkpoint.record && !this.canRetainActive(context, operation, checkpoint.record)) {
+            await this.compensate(context, checkpoint.record);
+          }
+          return result;
+        }
+        this.checkOperation(context, operation);
+        const record: PushCleanupRecord | undefined = checkpoint.record;
+        if (!record) { throw new Error('推送登记未取得确认'); }
+        await PushSubscriptionStore.saveEnabled(context, operation.source.user.userId, record.registration, operation.source.siteHost);
+        committed = true;
+        this.checkOperation(context, operation);
+        await PushCleanupStore.remember(context, operation.source, record.registration, true);
+        this.checkOperation(context, operation);
+        return result;
+      } catch (error) {
+        const retainActive: boolean = checkpoint.record !== undefined && this.canRetainActive(context, operation, checkpoint.record);
+        if (checkpoint.record && !retainActive) { await this.compensate(context, checkpoint.record); }
+        if (committed && !retainActive) {
+          try { await PushSubscriptionStore.saveDisabled(context, operation.source.user.userId, operation.source.siteHost); } catch (_) {}
+        }
+        return { success: false, message: (error as Error).message || '推送操作失败，请重试' };
+      }
+    });
   }
 
   async disable(): Promise<PushRegistrationResult> {
-    const context: common.UIAbilityContext | undefined = this.getContext();
-    const user: User | undefined = this.getUser();
-    if (!context || user === undefined || user.id <= 0 || user.username.length === 0) {
-      return { success: false, message: '请先登录论坛账号' };
-    }
-
-    const stored: StoredPushSubscription = PushSubscriptionStore.get(context, user.id);
-    const registration: PushRelayRegistration | undefined = PushSubscriptionStore.toRegistration(stored);
-    if (registration === undefined) {
-      PushSubscriptionStore.saveDisabled(context, user.id);
-      return { success: true, message: '推送订阅已关闭' };
-    }
-    const relayUser: PushRelayUser = {
-      userId: user.id,
-      username: user.username
-    };
-    const result: PushRegistrationResult = await this.serviceRef(context).disable(registration, relayUser);
-    if (result.success) {
-      PushSubscriptionStore.saveDisabled(context, user.id);
-    }
-    return result;
+    return this.beginDisable(false);
   }
 
-  // 推送保活/自愈:订阅不是"开一次永久有效"——中继连续投递失败超 1 天会被 Discourse 删掉
-  // (MAX_ERRORS),设备 token 也会因重装/恢复出厂/系统刷新而轮换,两种情况都会让推送静默失效。
-  // 故在登录态落定与 token 轮换时,对"用户开过推送"的账号静默重跑一遍订阅登记。
-  // 这套动作本就幂等:中继按 (deviceToken, user) 复用同一 subId,linux.do 同 endpoint 重复
-  // subscribe 也不会重复建,所以代价很小。
-  // 全程静默:这是后台自愈而非用户发起的操作,失败不弹 toast、不翻设置页开关。
+  async disableForLogout(): Promise<void> {
+    const result: PushRegistrationResult = await this.beginDisable(true);
+    if (!result.success) { Log.i(`${LOG_TAG} logout cleanup pending; retry record retained`); }
+  }
+
+  private beginDisable(logout: boolean): Promise<PushRegistrationResult> {
+    this.operationEpoch++;
+    const context: common.UIAbilityContext | undefined = this.getContext();
+    const user: User | undefined = this.getUser();
+    if (!context || !user || user.id <= 0 || !user.username) {
+      return Promise.resolve<PushRegistrationResult>({ success: false, message: '请先登录论坛账号' });
+    }
+    const operation: PushOperation = this.capture(user, resolvePushRelayConfig(context));
+    return this.enqueue(async (): Promise<PushRegistrationResult> => {
+      try {
+        await this.persistEmergency(context);
+        const stored: StoredPushSubscription = PushSubscriptionStore.get(context, operation.source.user.userId, operation.source.siteHost);
+        const records: PushCleanupRecord[] = PushCleanupStore.list(context).filter((record: PushCleanupRecord) =>
+          record.source.user.userId === operation.source.user.userId && record.source.siteHost === operation.source.siteHost);
+        if (PushSubscriptionStore.toRegistration(stored) && !records.some((record: PushCleanupRecord) =>
+          record.registration.endpoint === stored.endpoint)) {
+          return { success: false, message: '旧版订阅缺少中继来源，已保留记录，请核对原中继后清理' };
+        }
+        // 先保存关闭意向；只有 journal 已知来源的登记才允许清除旧 Store 凭据。
+        for (const record of records) {
+          await PushCleanupStore.remember(context, record.source, record.registration);
+        }
+        await PushSubscriptionStore.saveDisabled(context, operation.source.user.userId, operation.source.siteHost);
+        let complete: boolean = true;
+        for (const record of records) {
+          if (!await this.cleanRecord(context, record, logout ? 'logout' : 'normal', operation)) { complete = false; }
+        }
+        return { success: complete, message: complete ? '推送订阅已关闭' : '关闭待完成，已保留原中继记录，联网后重试' };
+      } catch (error) {
+        return { success: false, message: (error as Error).message || '关闭未完成，已保留清理记录' };
+      }
+    });
+  }
+
+  /** 冷启动／前台包括游客都可重试，只访问原中继，不携带当前论坛 Cookie。 */
+  async retryPendingCleanup(): Promise<void> {
+    const context: common.UIAbilityContext | undefined = this.getContext();
+    if (!context) { return; }
+    await this.enqueue(async (): Promise<void> => {
+      try { await this.retryRecords(context); } catch (_) { Log.i(`${LOG_TAG} cleanup retry pending`); }
+    });
+  }
+
+  private async retryRecords(context: common.Context, desired?: PushRegistrationSource): Promise<boolean> {
+    try { await this.persistEmergency(context); } catch (_) { return false; }
+    let complete: boolean = true;
+    const user: User | undefined = this.getUser();
+    const config: PushRelayConfig = desired?.config ?? resolvePushRelayConfig(context);
+    for (const record of PushCleanupStore.list(context)) {
+      const stored: StoredPushSubscription = PushSubscriptionStore.get(context, record.source.user.userId, record.source.siteHost);
+      const sameOwner: boolean = user !== undefined && user.id === record.source.user.userId &&
+        user.username === record.source.user.username && record.source.siteHost === AppConstants.HOST;
+      const sameRelay: boolean = config.baseUrl === record.source.config.baseUrl && config.apiKey === record.source.config.apiKey;
+      if (record.active && sameOwner && sameRelay && stored.desiredEnabled) { continue; }
+      if (!await this.cleanRecord(context, record)) { complete = false; }
+    }
+    return complete;
+  }
+
+  private async persistEmergency(context: common.Context): Promise<void> {
+    const emergency: PushCleanupRecord[] = this.emergencyCleanup.slice();
+    for (const record of emergency) {
+      await PushCleanupStore.remember(context, record.source, record.registration);
+    }
+    this.emergencyCleanup = [];
+  }
+
+  private async cleanRecord(context: common.Context, record: PushCleanupRecord, mode: string = 'relay',
+    operation?: PushOperation): Promise<boolean> {
+    try {
+      await PushCleanupStore.remember(context, record.source, record.registration);
+      const stored: StoredPushSubscription = PushSubscriptionStore.get(context, record.source.user.userId, record.source.siteHost);
+      if (stored.endpoint === record.registration.endpoint) {
+        await PushSubscriptionStore.saveDisabled(context, record.source.user.userId, record.source.siteHost);
+      }
+      const relay: HttpPushRelayClient = this.relayFor(record.source);
+      if (mode === 'relay') { await relay.disable(record.registration, record.source.user); }
+      else {
+        const service: PushSubscriptionService = new PushSubscriptionService(this.getBridge(), new HarmonyPushTokenProvider(), relay);
+        const canUnsubscribe: () => boolean = (): boolean => operation !== undefined && this.identityCurrent(operation);
+        const result: PushRegistrationResult = mode === 'logout'
+          ? await service.disableForLogout(record.registration, record.source.user, canUnsubscribe)
+          : await service.disable(record.registration, record.source.user, canUnsubscribe);
+        if (!result.success) { return false; }
+      }
+      await PushCleanupStore.remove(context, record);
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  private async compensate(context: common.Context, record: PushCleanupRecord): Promise<void> {
+    if (await this.cleanRecord(context, record)) { return; }
+    // checkpoint 自身落盘失败时仍立即补偿；再次失败则留进程内重试，明确不报开启／关闭成功。
+    try {
+      await this.relayFor(record.source).disable(record.registration, record.source.user);
+      try { await PushCleanupStore.remove(context, record); } catch (_) {}
+    } catch (_) {
+      if (!this.emergencyCleanup.some((entry: PushCleanupRecord) => PushCleanupStore.sameRegistration(entry, record))) {
+        this.emergencyCleanup.push(record);
+      }
+    }
+  }
+
   async reconcile(force: boolean): Promise<void> {
     const context: common.UIAbilityContext | undefined = this.getContext();
     const user: User | undefined = this.getUser();
-    if (!context || user === undefined || user.id <= 0 || user.username.length === 0) {
-      return;
-    }
-    if (this.reconcileInFlight) {
-      return;
-    }
-
-    // 账号键必须带站点:Discourse 的 userId 是站内自增,跨站必撞(与订阅记录分键同一个理由)。
-    // 只用 userId 的话,两个站上你的 id 恰好相同时,切站后会被当成「本账号本次启动已自愈过」
-    // 而跳过新站的自愈。
+    if (!context || !user || user.id <= 0 || !user.username || this.reconcileInFlight) { return; }
     const accountKey: string = SiteScope.key(`${user.id}`);
-    if (accountKey !== this.reconcileAccountKey) {
-      // 换号(或本次启动首次落定):重置重试预算。
-      this.reconcileAttempts = 0;
-    } else if (!force && this.reconcileAttempts >= PUSH_RECONCILE_MAX_ATTEMPTS) {
-      // 同一账号已连续失败到上限:停手,等下次启动或 token 轮换再说,免得每轮会话轮询都打网络。
-      return;
-    }
-
-    // 只兑现用户自己开过的推送,绝不擅自替用户开启。
-    const stored: StoredPushSubscription = PushSubscriptionStore.get(context, user.id);
-    if (!stored.desiredEnabled) {
-      this.reconcileAccountKey = accountKey;
-      return;
-    }
-    if (!force && accountKey === this.reconcileAccountKey && this.reconcileAttempts === 0) {
-      // 本账号本次启动已自愈成功过,无须重复。
-      return;
-    }
-
+    if (accountKey !== this.reconcileAccountKey) { this.reconcileAttempts = 0; }
+    else if (!force && this.reconcileAttempts >= PUSH_RECONCILE_MAX_ATTEMPTS) { return; }
+    if (!PushSubscriptionStore.get(context, user.id).desiredEnabled) { this.reconcileAccountKey = accountKey; return; }
+    if (!force && accountKey === this.reconcileAccountKey && this.reconcileAttempts === 0) { return; }
     this.reconcileInFlight = true;
     this.reconcileAccountKey = accountKey;
-    // 调用方是即发即忘(不 await),异常不能逃逸成未处理拒绝;失败一律按"本次自愈没成"记账。
+    const generation: number = this.reconcileGeneration;
     try {
       const result: PushRegistrationResult = await this.ensure(false);
-      if (result.success) {
-        this.reconcileAttempts = 0;
-        Log.i(`${LOG_TAG} push reconcile ok userId=${user.id} force=${force}`);
-        return;
-      }
-      this.reconcileAttempts++;
-      Log.i(`${LOG_TAG} push reconcile failed userId=${user.id} attempts=${this.reconcileAttempts} message=${result.message}`);
-    } catch (err) {
-      this.reconcileAttempts++;
-      Log.i(`${LOG_TAG} push reconcile exception userId=${user.id} attempts=${this.reconcileAttempts} error=${JSON.stringify(err)}`);
+      if (generation !== this.reconcileGeneration) { return; }
+      this.reconcileAttempts = result.success ? 0 : this.reconcileAttempts + 1;
+      Log.i(`${LOG_TAG} reconcile success=${result.success} attempts=${this.reconcileAttempts}`);
+    } catch (_) {
+      if (generation === this.reconcileGeneration) { this.reconcileAttempts++; }
     } finally {
-      this.reconcileInFlight = false;
+      if (generation === this.reconcileGeneration) { this.reconcileInFlight = false; }
     }
   }
 
-  // 服务依赖惰性构造:this.getBridge() 是父注入的 prop,字段初始化器里取到的是空壳,须调用时再读。
-  // 每次操作固定一份中继配置，不跨 await 悄悄换服务器；真正外发时还会核对其仍获准使用。
-  serviceRef(context: common.Context, config: PushRelayConfig = resolvePushRelayConfig(context)): PushSubscriptionService {
-    return new PushSubscriptionService(
-      this.getBridge(),
-      new HarmonyPushTokenProvider(),
-      new ConsentCheckedRelayClient(new HttpPushRelayClient(config.baseUrl, config.apiKey), () => {
+  serviceRef(context: common.Context, config: PushRelayConfig = resolvePushRelayConfig(context),
+    check?: () => void, guard?: PushRegistrationGuard, siteHost: string = AppConstants.HOST): PushSubscriptionService {
+    return new PushSubscriptionService(this.getBridge(), new HarmonyPushTokenProvider(),
+      new ConsentCheckedRelayClient(new HttpPushRelayClient(config.baseUrl, config.apiKey, siteHost), (): void => {
         const accessError: string = this.relayAccessError(context, config);
-        if (accessError.length > 0) {
-          throw new Error(accessError);
-        }
-      })
-    );
-  }
-
-  private relayAccessError(context: common.Context, expected: PushRelayConfig): string {
-    if (needsRelayConsent(context)) {
-      return '请先在设置中阅读并同意推送中继说明';
-    }
-    const current: PushRelayConfig = resolvePushRelayConfig(context);
-    if (current.baseUrl !== expected.baseUrl || current.apiKey !== expected.apiKey) {
-      return '推送中继配置已变更，请重试';
-    }
-    return '';
-  }
-
-  // 登出前清理系统推送。必须在 AuthService.logout 之前跑完:linux.do 退订要带登录 cookie,
-  // 登出后就退不掉了,那条订阅会连同中继里的 deviceToken 一起留存——本机继续收到该账号的
-  // 私信/回复推送(换号后亦然,属跨账号泄露),而设置页此时因未登录连开关都点不动。
-  // 失败不阻断登出:中继解绑成功即可,之后中继返回 410,Discourse 自行删除订阅。
-  async disableForLogout(): Promise<void> {
-    const context: common.UIAbilityContext | undefined = this.getContext();
-    const user: User | undefined = this.getUser();
-    if (!context || user === undefined || user.id <= 0) {
-      return;
-    }
-
-    const stored: StoredPushSubscription = PushSubscriptionStore.get(context, user.id);
-    const registration: PushRelayRegistration | undefined = PushSubscriptionStore.toRegistration(stored);
-    if (registration === undefined) {
-      // 没有有效订阅:仅把本地开关落回关闭,避免重新登录后误显示"已开启"。
-      if (stored.desiredEnabled) {
-        PushSubscriptionStore.saveDisabled(context, user.id);
-      }
-      return;
-    }
-
-    Log.i(`${LOG_TAG} logout push cleanup start userId=${user.id} subId=${stored.subId}`);
-    await this.serviceRef(context).disableForLogout(registration, {
-      userId: user.id,
-      username: user.username
-    });
-    // 无论两侧结果如何都清本地:登出后已无登录态可重试,留着只会让 UI 显示错误的"已开启"。
-    PushSubscriptionStore.saveDisabled(context, user.id);
-    Log.i(`${LOG_TAG} logout push cleanup done userId=${user.id}`);
+        if (accessError) { throw new Error(accessError); }
+        if (check) { check(); }
+      }), guard);
   }
 
   async sendTest(): Promise<PushStatusResult> {
     const context: common.UIAbilityContext | undefined = this.getContext();
     const user: User | undefined = this.getUser();
-    if (!context || user === undefined || user.id <= 0 || user.username.length === 0) {
-      return { enabled: false, message: '请先登录论坛账号' };
-    }
-
-    const config: PushRelayConfig = resolvePushRelayConfig(context);
-    const ensureResult: PushRegistrationResult = await this.ensure(false);
-    if (!ensureResult.success) {
-      return {
-        enabled: false,
-        message: ensureResult.message
-      };
-    }
-    const accessError: string = this.relayAccessError(context, config);
-    if (accessError.length > 0) {
-      return { enabled: false, message: accessError };
-    }
-
-    const stored: StoredPushSubscription = PushSubscriptionStore.get(context, user.id);
-    const registration: PushRelayRegistration | undefined = PushSubscriptionStore.toRegistration(stored);
-    if (registration === undefined || (registration.subId ?? '').length === 0) {
-      return { enabled: false, message: '推送订阅参数无效' };
-    }
-
-    const relayUser: PushRelayUser = {
-      userId: user.id,
-      username: user.username
-    };
-    return this.serviceRef(context, config).sendTest(registration, relayUser);
+    if (!context || !user || user.id <= 0 || !user.username) { return { enabled: false, message: '请先登录论坛账号' }; }
+    const operation: PushOperation = this.capture(user, resolvePushRelayConfig(context));
+    const result: PushRegistrationResult = await this.ensure(false);
+    if (!result.success) { return { enabled: false, message: result.message }; }
+    return this.enqueue(async (): Promise<PushStatusResult> => {
+      try {
+        this.checkOperation(context, operation);
+        const stored: StoredPushSubscription = PushSubscriptionStore.get(context, operation.source.user.userId, operation.source.siteHost);
+        const registration: PushRelayRegistration | undefined = PushSubscriptionStore.toRegistration(stored);
+        if (!stored.desiredEnabled || !registration) { return { enabled: false, message: '推送订阅已关闭' }; }
+        return await this.serviceRef(context, operation.source.config,
+          (): void => this.checkOperation(context, operation), undefined, operation.source.siteHost)
+          .sendTest(registration, operation.source.user);
+      } catch (error) {
+        return { enabled: false, message: (error as Error).message || '测试推送已取消' };
+      }
+    });
   }
 
-  // 登出/换号时清掉自愈基准,让下一个账号登录时重新兑现自己的订阅
-  // (否则新账号会被上一个账号的 accountKey 挡住,首次登录不自愈)。
   resetReconcileState(): void {
+    this.operationEpoch++;
+    this.reconcileGeneration++;
+    this.reconcileInFlight = false;
     this.reconcileAccountKey = '';
     this.reconcileAttempts = 0;
+  }
+
+  private capture(user: User, config: PushRelayConfig): PushOperation {
+    return { epoch: this.operationEpoch, siteEpoch: CurrentSite.epoch, sessionVersion: SessionEventBus.getCurrentVersion(),
+      source: { config: { baseUrl: config.baseUrl, apiKey: config.apiKey }, siteHost: AppConstants.HOST,
+        user: { userId: user.id, username: user.username } } };
+  }
+
+  private identityCurrent(operation: PushOperation): boolean {
+    const user: User | undefined = this.getUser();
+    return operation.epoch === this.operationEpoch && CurrentSite.isCurrentEpoch(operation.siteEpoch) &&
+      operation.sessionVersion === SessionEventBus.getCurrentVersion() && operation.source.siteHost === AppConstants.HOST &&
+      user !== undefined && user.id === operation.source.user.userId && user.username === operation.source.user.username;
+  }
+
+  private checkOperation(context: common.Context, operation: PushOperation): void {
+    const error: string = this.relayAccessError(context, operation.source.config);
+    if (error) { throw new Error(error); }
+    if (!this.identityCurrent(operation)) { throw new Error('账号或推送操作已变更，旧操作已取消'); }
+  }
+
+  private relayAccessError(context: common.Context, expected: PushRelayConfig): string {
+    if (needsRelayConsent(context)) { return '请先在设置中阅读并同意推送中继说明'; }
+    const current: PushRelayConfig = resolvePushRelayConfig(context);
+    return current.baseUrl === expected.baseUrl && current.apiKey === expected.apiKey ? '' : '推送中继配置已变更，请重试';
+  }
+
+  private findRecord(context: common.Context, source: PushRegistrationSource, endpoint: string): PushCleanupRecord | undefined {
+    return PushCleanupStore.list(context).find((record: PushCleanupRecord) => record.source.user.userId === source.user.userId &&
+      record.source.siteHost === source.siteHost && record.source.config.baseUrl === source.config.baseUrl &&
+      record.registration.endpoint === endpoint);
+  }
+
+  private relayFor(source: PushRegistrationSource): HttpPushRelayClient {
+    return new HttpPushRelayClient(source.config.baseUrl, source.config.apiKey, source.siteHost);
+  }
+
+  private sameCredentials(left: PushRelayRegistration, right: PushRelayRegistration): boolean {
+    return left.endpoint === right.endpoint && left.subId === right.subId &&
+      left.p256dh === right.p256dh && left.auth === right.auth;
+  }
+
+  private canRetainActive(context: common.Context, operation: PushOperation, record: PushCleanupRecord): boolean {
+    if (!record.active) { return false; }
+    try {
+      this.checkOperation(context, operation);
+      return PushSubscriptionStore.get(context, operation.source.user.userId, operation.source.siteHost).desiredEnabled;
+    } catch (_) { return false; }
+  }
+
+  private enqueue<T>(operation: () => Promise<T>): Promise<T> {
+    const result: Promise<T> = this.queue.then(operation);
+    this.queue = result.then(() => {}, () => {});
+    return result;
   }
 }

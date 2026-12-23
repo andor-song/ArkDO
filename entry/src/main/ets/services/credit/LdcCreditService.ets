@@ -59,8 +59,19 @@ export class LdcCreditService {
 
   async getDailyStats(days: number): Promise<NetworkResult<LdcDailyStat[]>> {
     const safeDays: number = days > 0 ? Math.floor(days) : 7;
-    const result: NetworkResult<string> = await this.bridge.getJsonWithHeaders(
-      `${DAILY_STATS_PATH}?days=${safeDays}`, CREDIT_HEADERS, LinuxDoConstants.CREDIT_HOME_URL);
+    let result: NetworkResult<string>;
+    try {
+      result = await this.bridge.getJsonWithHeaders(
+        `${DAILY_STATS_PATH}?days=${safeDays}`, CREDIT_HEADERS, LinuxDoConstants.CREDIT_HOME_URL,
+        { notifyChallenge: false });
+    } catch (_) {
+      // 宿主销毁等拒绝也必须结束统计加载；不把副站验证发往主站恢复流程。
+      return {
+        success: false, statusCode: 0, challengeState: ChallengeState.NONE,
+        error: { code: NetworkErrorCode.NETWORK_FAILURE, message: 'LDC 统计请求失败，请重试。',
+          requiresChallenge: false, failureKind: NetworkFailureKind.TRANSPORT }
+      };
+    }
     if (!result.success || result.data === undefined) {
       Log.i(`${LOG_TAG} daily stats failed status=${result.statusCode} challenge=${result.challengeState}`);
       return LdcCreditService.failureOf(result);

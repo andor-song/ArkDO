@@ -401,6 +401,8 @@ export struct RootTabPage {
     if (this.currentUser === undefined) {
       this.currentUser = this.loadIdentitySnapshot();
     }
+    // 游客也需重试上次离线退出留下的清理，只向原登记中继发请求，不借用论坛 Cookie。
+    this.pushCoordinator.retryPendingCleanup();
     this.updateSessionWatchdog();
     // 快捷入口的冷启动认领:@Watch 不会为**初值**触发,而 EntryAbility.onCreate 早已把令牌写进
     // AppStorage,所以这里必须主动认领一次(否则"从图标点发帖进 App"什么也不会发生)。
@@ -938,14 +940,16 @@ export struct RootTabPage {
         ProfileEditPage({
           bridge: this.bridge,
           username: (param as ProfileEditRouteParam).username,
+          isRouteActive: () => this.isTopRouteParam(param),
           onBack: () => {
-            this.popNavigation();
+            this.popOwnedRoute(param);
           },
           onSaved: () => {
             // 更新缓存里已由 ProfileEditPage 写好的 detail;名字改动根页面重查会话,
             // @Prop 会推到 ProfilePage(压在下层)即时刷新,别处读 currentUser 也拿到新名。
-            this.navPathStack.pop();
-            this.bumpSessionForProfileEdit();
+            if (this.popOwnedRoute(param)) {
+              this.bumpSessionForProfileEdit();
+            }
           }
         })
       }
@@ -1134,8 +1138,9 @@ export struct RootTabPage {
         PrivateMessageComposePage({
           bridge: this.bridge,
           initialRecipient: (param as PmComposeRouteParam).recipient,
+          isRouteActive: () => this.isTopRouteParam(param),
           onBack: () => {
-            this.popNavigation();
+            this.popOwnedRoute(param);
           }
         })
       }
@@ -1215,9 +1220,10 @@ export struct RootTabPage {
           onOpenTopic: (topicId: number, title: string) => {
             this.openTopicDetailById(topicId, undefined, title, undefined, false);
           },
-          onOpenTopicWithDraft: (topicId: number, title: string, draftReply: string, draftKey: string, sequence: number) => {
+          onOpenTopicWithDraft: (topicId: number, title: string, draftReply: string, draftKey: string,
+            sequence: number, replyToPostNumber?: number) => {
             this.navPathStack.pushPath(new NavPathInfo(AppRouteName.TOPIC_DETAIL,
-              buildTopicDetailDraftRouteParam(topicId, title, draftReply, draftKey, sequence)));
+              buildTopicDetailDraftRouteParam(topicId, title, draftReply, draftKey, sequence, replyToPostNumber)));
           },
           onOpenTopicWithEditDraft: (topicId: number, title: string, draftReply: string, draftKey: string,
             sequence: number, postId: number, originalText: string) => {
@@ -1769,6 +1775,21 @@ export struct RootTabPage {
   // 当前登录者(用于聊天页渲染「自己/对方」气泡)。未登录时回 undefined(聊天页按匿名处理)。
   private chatCurrentUser(): User | undefined {
     return this.currentUser ?? undefined;
+  }
+
+  // 每次 push 都由参数工厂创建新对象；仅发起实例仍在栈顶时才允许异步完成关闭。
+  // 不用路由名/用户名判等，否则系统返回后新建的同名页面仍会被旧回包弹走。
+  private isTopRouteParam(param: Object | undefined): boolean {
+    const size: number = this.navPathStack.size();
+    return param !== undefined && size > 0 && this.navPathStack.getParamByIndex(size - 1) === param;
+  }
+
+  private popOwnedRoute(param: Object | undefined): boolean {
+    if (!this.isTopRouteParam(param)) {
+      return false;
+    }
+    this.navPathStack.pop();
+    return true;
   }
 
   private popNavigation(): void {
@@ -2365,6 +2386,8 @@ export struct RootTabPage {
     AppStorage.setOrCreate(PROFILE_DRAFT_COUNT_KEY, 0);
     NotificationEventBus.publish({ unread: 0, highPriority: 0 });
     this.pushCoordinator.resetReconcileState();
+    // 冷启动快照可能仍持有旧账号 active 登记；确认匿名后立即按原来源清理，不能等下一次前台。
+    this.pushCoordinator.retryPendingCleanup();
     if (tokenDeclaredDead) {
       await this.handleDeadToken(requestId);
       if (requestId !== this.sessionCheckSequence || !CurrentSite.isCurrentEpoch(epoch)) {
@@ -2418,6 +2441,7 @@ export struct RootTabPage {
     }
     if (verdict === 'logged-in' && probe !== undefined && probe.user !== undefined) {
       const user: User = probe.user;
+      const identityChanged: boolean = this.currentUser?.id !== user.id || this.currentUser?.username !== user.username;
       this.anonymousStrikes = 0;
       this.lastSessionCheckFailed = false;
       this.hasSelfHealedNetwork = false;
@@ -2439,6 +2463,9 @@ export struct RootTabPage {
         highPriority: user.unreadHighPriorityNotifications !== undefined ? user.unreadHighPriorityNotifications : 0
       });
       this.startNotificationPolling();
+      if (identityChanged) { this.pushCoordinator.resetReconcileState(); }
+      // 先入队清旧，再协调新账号；即使新账号未开启推送，也必须清掉旧账号的中继绑定。
+      this.pushCoordinator.retryPendingCleanup();
       this.pushCoordinator.reconcile(false);
       WebSessionManager.saveCookies('sessionCheck');
       this.startQueuedSessionCheckIfNeeded();
@@ -2546,6 +2573,7 @@ export struct RootTabPage {
       }
       return;
     }
+    this.pushCoordinator.retryPendingCleanup();
     if (this.lastSessionCheckFailed || (this.currentUser === undefined && LoginGate.isLoggedIn())) {
       Log.i(`${LOG_TAG} foreground session recheck`);
       this.checkCurrentUser();
@@ -2571,7 +2599,7 @@ export struct RootTabPage {
   }
 
   // 只升不降的会话复查:只有拿到 logged-in 才写状态;其它结果一律什么都不做
-  // (不写 LoginGate=false、不 stop 轮询、不 reset 推送 —— 那些只属于 checkCurrentUser)。
+  // (不写 LoginGate=false、不 stop 轮询)。确认新身份时仍须失效旧推送并清理原来源。
   private async applySessionUpgradeOnly(): Promise<void> {
     // 正在进行的权威检查优先,切网复查不能抢写同一份身份。
     if (this.isCheckingSession) {
@@ -2607,6 +2635,7 @@ export struct RootTabPage {
     if (user === undefined) {
       return;
     }
+    const identityChanged: boolean = this.currentUser?.id !== user.id || this.currentUser?.username !== user.username;
     // 接受新的已确认会话就是一次代次推进,同时使尚在密钥库等待中的旧拒签清理失效。
     this.sessionCheckSequence++;
     Log.i(`${LOG_TAG} network session recheck upgraded to logged-in username=${user.username}`);
@@ -2625,6 +2654,9 @@ export struct RootTabPage {
       highPriority: user.unreadHighPriorityNotifications !== undefined ? user.unreadHighPriorityNotifications : 0
     });
     this.startNotificationPolling();
+    if (identityChanged) { this.pushCoordinator.resetReconcileState(); }
+    this.pushCoordinator.retryPendingCleanup();
+    this.pushCoordinator.reconcile(false);
     WebSessionManager.saveCookies('networkRecheck');
     this.persistAuthCookies();
     this.updateSessionWatchdog();

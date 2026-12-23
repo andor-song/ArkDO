@@ -17,6 +17,8 @@ export interface Draft {
   createdAt: string;
   // 回帖草稿:所回主题 id(点击直接进该主题)。
   topicId?: number;
+  // 定向回帖草稿的目标楼号；与进入详情时的阅读定位锚无关。
+  replyToPostNumber?: number;
   // 私信草稿:收件人用户名(来自 data.to 数组第一个)。暂无多人私信,取第一人即可。
   recipientUsername?: string;
   // 新主题草稿续写用:分类 id、标签、正文原文。

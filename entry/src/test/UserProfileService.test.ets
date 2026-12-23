@@ -365,10 +365,10 @@ export default function userProfileServiceTest() {
       expect(result.data).assertTrue();
     });
 
-    it('parsesEditableFieldsFromUserProfile', 0, async () => {
+    it('parsesEditableFieldsFromTopLevelUser', 0, async () => {
       const payload: string = '{"user":{"id":7,"username":"linuxdo_user","name":"Linux.do User",' +
         '"title":"活跃用户","website":"https://linux.do",' +
-        '"user_profile":{"bio_raw":"Hello **world**","location":"Shanghai","website":null}}}';
+        '"bio_raw":"Hello **world**","location":"Shanghai"}}';
       const bridge: FakeBridge = new FakeBridge(okResponse(payload));
       const service: UserProfileService = new UserProfileService(bridge);
 
@@ -400,7 +400,7 @@ export default function userProfileServiceTest() {
     });
 
     it('updateProfilePutsFormToUserEndpoint', 0, async () => {
-      const bridge: FakeBridge = new FakeBridge(okResponse('{"user":{"id":7,"username":"linuxdo_user"}}'));
+      const bridge: FakeBridge = new FakeBridge(okResponse('{"success":"OK","user":{"id":7,"username":"linuxdo_user"}}'));
       const service: UserProfileService = new UserProfileService(bridge);
       const fields: ProfileEditableData = {
         name: '新名字',
@@ -416,40 +416,26 @@ export default function userProfileServiceTest() {
       expect(bridge.requestedPath).assertEqual('/u/linuxdo_user.json');
       expect(bridge.requestedMethod).assertEqual('PUT_FORM');
       expect(bridge.requestedBody).assertEqual(
-        'user[name]=%E6%96%B0%E5%90%8D%E5%AD%97&user[title]=%E6%96%B0%E5%A4%B4%E8%A1%94&' +
-        'user[website]=https%3A%2F%2Fexample.com&user[location]=%E5%8C%97%E4%BA%AC&' +
-        'user[bio_raw]=%E6%96%B0%E7%9A%84%E7%AE%80%E4%BB%8B');
+        'name=%E6%96%B0%E5%90%8D%E5%AD%97&title=%E6%96%B0%E5%A4%B4%E8%A1%94&' +
+        'website=https%3A%2F%2Fexample.com&location=%E5%8C%97%E4%BA%AC&' +
+        'bio_raw=%E6%96%B0%E7%9A%84%E7%AE%80%E4%BB%8B');
       expect(result.success).assertTrue();
       expect(result.data).assertTrue();
     });
 
-    // 上传头像是两步:先传图拿 upload id,再在保存资料时带 user[uploaded_avatar_id]。
-    // id <= 0 视为未换头像,不追加该字段(保持旧头像)。
-    it('updateProfileAppendsUploadedAvatarIdWhenProvided', 0, async () => {
-      const bridge: FakeBridge = new FakeBridge(okResponse('{"user":{"id":7,"username":"linuxdo_user"}}'));
+    // 上传图片后使用独立 pick_avatar 接口，不能把 upload id 混进资料 form。
+    it('picksUploadedAvatarWithDedicatedEndpoint', 0, async () => {
+      const bridge: FakeBridge = new FakeBridge(okResponse('{"success":"OK"}'));
       const service: UserProfileService = new UserProfileService(bridge);
-      const fields: ProfileEditableData = {
-        name: '新名字',
-        title: '',
-        website: '',
-        location: '',
-        bioRaw: '',
-        username: 'linuxdo_user'
-      };
-
-      const result = await service.updateProfile('linuxdo_user', fields, 12345);
-
-      expect(bridge.requestedPath).assertEqual('/u/linuxdo_user.json');
+      const result = await service.pickUploadedAvatar('linuxdo_user', 12345);
+      expect(bridge.requestedPath).assertEqual('/u/linuxdo_user/preferences/avatar/pick.json');
       expect(bridge.requestedMethod).assertEqual('PUT_FORM');
-      // 既有字段保持,末尾追加 user[uploaded_avatar_id]=12345
-      expect(bridge.requestedBody).assertEqual(
-        'user[name]=%E6%96%B0%E5%90%8D%E5%AD%97&user[title]=&user[website]=&' +
-        'user[location]=&user[bio_raw]=&user[uploaded_avatar_id]=12345');
+      expect(bridge.requestedBody).assertEqual('type=uploaded&upload_id=12345');
       expect(result.success).assertTrue();
     });
 
     it('updateProfileOmitsAvatarIdWhenNotGiven', 0, async () => {
-      const bridge: FakeBridge = new FakeBridge(okResponse('{"user":{"id":7,"username":"linuxdo_user"}}'));
+      const bridge: FakeBridge = new FakeBridge(okResponse('{"success":"OK","user":{"id":7,"username":"linuxdo_user"}}'));
       const service: UserProfileService = new UserProfileService(bridge);
       const fields: ProfileEditableData = {
         name: '仅改名',
@@ -470,7 +456,7 @@ export default function userProfileServiceTest() {
     it('parsesAvatarTemplateIntoEditableData', 0, async () => {
       const payload: string = '{"user":{"id":7,"username":"linuxdo_user","name":"Linux.do User",' +
         '"avatar_template":"/user_avatar/linux.do/linuxdo_user/{size}/7_2.png",' +
-        '"user_profile":{"bio_raw":"Hello"}}}';
+        '"bio_raw":"Hello"}}';
       const bridge: FakeBridge = new FakeBridge(okResponse(payload));
       const service: UserProfileService = new UserProfileService(bridge);
 

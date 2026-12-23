@@ -56,6 +56,7 @@ export struct PushSettingsPage {
   @State private testCooldownLeft: number = 0;
   private testCooldownTimer: number = -1;
   private pushRefreshSequence: number = 0;
+  private pageActive: boolean = false;
   // 上次已据以刷新过推送状态的账号身份(未登录为空串)。见 onPushAccountChanged 的去重说明。
   private lastPushAccountKey: string = '';
   private scroller: Scroller = new Scroller();
@@ -89,6 +90,7 @@ export struct PushSettingsPage {
   });
 
   aboutToAppear(): void {
+    this.pageActive = true;
     // 与 onPushAccountChanged 共用去重基准:这里先记下挂载时的身份,避免 @Prop 首次同步
     // (对象换实例但账号没变)时白刷第二次。
     this.lastPushAccountKey = this.isLoggedIn ? `${this.currentUser.id}` : '';
@@ -98,6 +100,8 @@ export struct PushSettingsPage {
 
   // 页面销毁时停掉冷却计时器,否则它会一直跑到 0 并持续触发已卸载组件的 @State 更新。
   aboutToDisappear(): void {
+    this.pageActive = false;
+    this.pushRefreshSequence++;
     this.stopTestCooldown();
   }
 
@@ -350,6 +354,7 @@ export struct PushSettingsPage {
 
   // 同意告知:记住选择,然后继续把推送开起来(此时 needsRelayConsent 已为 false,不会再弹)。
   private acceptRelayConsent(): void {
+    if (!this.pageActive) return;
     saveRelayConsent(this.hostContext(), true);
     this.setPushEnabled(true);
   }
@@ -357,6 +362,7 @@ export struct PushSettingsPage {
   // 谢绝:开关回到关闭态。这里的赋值有实际作用——弹框弹出前已乐观置 true,不改回来
   // 开关会停在"已开启"的样子,与实际状态不符。
   private declineRelayConsent(): void {
+    if (!this.pageActive) return;
     this.pushEnabled = false;
     this.pushStatus = '未开启';
   }
@@ -366,18 +372,44 @@ export struct PushSettingsPage {
     this.relayDialog.open();
   }
 
-  private applyRelayBaseUrl(baseUrl: string): void {
+  private async applyRelayBaseUrl(baseUrl: string): Promise<void> {
+    if (!this.pageActive || this.pushRegistering || this.pushTesting) {
+      if (this.pageActive) this.showToast('请等待当前推送操作完成');
+      return;
+    }
     const context: common.Context = this.hostContext();
+    const sequence: number = ++this.pushRefreshSequence;
+    const userId: number = this.isLoggedIn ? this.currentUser.id : 0;
+    // 先清理原来源，成功后才保存新地址；本地开关为关也可能有在途登记或待清理记录。
+    if (userId > 0) {
+      this.pushRegistering = true;
+      let result: PushRegistrationResult;
+      try {
+        result = await this.onDisablePush();
+      } catch (_) {
+        result = { success: false, message: '原中继清理失败，请重试后再修改' };
+      }
+      if (!this.isPushOperationCurrent(sequence, userId)) return;
+      this.pushRegistering = false;
+      if (!result.success) {
+        this.pushStatus = result.message;
+        this.showToast(result.message);
+        return;
+      }
+      this.pushEnabled = false;
+      this.pushStatus = '未开启';
+    }
     if (!saveCustomBaseUrl(context, baseUrl)) {
       this.showToast('中继地址无效，需以 https:// 开头');
       return;
     }
     this.refreshRelaySummary();
     this.showToast(baseUrl.trim().length > 0 ? '已保存中继地址' : '已恢复为默认中继');
-    // 地址变了,已有订阅指向的是旧中继:提示用户重开推送以迁移到新地址。
-    if (this.pushEnabled) {
-      this.showToast('中继已变更，请关闭再重新开启推送');
-    }
+  }
+
+  private isPushOperationCurrent(sequence: number, userId: number): boolean {
+    return this.pageActive && sequence === this.pushRefreshSequence &&
+      (this.isLoggedIn ? this.currentUser.id : 0) === userId;
   }
 
   // 登录态/账号变化(会话校验落定、登出、换号):本页可能早在校验返回前就已构造,
@@ -391,12 +423,16 @@ export struct PushSettingsPage {
       return;
     }
     this.lastPushAccountKey = accountKey;
+    this.pushRefreshSequence++;
+    this.pushRegistering = false;
+    this.pushTesting = false;
+    this.stopTestCooldown();
     Log.i(`${LOG_TAG} push account changed loggedIn=${this.isLoggedIn} userId=${this.currentUser.id}`);
     this.refreshPushState();
   }
 
   private async setPushEnabled(isOn: boolean): Promise<void> {
-    if (this.pushRegistering) {
+    if (!this.pageActive || this.pushRegistering) {
       return;
     }
     // 乐观跟随用户拨动:失败/取消时再纠正回来。必须先赋值——否则 @State 的值没变化就
@@ -417,6 +453,10 @@ export struct PushSettingsPage {
     }
 
     this.pushRegistering = true;
+    this.pushTesting = false;
+    this.stopTestCooldown();
+    const sequence: number = ++this.pushRefreshSequence;
+    const userId: number = this.currentUser.id;
     this.pushStatus = isOn ? '正在注册' : '正在关闭';
     let result: PushRegistrationResult;
     try {
@@ -428,15 +468,26 @@ export struct PushSettingsPage {
         message: isOn ? '推送注册异常' : '推送关闭异常'
       };
     }
-    Log.i(`${LOG_TAG} push toggle result target=${isOn} success=${result.success} message=${result.message}`);
+    if (!this.isPushOperationCurrent(sequence, userId)) return;
+    // 关闭远端失败时，desired 可能已持久化为 false；不能把失败简单翻译为重新开启。
+    let enabled: boolean = isOn ? result.success : false;
+    if (!isOn && !result.success) {
+      try {
+        enabled = (await this.onRefreshPush()).enabled;
+      } catch (_) {
+        enabled = this.pushEnabled;
+      }
+      if (!this.isPushOperationCurrent(sequence, userId)) return;
+    }
+    Log.i(`${LOG_TAG} push toggle result target=${isOn} success=${result.success}`);
     this.pushRegistering = false;
-    this.pushEnabled = isOn ? result.success : !result.success;
+    this.pushEnabled = enabled;
     this.pushStatus = result.success ? (isOn ? '已开启' : '未开启') : result.message;
     this.showToast(result.message);
   }
 
   private async sendTestPush(): Promise<void> {
-    if (this.pushTesting || this.pushRegistering) {
+    if (!this.pageActive || this.pushTesting || this.pushRegistering) {
       return;
     }
     if (this.testCooldownLeft > 0) {
@@ -453,6 +504,8 @@ export struct PushSettingsPage {
     }
 
     this.pushTesting = true;
+    const sequence: number = ++this.pushRefreshSequence;
+    const userId: number = this.currentUser.id;
     let result: PushStatusResult;
     try {
       result = await this.onSendTestPush();
@@ -463,6 +516,7 @@ export struct PushSettingsPage {
         message: '测试推送发送异常'
       };
     }
+    if (!this.isPushOperationCurrent(sequence, userId)) return;
     this.pushTesting = false;
     this.showToast(result.message);
     // 无论成败都进入冷却:失败多半就是撞上了中继的冷却,此时更不该让用户继续猛点。
@@ -490,6 +544,7 @@ export struct PushSettingsPage {
   }
 
   private async refreshPushState(): Promise<void> {
+    if (!this.pageActive) return;
     if (!this.isLoggedIn || this.currentUser.id <= 0) {
       this.pushEnabled = false;
       this.pushStatus = '请先登录论坛账号';
@@ -500,6 +555,7 @@ export struct PushSettingsPage {
       return;
     }
     const sequence: number = start.sequence;
+    const userId: number = this.currentUser.id;
     this.pushRefreshSequence = sequence;
     this.pushRegistering = true;
     this.pushStatus = '检查中';
@@ -513,7 +569,7 @@ export struct PushSettingsPage {
         message: '推送状态检查失败'
       };
     }
-    if (sequence !== this.pushRefreshSequence) {
+    if (!this.isPushOperationCurrent(sequence, userId)) {
       return;
     }
     this.pushRegistering = false;

@@ -135,7 +135,7 @@ function fixture() {
   page.getUIContext = () => ({ getHostContext: () => ({}) });
   page.hostContext = () => ({});
   page.reloadHostForDoh = () => { reloads++; };
-  page.pushCoordinator = { resetReconcileState() {}, reconcile() {} };
+  page.pushCoordinator = { resetReconcileState() {}, async retryPendingCleanup() {}, reconcile() {} };
   const store = context.AuthTokenStore;
   secrets.set(store.secretAlias('_t'), 'old-token');
   secrets.set(store.secretAlias('_forum_session'), 'old-session');

@@ -59,7 +59,7 @@ export class LdcCreditParser {
     };
   }
 
-  // 最近 N 天收支。data 缺失或不是数组返回 null;空数组是合法结果(该账号这几天没有流水)。
+  // 最近 N 天收支。只有业务成功的空数组才代表没有流水，不能把错误或坏行展示成零。
   static parseDailyStats(body: string): LdcDailyStat[] | null {
     let envelope: RawDailyEnvelope;
     try {
@@ -68,23 +68,33 @@ export class LdcCreditParser {
       return null;
     }
     const raw: RawDailyStat[] | undefined = envelope ? envelope.data : undefined;
-    if (!raw || !Array.isArray(raw)) {
+    if (!raw || envelope.error_msg !== '' || !Array.isArray(raw)) {
       return null;
     }
     const stats: LdcDailyStat[] = [];
     for (let index: number = 0; index < raw.length; index++) {
       const item: RawDailyStat = raw[index];
-      const date: string = item.date ? item.date : '';
-      if (date.length === 0) {
-        continue;
+      if (!item || !LdcCreditParser.isDay(item.date) ||
+        !LdcCreditParser.isAmount(item.income) || !LdcCreditParser.isAmount(item.expense)) {
+        return null;
       }
       stats.push({
-        date: date,
-        income: LdcCreditParser.amountOf(item.income),
-        expense: LdcCreditParser.amountOf(item.expense)
+        date: item.date as string,
+        income: item.income as string,
+        expense: item.expense as string
       });
     }
     return stats;
+  }
+
+  private static isDay(value: string | undefined): boolean {
+    if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value)) { return false; }
+    const timestamp: number = Date.parse(`${value}T00:00:00Z`);
+    return Number.isFinite(timestamp) && new Date(timestamp).toISOString().slice(0, 10) === value;
+  }
+
+  private static isAmount(value: string | undefined): boolean {
+    return typeof value === 'string' && /^-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?$/.test(value);
   }
 
   // 金额兜底成 '0':字段缺失时展示空字符串会让金额行看起来「加载失败」,而 0 是语义正确的。

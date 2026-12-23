@@ -138,6 +138,8 @@ export struct SearchOverlay {
   }
 
   aboutToDisappear(): void {
+    // 键盘/防抖清理不能取消在途请求；离页后不再接收旧搜索结果。
+    this.searchSeq++;
     // 退订登录态翻转信号,避免组件已销毁后回调还在跑。
     if (this.unsubscribeBecameLoggedIn) {
       this.unsubscribeBecameLoggedIn();
@@ -668,8 +670,9 @@ export struct SearchOverlay {
   private handleQueryChanged(value: string): void {
     this.query = value;
     this.clearDebounce();
+    // 输入改变即切换结果集归属，不等 350ms 防抖结束才作废旧响应。
+    this.resetResults();
     if (!this.canSearch()) {
-      this.resetResults();
       return;
     }
     this.debounceTimer = setTimeout(() => {
@@ -761,6 +764,11 @@ export struct SearchOverlay {
 
   // 按当前搜索类型分派。三种类型是三个接口,只有话题搜索走 /search.json 与高级语法。
   private async runSearch(reset: boolean): Promise<void> {
+    if (reset) {
+      // 换词、筛选、历史词和登录重试均从空的第一页开始。
+      // 即使宿主未就绪或第一页失败，也不能沿用上一查询的分页游标。
+      this.resetResults();
+    }
     if (!this.canSearch()) {
       return;
     }
@@ -905,6 +913,7 @@ export struct SearchOverlay {
     this.isSearching = false;
     this.isLoadingMore = false;
     this.errorMessage = '';
+    this.requiresChallenge = false;
     // 复位未登录态:清空/切类型后回到历史或新结果,不残留旧引导。
     this.notLoggedIn = false;
   }

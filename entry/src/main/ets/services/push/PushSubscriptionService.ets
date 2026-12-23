@@ -41,6 +41,11 @@ export interface PushStatusResult {
   message: string;
 }
 
+export interface PushRegistrationGuard {
+  check: () => void;
+  registered: (registration: PushRelayRegistration) => Promise<void>;
+}
+
 // linux.do subscribe 的失败响应体形状(成功时为空体或 {"success":"OK"},无需建模)。
 interface SubscribeResponseBody {
   errors?: string[];
@@ -55,11 +60,14 @@ export class PushSubscriptionService {
   private bridge: JsonNetworkClient;
   private tokenProvider: PushTokenProvider;
   private relayClient: PushRelayClient;
+  private guard: PushRegistrationGuard | undefined;
 
-  constructor(bridge: JsonNetworkClient, tokenProvider: PushTokenProvider, relayClient: PushRelayClient) {
+  constructor(bridge: JsonNetworkClient, tokenProvider: PushTokenProvider, relayClient: PushRelayClient,
+    guard?: PushRegistrationGuard) {
     this.bridge = bridge;
     this.tokenProvider = tokenProvider;
     this.relayClient = relayClient;
+    this.guard = guard;
   }
 
   async enable(user: PushRelayUser, existingSubId?: string): Promise<PushRegistrationResult> {
@@ -94,6 +102,14 @@ export class PushSubscriptionService {
       return { success: false, message: '中继订阅参数无效' };
     }
 
+    try {
+      // 即便用户已关闭／换号，也先记下返回的旧登记，之后才能补偿清理。
+      if (this.guard) { await this.guard.registered(registration); }
+      this.guard?.check();
+    } catch (err) {
+      return this.failure('订阅操作已中止', err);
+    }
+
     let response: NetworkResult<string>;
     try {
       Log.i(`${LOG_TAG} linuxdo subscribe start bodyLength=${this.buildSubscribeBody(registration).length}`);
@@ -106,6 +122,7 @@ export class PushSubscriptionService {
         }
       );
       Log.i(`${LOG_TAG} linuxdo subscribe result success=${response.success} status=${response.statusCode} challenge=${response.challengeState}`);
+      this.guard?.check();
     } catch (err) {
       return this.failure('站点订阅请求异常', err);
     }
@@ -140,7 +157,8 @@ export class PushSubscriptionService {
     };
   }
 
-  async disable(registration: PushRelayRegistration, user?: PushRelayUser): Promise<PushRegistrationResult> {
+  async disable(registration: PushRelayRegistration, user?: PushRelayUser,
+    canUnsubscribe: () => boolean = (): boolean => true): Promise<PushRegistrationResult> {
     if (!this.isValidRelayRegistration(registration)) {
       return { success: false, message: '中继订阅参数无效' };
     }
@@ -160,6 +178,7 @@ export class PushSubscriptionService {
     }
 
     try {
+      if (!canUnsubscribe()) { return { success: true, message: '推送中继已关闭' }; }
       Log.i(`${LOG_TAG} linuxdo unsubscribe start endpointLength=${registration.endpoint.length}`);
       const response: NetworkResult<string> = await this.bridge.postForm(
         LINUXDO_UNSUBSCRIBE_PATH,
@@ -190,15 +209,18 @@ export class PushSubscriptionService {
   // linux.do 那条订阅再也退不掉,本机会继续收到该账号的推送。
   // 与 disable() 的区别:两侧都尽力做,任一侧失败都不阻断登出。中继解绑是安全网——
   // 摘掉 deviceToken 后中继对该 subId 返回 410,Discourse 下次投递时自行删除订阅,链路自愈。
-  async disableForLogout(registration: PushRelayRegistration, user?: PushRelayUser): Promise<void> {
+  async disableForLogout(registration: PushRelayRegistration, user?: PushRelayUser,
+    canUnsubscribe: () => boolean = (): boolean => true): Promise<PushRegistrationResult> {
     if (!this.isValidRelayRegistration(registration)) {
-      return;
+      return { success: false, message: '中继订阅参数无效' };
     }
+    let relayDisabled: boolean = false;
 
     // 与 disable() 同样"先中继、后 linux.do":中继才是真正卡住投递的那一环,
     // 先把它摘掉,即便随后 linux.do 退订失败,设备也已收不到推送,且 Discourse 撞 410 后自愈。
     try {
       await this.relayClient.disable(registration, user);
+      relayDisabled = true;
       Log.i(`${LOG_TAG} logout relay disable ok subId=${registration.subId ?? ''}`);
     } catch (err) {
       Log.i(`${LOG_TAG} logout relay disable failed ${this.describeError(err)}`);
@@ -206,6 +228,7 @@ export class PushSubscriptionService {
 
     try {
       // 登出途中不弹 CF 验证:此时用户意图是离开,打断体验且拿不到有意义的重试。
+      if (!canUnsubscribe()) { return { success: relayDisabled, message: relayDisabled ? '推送中继已关闭' : '推送清理待重试' }; }
       const response: NetworkResult<string> = await this.bridge.postForm(
         LINUXDO_UNSUBSCRIBE_PATH,
         this.buildUnsubscribeBody(registration),
@@ -218,6 +241,7 @@ export class PushSubscriptionService {
     } catch (err) {
       Log.i(`${LOG_TAG} logout unsubscribe linuxdo failed ${this.describeError(err)}`);
     }
+    return { success: relayDisabled, message: relayDisabled ? '推送中继已关闭' : '推送清理待重试' };
   }
 
   async sendTest(registration: PushRelayRegistration, user: PushRelayUser): Promise<PushStatusResult> {

@@ -45,7 +45,7 @@ function fixture() {
   const helper = 'services/draft/TopicDraftRecovery.ets';
   if (existsSync(new URL(helper, root))) vm.runInContext(stripTypeScriptTypes(moduleCode(helper)), context);
   const names = ['scheduleEditDraftSave', 'saveEditDraftNow', 'scheduleReplyDraftSave', 'saveReplyDraftNow',
-    'closeFullComposer', 'resetComposerModes', 'aboutToDisappear', 'settleReplyDraftInFlight', 'purgeLateDraft',
+    'closeFullComposer', 'resetComposerModes', 'aboutToDisappear', 'invalidateEarlierPrefetch', 'settleReplyDraftInFlight', 'purgeLateDraft',
     'deleteReplyDraft', 'deleteResumedDraftIfAny', 'submitEdit', 'submitReply', 'maybeOpenDraftComposer',
     'captureDraftSnapshot', 'queueDraftSnapshot', 'persistDraftSnapshot', 'flushComposerDraft', 'draftRecoveryKey',
     'claimComposerOverlay', 'releaseComposerOverlay', 'openComposerForTopic', 'beginDraftComposer', 'currentDraftRecoveryKey', 'bindDraftOwner', 'draftState', 'isDraftOwnerCurrent', 'closeComposer', 'restoreRecoverableDraft', 'clearDraftTimers', 'openFullComposer'];
@@ -59,8 +59,11 @@ function fixture() {
       param: { topicId: 123, title: 'example' }, bridge: { unsubscribeTopicChannel() {} },
       replyDraftSequence: 4, replyDraftTimer: -1, editDraftTimer: -1, replyDraftSaving: false,
       topicComposerOverlayOwnerId: 0, draftCloseInFlight: false, draftPageActive: true, draftComposerOpened: false, draftInputRevision: 0,
+      topicRequestEpoch: 0, earlierEpoch: 0, pendingEarlier: [],
       showComposer: false, showFullComposer: true, editingPostId: 456, editingOriginalRaw: 'original',
-      pendingEditText: 'latest edit', pendingReplyText: '', replyTargetPostNumber: 0, boostTargetPostId: 0,
+      pendingBoostByPostId: new Map(),
+      pendingEditText: 'latest edit', pendingReplyText: '', pendingReplyTargetPostNumber: 0,
+      replyTargetPostNumber: 0, boostTargetPostId: 0,
       composerHeaderTitle: '编辑', composerInitialText: 'original', composerInitialKb: 0,
       readController: { detach() {} }, presence: { stop() {} }, createdFetchTimer: -1, flashClearTimerId: -1,
       pendingPosts: [], dataSource: { appendPosts() {}, totalCount: () => 1 },

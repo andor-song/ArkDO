@@ -274,6 +274,8 @@ export struct TopicDetailPage {
   private pendingEarlier: TopicPost[] = [];
   // 窗口纪元:换窗/重载须作废在途预取与缓存——旧窗口的楼层插进新窗口是楼号错乱。
   private earlierEpoch: number = 0;
+  // 详情 / 跳楼请求归属。离页立即作废，避免迟到回包重启阅读计时、频道和 Presence。
+  private topicRequestEpoch: number = 0;
   // 首帧定位的 List 下标(目标楼 + summary 占位偏移)。List 创建时读取一次,无需 @State。
   private initialListIndex: number = 0;
   // 带目标楼进入时由 List 首次布局直接预留 HDS 标题栏高度，避免 initialIndex 后再二次滚动。
@@ -322,6 +324,8 @@ export struct TopicDetailPage {
   // 本主题未发出的回复内容(页面级暂存)。内联条/全屏编辑器都往这写,关掉再打开据此回填——
   // 这是「关了输入框内容就没了」的直接兜底,纯内存、不依赖网络。
   @State private pendingReplyText: string = '';
+  // 与暂存正文成对保留；关闭时重置的是当前输入模式，不能把草稿的定向目标也丢掉。
+  private pendingReplyTargetPostNumber: number = 0;
   // 未发出的 boost 内容,**按楼(post id)分开存**——给 A 楼打的 boost 不能串到 B 楼去。
   // boost 不是 Discourse 草稿(服务端无此概念),所以只做内存暂存,不落服务端。
   private pendingBoostByPostId: Map<number, string> = new Map();
@@ -495,6 +499,11 @@ export struct TopicDetailPage {
   aboutToDisappear(): void {
     // 先捕获最后输入；销毁不等待网络，失败快照由 TopicDraftRecovery 保留到再次进入。
     this.draftPageActive = false;
+    this.topicRequestEpoch += 1;
+    this.invalidateEarlierPrefetch();
+    this.isLoading = false;
+    this.isRewindowing = false;
+    this.rewindowingToTop = false;
     this.releaseComposerOverlay();
     if (this.showComposer || this.showFullComposer || this.replyDraftTimer !== -1 || this.editDraftTimer !== -1) {
       this.flushComposerDraft();
@@ -1664,7 +1673,7 @@ export struct TopicDetailPage {
     .backgroundColor($r('app.color.topic_detail_page_bg'))
   }
 
-  // 点 FAB:回复整个话题(顶层回复)。
+  // 点 FAB:继续本页未发出的回复；没有正文时新开整帖回复。
   private openComposerForTopic(): void {
     // 未登录:拦截并弹登录页,不打开输入浮层(回复/评论)。
     if (!LoginGate.ensureLoggedIn()) {
@@ -1672,9 +1681,15 @@ export struct TopicDetailPage {
     }
     this.beginDraftComposer();
     this.resetComposerModes();
+    if (this.pendingReplyText.trim().length > 0) {
+      this.replyTargetPostNumber = this.pendingReplyTargetPostNumber;
+    } else {
+      this.pendingReplyTargetPostNumber = 0;
+    }
     // 抽奖帖的顶层回复就是「参与抽奖」的那一条,占位文字直接问到点子上;定向回复某楼不改
     // (那是聊天不是参与,「回复<昵称>」更有用)。
-    this.composerPlaceholder = this.showsLotteryNotice() ? LOTTERY_REPLY_PLACEHOLDER : '回复当前话题';
+    this.composerPlaceholder = this.replyTargetPostNumber > 0 ? `回复 #${this.replyTargetPostNumber} 楼`
+      : (this.showsLotteryNotice() ? LOTTERY_REPLY_PLACEHOLDER : '回复当前话题');
     this.claimComposerOverlay();
     this.showComposer = true;
   }
@@ -1688,6 +1703,7 @@ export struct TopicDetailPage {
     this.beginDraftComposer();
     this.resetComposerModes();
     this.replyTargetPostNumber = post.postNumber;
+    this.pendingReplyTargetPostNumber = post.postNumber;
     this.composerPlaceholder = `回复${this.resolveAuthorName(post)}`;
     this.claimComposerOverlay();
     this.showComposer = true;
@@ -1709,6 +1725,7 @@ export struct TopicDetailPage {
       : '';
     this.resetComposerModes();
     this.replyTargetPostNumber = post.postNumber;
+    this.pendingReplyTargetPostNumber = post.postNumber;
     this.composerPlaceholder = `回复${this.resolveAuthorName(post)}`;
     // 先写暂存再开浮层:CommentInputBar aboutToAppear 会读 initialText,顺序不能反。
     this.pendingReplyText = quoteBody;
@@ -1815,7 +1832,7 @@ export struct TopicDetailPage {
           Log.i(`${LOG_TAG} published draft cleanup interrupted`);
         }
         this.pendingEditText = '';
-        this.editingPostId = 0;
+        // 保留编辑模式直到 closeComposer 收尾，不能把另一份暂存回复当成本次提交后的输入。
         this.editingOriginalRaw = '';
         this.showToastAfterComposerClose('已保存', 2000);
         TopicDraftRecovery.clear(owner.recoveryKey);
@@ -1857,6 +1874,7 @@ export struct TopicDetailPage {
     if (!LoginGate.ensureLoggedIn()) {
       return;
     }
+    this.beginDraftComposer();
     this.resetComposerModes();
     this.boostTargetPostId = post.id;
     this.composerPlaceholder = '发一个 boost…';
@@ -1965,6 +1983,8 @@ export struct TopicDetailPage {
       if (this.draftOwner !== undefined &&
         (this.draftOwner.baseUrl !== AppConstants.BASE_URL || this.draftOwner.userId !== this.currentUser.id)) {
         this.pendingReplyText = '';
+        this.pendingReplyTargetPostNumber = 0;
+        this.pendingBoostByPostId.clear();
       }
       this.draftOwner = undefined;
     }
@@ -2016,7 +2036,8 @@ export struct TopicDetailPage {
       reply: text,
       postId: edit ? this.editingPostId : 0,
       originalText: edit ? this.editingOriginalRaw : '',
-      replyToPostNumber: edit ? 0 : this.replyTargetPostNumber,
+      replyToPostNumber: edit ? 0 : (this.showComposer || this.showFullComposer
+        ? this.replyTargetPostNumber : this.pendingReplyTargetPostNumber),
       generation: state.guard.getGeneration()
     };
   }
@@ -2143,6 +2164,7 @@ export struct TopicDetailPage {
     } else {
       this.pendingReplyText = snapshot.reply;
       this.replyTargetPostNumber = snapshot.replyToPostNumber;
+      this.pendingReplyTargetPostNumber = snapshot.replyToPostNumber;
     }
     this.draftComposerOpened = true;
     this.openFullComposer(snapshot.reply, 0);
@@ -2241,7 +2263,12 @@ export struct TopicDetailPage {
       return;
     }
     // 灌进页面暂存:全屏关掉后再点内联条也能带回这段内容。
+    this.resetComposerModes();
     this.pendingReplyText = draftReply;
+    const replyTo: number | undefined = this.param.replyToPostNumber;
+    this.replyTargetPostNumber = typeof replyTo === 'number' && Number.isSafeInteger(replyTo) && replyTo > 0
+      ? replyTo : 0;
+    this.pendingReplyTargetPostNumber = this.replyTargetPostNumber;
     // 沿用草稿原序号继续自动存,不然首次保存会因序号过期被拒。
     this.replyDraftSequence = this.param.draftSequence ?? 0;
     this.openFullComposer(draftReply, 0);
@@ -2306,6 +2333,9 @@ export struct TopicDetailPage {
       }
       if (!this.draftPageActive || state.publishPending) {
         return;
+      }
+      if ((this.showComposer || this.showFullComposer) && this.editingPostId <= 0 && this.boostTargetPostId <= 0) {
+        this.pendingReplyTargetPostNumber = this.pendingReplyText.trim().length > 0 ? this.replyTargetPostNumber : 0;
       }
       this.releaseComposerOverlay();
       this.getUIContext().animateTo({ duration: COMPOSER_ANIM_MS, curve: Curve.Friction }, () => {
@@ -2392,6 +2422,7 @@ export struct TopicDetailPage {
         // 发布结果已确定，草稿清理失败也不能把这份已发布的正文重新恢复。
         TopicDraftRecovery.clear(owner.recoveryKey);
         this.replyTargetPostNumber = 0;
+        this.pendingReplyTargetPostNumber = 0;
         if (result.data.pending) {
           // 进入审核队列:不会成为楼层,但服务端把待审帖快照(id/raw/created_at)随响应回带了,
           // 直接乐观追加到底部待审区,不等下次刷新 topic.json。老站点/异常响应没这个快照时只提示。
@@ -2477,7 +2508,7 @@ export struct TopicDetailPage {
       }
       // 已发出:清掉这一楼的 boost 暂存(否则下次点这楼的火箭还会带出已发送的内容)。
       this.pendingBoostByPostId.delete(postId);
-      this.boostTargetPostId = 0;
+      // 模式由关闭流程统一清理，避免保存/重定向另一份未发出的普通回复。
       this.showToastAfterComposerClose('Boost 已发送', 1500);
       return true;
     }
@@ -2800,9 +2831,10 @@ export struct TopicDetailPage {
   // 高亮是「跳到某条具体楼层」的提示,回顶闪一下只会突兀。必须在本方法内区分:
   // initialListIndex 由 listEpochEven 翻转触发的 List 重建当帧消费,调用方在 await 之后再改就晚了。
   private async rewindowToPost(postNumber: number, asTop: boolean = false): Promise<void> {
-    if (!this.detail || this.isRewindowing) {
+    if (!this.draftPageActive || !this.detail || this.isLoading || this.isRewindowing) {
       return;
     }
+    const requestEpoch: number = ++this.topicRequestEpoch;
     this.isRewindowing = true;
     this.rewindowingToTop = asTop;
     const topicId: number = this.detail.id;
@@ -2810,6 +2842,9 @@ export struct TopicDetailPage {
 
     const result: NetworkResult<TopicDetail> =
       await new TopicService(this.bridge).getTopicDetail(topicId, slug, postNumber);
+    if (!this.draftPageActive || requestEpoch !== this.topicRequestEpoch) {
+      return;
+    }
     this.isRewindowing = false;
     this.rewindowingToTop = false;
 
@@ -3322,6 +3357,9 @@ export struct TopicDetailPage {
   }
 
   private async loadTopicDetail(): Promise<void> {
+    if (!this.draftPageActive) {
+      return;
+    }
     if (!this.isArkWebReady) {
       this.message = '正在准备请求环境';
       return;
@@ -3336,6 +3374,11 @@ export struct TopicDetailPage {
       return;
     }
 
+    const requestEpoch: number = ++this.topicRequestEpoch;
+    // 写操作成功后的权威刷新优先于尚未完成的跳楼,不能因跳楼锁静默丢弃刷新。
+    // epoch 会作废旧跳楼回包,由当前详情请求接管 loading 与列表状态。
+    this.isRewindowing = false;
+    this.rewindowingToTop = false;
     this.isLoading = true;
     this.requiresChallenge = false;
     this.message = '正在加载帖子详情';
@@ -3345,6 +3388,9 @@ export struct TopicDetailPage {
     const result: NetworkResult<TopicDetail> =
       await new TopicService(this.bridge).getTopicDetail(this.param.topicId, this.param.slug, this.param.targetPostNumber);
 
+    if (!this.draftPageActive || requestEpoch !== this.topicRequestEpoch) {
+      return;
+    }
     this.isLoading = false;
     if (result.success && result.data) {
       const stream: number[] = result.data.stream ?? [];
@@ -3413,7 +3459,8 @@ export struct TopicDetailPage {
   }
 
   private async loadMorePosts(): Promise<void> {
-    if (!this.detail || this.isLoadingMore || !this.hasMorePosts) {
+    if (!this.draftPageActive || !this.detail || this.isLoading || this.isRewindowing ||
+      this.isLoadingMore || !this.hasMorePosts) {
       return;
     }
     const stream: number[] = this.detail.stream ? this.detail.stream : [];
@@ -3427,7 +3474,11 @@ export struct TopicDetailPage {
     this.isLoadingMore = true;
     this.loadMoreMessage = '正在加载更多';
     const topicId: number = this.detail.id;
+    const epoch: number = this.earlierEpoch;
     const result: NetworkResult<TopicPost[]> = await new TopicService(this.bridge).loadMorePosts(topicId, nextIds);
+    if (!this.draftPageActive || epoch !== this.earlierEpoch) {
+      return;
+    }
     this.isLoadingMore = false;
 
     if (result.success && result.data) {
@@ -3465,17 +3516,20 @@ export struct TopicDetailPage {
     }
   }
 
-  // 换窗/重载时调用:纪元 +1 让在途预取的响应自行丢弃,并清掉已缓存的旧窗口楼层。
+  // 换窗/重载/离页时调用:上下分页共同失效。新窗口不等待旧请求，旧回包也不能清新窗口的 loading。
   private invalidateEarlierPrefetch(): void {
     this.earlierEpoch += 1;
     this.pendingEarlier = [];
+    this.isLoadingEarlier = false;
+    this.isLoadingMore = false;
   }
 
   // 向上补更早楼层(窗口式进入后往回看)的第一步:取已加载区间之前的一页 id 拉回来存进 pendingEarlier,
   // 不碰数据源、不动画面。何时真正插入由 tryFlushEarlierPosts 决定。
   // pending 未清空时不再重复拉:prevIds 按 dataSource 已加载区间算,pending 尚未并入,再拉就是同一批。
   private async prefetchEarlierPosts(): Promise<void> {
-    if (!this.detail || this.isLoadingEarlier || !this.hasEarlier || this.pendingEarlier.length > 0) {
+    if (!this.draftPageActive || !this.detail || this.isLoading || this.isRewindowing ||
+      this.isLoadingEarlier || !this.hasEarlier || this.pendingEarlier.length > 0) {
       return;
     }
     const stream: number[] = this.detail.stream ? this.detail.stream : [];
@@ -3491,12 +3545,12 @@ export struct TopicDetailPage {
     const topicId: number = this.detail.id;
     const epoch: number = this.earlierEpoch;
     const result: NetworkResult<TopicPost[]> = await new TopicService(this.bridge).loadMorePosts(topicId, prevIds);
-    this.isLoadingEarlier = false;
     // 等待期间换过窗:这批楼层属于旧窗口,插进去就是楼号错乱,直接丢弃。
-    if (epoch !== this.earlierEpoch) {
+    if (!this.draftPageActive || epoch !== this.earlierEpoch) {
       Log.i(`${LOG_TAG} prefetchEarlier stale drop epoch=${epoch} now=${this.earlierEpoch}`);
       return;
     }
+    this.isLoadingEarlier = false;
 
     if (result.success && result.data) {
       this.pendingEarlier = result.data;

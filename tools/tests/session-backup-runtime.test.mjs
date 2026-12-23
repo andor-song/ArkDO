@@ -125,7 +125,7 @@ function fixture() {
   page.stopNotificationPolling = () => { page.notificationServiceStarted = false; };
   page.stopNetworkRecoveryWatch = () => {};
   page.clearIdentitySnapshot = () => {};
-  page.pushCoordinator = { resetReconcileState() {} };
+  page.pushCoordinator = { resetReconcileState() {}, async retryPendingCleanup() {}, reconcile() {} };
   // The real ability publishes this event before flushing its browser cookie jar.
   onForegroundChanged = value => page.handleAppForegroundChanged(value);
   const ability = loadMethods(context, 'entryability/EntryAbility.ets', ['onBackground'], 'Ability');

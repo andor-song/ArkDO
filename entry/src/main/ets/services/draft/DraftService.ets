@@ -55,12 +55,6 @@ export interface DraftState {
   sequence: number;
 }
 
-// 草稿序号冲突:上游 Draft#set 对**已存在**的草稿要求带来的 sequence 与服务端 current
-// **完全相等**,不等就 raise Draft::OutOfSequence → DraftsController#create 回 409
-// (文案「正在另一个窗口中编辑草稿」)。控制器的自愈分支只在「草稿行不存在」时才补建,
-// 行在就照样抛回来 —— 所以拿着过期序号**重试多少次都是同一个 409**,自动保存会一路死到底。
-const DRAFT_SEQUENCE_CONFLICT_STATUS: number = 409;
-
 // 回帖草稿的 data 内层结构:比新主题少 title/tags,多主题所属 categoryId(对齐官方抓包)。
 interface ReplyDraftData {
   reply: string;
@@ -149,6 +143,7 @@ interface DiscourseDraft {
 // data 二次解析后的结构(只取展示/续写要用的字段)。
 interface DiscourseDraftData {
   reply?: string;
+  reply_to_post_number?: number | null;
   action?: string;
   title?: string;
   categoryId?: number | null;
@@ -244,28 +239,14 @@ export class DraftService {
   }
 
   // 保存草稿的公共出口:表单拼装 + 发送 + 取回新序号。新主题/回帖只是 data 内层不同。
-  // 撞序号冲突(409)时自动带 force_save=true 补发一次:上游此时会把服务端 current 当作基线
-  // 再 +1,并把新序号回给我们 —— 一次就把两边对齐,自动保存不至于从此死掉。
+  // 409 表示其他窗口/设备可能有更新。没有比较远端内容和用户确认前不得 force_save,
+  // 原样返回失败,由调用方保留本地编辑内容,避免静默覆盖另一端的草稿。
   private async postDraft(draftKey: string, sequence: number, dataJson: string): Promise<NetworkResult<number>> {
-    const first: NetworkResult<number> = await this.sendDraft(draftKey, sequence, dataJson, false);
-    if (first.success || first.statusCode !== DRAFT_SEQUENCE_CONFLICT_STATUS) {
-      return first;
-    }
-    // 只在 409 上补发一次,不递归:force_save 仍失败(限流/过大/未登录)就原样把失败交给调用方。
-    return this.sendDraft(draftKey, sequence, dataJson, true);
-  }
-
-  private async sendDraft(
-    draftKey: string,
-    sequence: number,
-    dataJson: string,
-    forceSave: boolean
-  ): Promise<NetworkResult<number>> {
     const body: string = `draft_key=${encodeURIComponent(draftKey)}` +
       `&sequence=${sequence}` +
       `&data=${encodeURIComponent(dataJson)}` +
       `&owner=${encodeURIComponent(DraftService.ownerId())}` +
-      `&force_save=${forceSave ? 'true' : 'false'}`;
+      '&force_save=false';
 
     const response: NetworkResult<string> = await this.bridge.postForm('/drafts.json', body, {
       notifyChallenge: false,
@@ -279,24 +260,27 @@ export class DraftService {
         error: response.error
       };
     }
-    // 取响应里的新序号;缺省沿用旧序号(不阻塞保存流程)。
-    let nextSequence: number = sequence;
-    if (response.data !== undefined) {
-      try {
-        const payload: DiscourseDraftSaveResponse = JSON.parse(response.data) as DiscourseDraftSaveResponse;
-        if (typeof payload.draft_sequence === 'number') {
-          nextSequence = payload.draft_sequence;
-        }
-      } catch (error) {
-        // 响应不是 JSON 不影响「已保存」判定,沿用旧序号。
-      }
+    if (response.data === undefined) {
+      return unexpectedResponse<number>(response.statusCode, response.challengeState, '站点草稿保存响应为空。');
     }
-    return {
-      success: true,
-      statusCode: response.statusCode,
-      challengeState: response.challengeState,
-      data: nextSequence
-    };
+    try {
+      const payload: DiscourseDraftSaveResponse = JSON.parse(response.data) as DiscourseDraftSaveResponse;
+      // HTTP 成功不等于草稿已落地。必须有明确确认和权威序号，否则保留调用方的失败快照。
+      // 首次保存合法序号为 0，不能用 truthy 检查或回退到旧 sequence。
+      if (payload === null || typeof payload !== 'object' || Array.isArray(payload) ||
+        payload.success !== 'OK' || typeof payload.draft_sequence !== 'number' ||
+        !Number.isSafeInteger(payload.draft_sequence) || payload.draft_sequence < 0) {
+        return unexpectedResponse<number>(response.statusCode, response.challengeState, '站点未确认草稿已保存。');
+      }
+      return {
+        success: true,
+        statusCode: response.statusCode,
+        challengeState: response.challengeState,
+        data: payload.draft_sequence
+      };
+    } catch (error) {
+      return unexpectedResponse<number>(response.statusCode, response.challengeState, '站点草稿保存响应不是有效 JSON。');
+    }
   }
 
   // 读服务端对这条草稿 key 的现状:有没有行 + 权威序号。**不带 sequence 参数**,上游于是用
@@ -475,6 +459,10 @@ export class DraftService {
     }
     if (typeof source.topic_id === 'number') {
       draft.topicId = source.topic_id;
+    }
+    if (typeof data.reply_to_post_number === 'number' && Number.isSafeInteger(data.reply_to_post_number) &&
+      data.reply_to_post_number > 0) {
+      draft.replyToPostNumber = data.reply_to_post_number;
     }
     // 编辑草稿:两个字段缺一不可 —— 缺 postId 不知道改哪一楼,缺 original_text 就失去了
     // 409 冲突比对的基线。任缺其一都不认作编辑草稿,宁可退化成普通草稿也不能开成半残的编辑态。

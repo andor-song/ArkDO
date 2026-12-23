@@ -88,16 +88,15 @@ interface DiscourseUserDetail {
   category_expert_endorsements?: DiscourseEndorsementRecord[];
   // 用户状态(user_status.emoji),昵称后展示的状态表情短名。
   status?: DiscourseUserStatus;
-  // 资料编辑子对象(/u/{username}.json 的 user.user_profile):原始简介/所在地等编辑页要用。
-  // user_profile 不在公开精简序列化里(他人主页拿不到),只有登录本人 GET 才带。
-  user_profile?: DiscourseUserProfile;
-}
-
-// 资料设置子对象(user.user_profile):编辑资料页的预填来源。
-interface DiscourseUserProfile {
+  // UserSerializer 将 profile 字段序列化在 user 顶层，不是 user_profile 子对象。
   bio_raw?: string | null;
   location?: string | null;
-  website?: string | null;
+}
+
+interface DiscourseProfileWriteResponse extends DiscourseUserResponse {
+  success?: string;
+  failed?: string;
+  errors?: string[];
 }
 
 interface DiscourseUserStatus {
@@ -520,8 +519,7 @@ export class UserProfileService {
   }
 
   // 资料编辑预填:GET /u/{username}.json 解析出可编辑字段。
-  // 与 getProfileDetail 不同:它要的是 user_profile 子对象的原始简介/所在地(公开序列化里没有,
-  // 只有登录本人 GET 才带);detail 面向展示,这里面向编辑回填。
+  // 原始简介和所在地来自 user 顶层；空字段可省略/null，但错误类型不能当空值覆盖。
   async getProfileEditable(username: string): Promise<NetworkResult<ProfileEditableData>> {
     const response: NetworkResult<string> = await this.bridge.getJson(`/u/${encodeURIComponent(username)}.json`);
     if (!response.success) {
@@ -534,16 +532,19 @@ export class UserProfileService {
     try {
       const payload: DiscourseUserResponse = JSON.parse(response.data) as DiscourseUserResponse;
       const sourceUser: DiscourseUserDetail | undefined = payload.user;
-      if (!sourceUser || typeof sourceUser.username !== 'string') {
+      if (!sourceUser || typeof sourceUser.username !== 'string' ||
+        sourceUser.username.toLowerCase() !== username.toLowerCase() ||
+        !this.isEditableText(sourceUser.name) || !this.isEditableText(sourceUser.title) ||
+        !this.isEditableText(sourceUser.website) || !this.isEditableText(sourceUser.location) ||
+        !this.isEditableText(sourceUser.bio_raw)) {
         return unexpectedResponse<ProfileEditableData>(response.statusCode, response.challengeState, '站点用户资料响应字段无效。');
       }
-      const profile: DiscourseUserProfile | undefined = sourceUser.user_profile;
       const editable: ProfileEditableData = {
         name: typeof sourceUser.name === 'string' ? sourceUser.name : '',
         title: typeof sourceUser.title === 'string' ? sourceUser.title : '',
         website: typeof sourceUser.website === 'string' ? sourceUser.website : '',
-        location: profile && typeof profile.location === 'string' ? profile.location : '',
-        bioRaw: profile && typeof profile.bio_raw === 'string' ? profile.bio_raw : '',
+        location: typeof sourceUser.location === 'string' ? sourceUser.location : '',
+        bioRaw: typeof sourceUser.bio_raw === 'string' ? sourceUser.bio_raw : '',
         username: sourceUser.username,
         avatarTemplate: typeof sourceUser.avatar_template === 'string' ? sourceUser.avatar_template : undefined
       };
@@ -558,33 +559,47 @@ export class UserProfileService {
     }
   }
 
-  // 保存资料编辑:PUT /u/{username}.json,form body 用 Discourse 的 user[field] 数组形式。
-  // 成功响应是 { user:{...} } 或 { success:true },只要不失败即视为保存成功。
-  // avatarUploadId:本次会话新上传头像的 upload id(/uploads.json 的 id);传 >0 时追加
-  // user[uploaded_avatar_id],服务端据此把该上传设成用户新头像;不传/0 = 保持旧头像。
-  async updateProfile(username: string, fields: ProfileEditableData, avatarUploadId: number = 0): Promise<NetworkResult<boolean>> {
+  private isEditableText(value: string | null | undefined): boolean {
+    return value === undefined || value === null || typeof value === 'string';
+  }
+
+  // 固定上游 UsersController#update 使用顶层 form；头像是独立 pick_avatar 写操作。
+  async updateProfile(username: string, fields: ProfileEditableData): Promise<NetworkResult<boolean>> {
     const parts: string[] = [];
-    parts.push(`user[name]=${encodeURIComponent(fields.name)}`);
-    parts.push(`user[title]=${encodeURIComponent(fields.title)}`);
-    parts.push(`user[website]=${encodeURIComponent(fields.website)}`);
-    parts.push(`user[location]=${encodeURIComponent(fields.location)}`);
-    parts.push(`user[bio_raw]=${encodeURIComponent(fields.bioRaw)}`);
-    // 换过头像才带 uploaded_avatar_id(服务端据此把该 upload 设成用户新头像)。
-    if (avatarUploadId > 0) {
-      parts.push(`user[uploaded_avatar_id]=${avatarUploadId}`);
+    parts.push(`name=${encodeURIComponent(fields.name)}`);
+    parts.push(`title=${encodeURIComponent(fields.title)}`);
+    parts.push(`website=${encodeURIComponent(fields.website)}`);
+    parts.push(`location=${encodeURIComponent(fields.location)}`);
+    parts.push(`bio_raw=${encodeURIComponent(fields.bioRaw)}`);
+    const response: NetworkResult<string> = await this.bridge.putForm(
+      `/u/${encodeURIComponent(username)}.json`, parts.join('&'));
+    return this.confirmProfileWrite(response, username);
+  }
+
+  async pickUploadedAvatar(username: string, uploadId: number): Promise<NetworkResult<boolean>> {
+    if (!Number.isSafeInteger(uploadId) || uploadId <= 0) {
+      return unexpectedResponse<boolean>(0, ChallengeState.NONE, '头像上传编号无效。');
     }
-    const body: string = parts.join('&');
-    const path: string = `/u/${encodeURIComponent(username)}.json`;
-    const response: NetworkResult<string> = await this.bridge.putForm(path, body);
+    const response: NetworkResult<string> = await this.bridge.putForm(
+      `/u/${encodeURIComponent(username)}/preferences/avatar/pick.json`, `type=uploaded&upload_id=${uploadId}`);
+    return this.confirmProfileWrite(response);
+  }
+
+  private confirmProfileWrite(response: NetworkResult<string>, username?: string): NetworkResult<boolean> {
     if (!response.success) {
       return forwardFailure<boolean>(response);
     }
-    return {
-      success: true,
-      statusCode: response.statusCode,
-      challengeState: response.challengeState,
-      data: true
-    };
+    try {
+      const payload: DiscourseProfileWriteResponse = JSON.parse(response.data || '') as DiscourseProfileWriteResponse;
+      if (!payload || payload.success !== 'OK' || payload.failed !== undefined || payload.errors !== undefined ||
+        (username !== undefined && (!payload.user || typeof payload.user.username !== 'string' ||
+        payload.user.username.toLowerCase() !== username.toLowerCase()))) {
+        return unexpectedResponse<boolean>(response.statusCode, response.challengeState, '站点未确认资料变更成功。');
+      }
+      return { success: true, statusCode: response.statusCode, challengeState: response.challengeState, data: true };
+    } catch (_) {
+      return unexpectedResponse<boolean>(response.statusCode, response.challengeState, '站点资料变更响应不是有效 JSON。');
+    }
   }
 
   async getSummary(username: string): Promise<NetworkResult<UserSummary>> {

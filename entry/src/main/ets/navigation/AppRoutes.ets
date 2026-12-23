@@ -68,6 +68,8 @@ export interface TopicDetailRouteParam {
   draftReply?: string;
   draftKey?: string;
   draftSequence?: number;
+  // 草稿的定向回复楼号，不用作 targetPostNumber 阅读定位。
+  replyToPostNumber?: number;
   // 续写的是**编辑草稿**时带上:要改回哪一楼 + 开始编辑时的服务端原文(作 409 比对基线)。
   // 两者齐备详情页才会开成编辑态;缺任一律按普通回帖草稿处理,绝不会把编辑内容发成新楼。
   draftEditPostId?: number;
@@ -547,13 +549,14 @@ export function buildTopicDetailRouteParam(topicId: number, slug: string | undef
 
 // 从草稿页续写回帖:除定位主题外还带草稿正文与 key/序号。单开一个构造器,免得主构造器参数堆到八个。
 export function buildTopicDetailDraftRouteParam(topicId: number, title: string,
-  draftReply: string, draftKey: string, draftSequence: number): TopicDetailRouteParam {
+  draftReply: string, draftKey: string, draftSequence: number, replyToPostNumber?: number): TopicDetailRouteParam {
   return {
     topicId: topicId,
     title: title,
     draftReply: draftReply,
     draftKey: draftKey,
-    draftSequence: draftSequence
+    draftSequence: draftSequence,
+    replyToPostNumber: replyToPostNumber
   };
 }
 

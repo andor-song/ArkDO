@@ -61,7 +61,7 @@ function fail(statusCode: number, payload: string): NetworkResult<string> {
 }
 
 /**
- * 按动词排队回包的假桥:保存草稿要验「撞 409 之后补发了几次、第二次的 force_save 是什么」,
+ * 按动词排队回包的假桥:保存草稿要验「撞 409 之后没有自动强制覆盖」,
  * 删除要验「发没发、带的序号是谁的」——这些都取决于**同一次调用里的第几跳**,
  * 原来那个 FakeBridge 只会对每个请求回同一份结果,记不了次序。
  */
@@ -147,10 +147,8 @@ export default function draftServiceTest() {
 
     afterAll(() => SiteFixture.restore());
 
-    it('sequenceConflictIsRetriedOnceWithForceSave', 0, async () => {
-      // 上游 Draft#set 对已存在的草稿要求序号**完全相等**,不等就 409,且控制器的自愈只在
-      // 行不存在时生效 —— 真机日志里 00:17:19 / 00:17:22 连吃两次 409 之后自动保存从此死掉。
-      // force_save=true 时上游改用服务端的 current 作基线再 +1,一次就把两边对齐。
+    it('sequenceConflictDoesNotForceOverwriteAnotherWindow', 0, async () => {
+      // 序号过期不能证明是本端超时,也可能是其他设备已经更新。未经确认不得强制覆盖。
       const bridge: ScriptedBridge = new ScriptedBridge(
         [fail(409, '{"errors":["草稿错误"]}'), ok('{"success":"OK","draft_sequence":6}')],
         [],
@@ -158,17 +156,15 @@ export default function draftServiceTest() {
       );
       const result: NetworkResult<number> = await new DraftService(bridge).saveReplyDraft(replyInput(5));
 
-      expect(bridge.postBodies.length).assertEqual(2);
+      expect(bridge.postBodies.length).assertEqual(1);
       expect(bridge.postBodies[0].indexOf('force_save=false') >= 0).assertTrue();
-      expect(bridge.postBodies[1].indexOf('force_save=true') >= 0).assertTrue();
-      // 第二次仍带着那个过期序号:force_save 分支里服务端根本不读它。
-      expect(bridge.postBodies[1].indexOf('sequence=5') >= 0).assertTrue();
-      expect(result.success).assertTrue();
-      expect(result.data).assertEqual(6);
+      expect(result.success).assertFalse();
+      expect(result.statusCode).assertEqual(409);
+      expect(result.data === undefined).assertTrue();
     });
 
     it('otherFailuresAreNotRetried', 0, async () => {
-      // 只对 409 补发:限流/过大/未登录那些重试也没用,还会多打一次写入。
+      // 限流/过大/未登录也不自动补发写入。
       const bridge: ScriptedBridge = new ScriptedBridge(
         [fail(403, '{"errors":["草稿过多"]}'), ok('{"success":"OK","draft_sequence":7}')],
         [],

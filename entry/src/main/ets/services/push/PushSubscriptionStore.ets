@@ -16,7 +16,7 @@ export function pushSubscriptionKey(userId: number): string {
 
 /**
  * 多站改造之前的订阅记录键(不带站点后缀)。
- * 只在迁移时读一次,读到即改写成带后缀的形态并清掉,见 adoptLegacyRecord。
+ * 仅 Linux.DO 可只读回退。缺少来源的旧记录保留，不能在同步读取中清空唯一引用。
  */
 export function legacyPushSubscriptionKey(userId: number): string {
   return `${PREF_KEY_PREFIX}${userId}`;
@@ -53,12 +53,11 @@ interface StoredPushSubscriptionPayload {
 }
 
 export class PushSubscriptionStore {
-  static get(context: common.Context, userId: number): StoredPushSubscription {
+  static get(context: common.Context, userId: number, host: string = AppConstants.HOST): StoredPushSubscription {
     try {
-      let raw: string = PushSubscriptionStore.store(context).getSync(PushSubscriptionStore.key(userId), '') as string;
-      if (raw.length === 0) {
-        // 新键读不到时,试着认领多站改造之前留下的旧键(一次性,认领后旧键即清空)。
-        raw = PushSubscriptionStore.adoptLegacyRecord(context, userId);
+      let raw: string = PushSubscriptionStore.store(context).getSync(SiteScope.keyFor(`${PREF_KEY_PREFIX}${userId}`, host), '') as string;
+      if (raw.length === 0 && host === AppConstants.HOST) {
+        raw = PushSubscriptionStore.readLegacyRecord(context, userId);
       }
       if (raw.length === 0) {
         return PushSubscriptionStore.empty();
@@ -78,26 +77,27 @@ export class PushSubscriptionStore {
     }
   }
 
-  static saveEnabled(context: common.Context, userId: number, registration: PushRelayRegistration): void {
-    PushSubscriptionStore.save(context, userId, {
+  static saveEnabled(context: common.Context, userId: number, registration: PushRelayRegistration,
+    host: string = AppConstants.HOST): Promise<void> {
+    return PushSubscriptionStore.save(context, userId, {
       desiredEnabled: true,
       subId: registration.subId ?? '',
       endpoint: registration.endpoint,
       p256dh: registration.p256dh,
       auth: registration.auth,
       updatedAt: Date.now()
-    });
+    }, host);
   }
 
-  static saveDisabled(context: common.Context, userId: number): void {
-    PushSubscriptionStore.save(context, userId, {
+  static saveDisabled(context: common.Context, userId: number, host: string = AppConstants.HOST): Promise<void> {
+    return PushSubscriptionStore.save(context, userId, {
       desiredEnabled: false,
       subId: '',
       endpoint: '',
       p256dh: '',
       auth: '',
       updatedAt: Date.now()
-    });
+    }, host);
   }
 
   static toRegistration(stored: StoredPushSubscription): PushRelayRegistration | undefined {
@@ -112,51 +112,38 @@ export class PushSubscriptionStore {
     };
   }
 
-  private static save(context: common.Context, userId: number, value: StoredPushSubscription): void {
+  private static async save(context: common.Context, userId: number, value: StoredPushSubscription, host: string): Promise<void> {
+    const store: preferences.Preferences = PushSubscriptionStore.store(context);
+    const key: string = SiteScope.keyFor(`${PREF_KEY_PREFIX}${userId}`, host);
+    let previous: string = '';
+    let changed: boolean = false;
     try {
-      const store: preferences.Preferences = PushSubscriptionStore.store(context);
-      store.putSync(PushSubscriptionStore.key(userId), JSON.stringify(value));
-      store.flush();
-    } catch (err) {
-      Log.i(`${LOG_TAG} write failed userId=${userId} error=${JSON.stringify(err)}`);
+      previous = store.getSync(key, '') as string;
+      store.putSync(key, JSON.stringify(value));
+      changed = true;
+      await store.flush();
+    } catch (_) {
+      if (changed) {
+        try { store.putSync(key, previous); } catch (_) {}
+      }
+      throw new Error('推送开关未能保存，请重试');
     }
   }
 
   /**
-   * 认领多站改造(SiteScope 分键)之前写下的订阅记录,返回其原始 JSON;没有可认领的返回空串。
-   *
-   * ## 为什么必须有这一步
-   * 键从 `push_subscription_user_<id>` 改成 `..._<id>@<host>` 时没有做迁移,于是老用户
-   * 升级后本地记录整个读不到,而**服务端的订阅一个都没退**。表现出来是三件事:
-   *
-   *   1. 设置页开关显示"未开启",通知却照收(refreshStatus 读的就是这条记录);
-   *   2. reconcile() 因 desiredEnabled=false 直接返回,订阅从此失去自愈能力 ——
-   *      push token 一轮换就静默失效,而界面上看不出任何异常;
-   *   3. **登出不再退订**。disableForLogout 拿不到 registration 就提前返回,那条订阅
-   *      连同 deviceToken 一起留在中继里,换号后本机继续收到上一个账号的私信/回复推送。
-   *      这正是 disableForLogout 注释里点名要防的跨账号泄露。
-   *
-   * 认领是一次性的:读到就改写成带站点后缀的形态,并把旧键清空,后续调用不再走这条路。
-   * 清空用 putSync('') 而不是删键 —— 读取侧本就以"空串 = 没有记录"为准,少依赖一个 API。
+   * 读取多站分键之前的 Linux.DO 记录。没有原中继来源，协调器会保留并提示人工核对，
+   * 不猜测新地址退订；同步 get 也不再发起无法确认成功的异步迁移或清空旧键。
    */
-  private static adoptLegacyRecord(context: common.Context, userId: number): string {
+  private static readLegacyRecord(context: common.Context, userId: number): string {
     if (!canAdoptLegacySubscription(AppConstants.HOST)) {
       return '';
     }
     try {
       const store: preferences.Preferences = PushSubscriptionStore.store(context);
       const legacyKey: string = legacyPushSubscriptionKey(userId);
-      const raw: string = store.getSync(legacyKey, '') as string;
-      if (raw.length === 0) {
-        return '';
-      }
-      store.putSync(pushSubscriptionKey(userId), raw);
-      store.putSync(legacyKey, '');
-      store.flush();
-      Log.i(`${LOG_TAG} adopted legacy subscription userId=${userId} host=${AppConstants.HOST}`);
-      return raw;
+      return store.getSync(legacyKey, '') as string;
     } catch (err) {
-      Log.i(`${LOG_TAG} adopt legacy failed userId=${userId} error=${JSON.stringify(err)}`);
+      Log.i(`${LOG_TAG} legacy read failed userId=${userId}`);
       return '';
     }
   }
@@ -172,18 +159,8 @@ export class PushSubscriptionStore {
     };
   }
 
-  /**
-   * 订阅记录的键。**必须带站点**:Discourse 的 userId 是站内自增整数,你在 A 站是 123、
-   * 在 B 站也可能是 123 —— 只按 userId 分键,两个论坛的订阅记录会互相覆盖,导致
-   * 「给 A 站注册的订阅被 B 站顶掉」「退订退到错的站」。
-   *
-   * 改键那次没做迁移,老用户的记录留在了不带后缀的旧键上,见 adoptLegacyRecord。
-   */
-  private static key(userId: number): string {
-    return pushSubscriptionKey(userId);
-  }
-
   private static store(context: common.Context): preferences.Preferences {
-    return preferences.getPreferencesSync(context, { name: PREF_STORE_NAME });
+    try { return preferences.getPreferencesSync(context, { name: PREF_STORE_NAME }); }
+    catch (_) { throw new Error('推送开关存储不可用，请保留应用数据后重试'); }
   }
 }

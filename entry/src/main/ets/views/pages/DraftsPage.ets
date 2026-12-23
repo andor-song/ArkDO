@@ -50,7 +50,8 @@ export struct DraftsPage {
   // 回帖草稿 → 进对应主题的原生详情页。
   onOpenTopic: (topicId: number, title: string) => void = () => {};
   // 回帖草稿续写 → 进主题详情并自动弹回复框、回填草稿正文;发表成功后详情页据 key/序号删该草稿。
-  onOpenTopicWithDraft: (topicId: number, title: string, draftReply: string, draftKey: string, sequence: number) => void = () => {};
+  onOpenTopicWithDraft: (topicId: number, title: string, draftReply: string, draftKey: string,
+    sequence: number, replyToPostNumber?: number) => void = () => {};
   // 续写编辑草稿:比上面多带被编辑楼 id 与原文基线,详情页据此开成编辑态而不是回复态。
   onOpenTopicWithEditDraft: (topicId: number, title: string, draftReply: string, draftKey: string,
     sequence: number, postId: number, originalText: string) => void = () => {};
@@ -455,7 +456,8 @@ export struct DraftsPage {
     } else if (item.action === DraftAction.REPLY && item.topicId !== undefined) {
       // 带上草稿正文:落地后详情页自动弹回复框并回填,不用用户再点一次「回复」。
       // 这里的 title 是给详情页当页面标题用的,取 displayTitle(回帖草稿它就是所回主题的标题)。
-      this.onOpenTopicWithDraft(item.topicId, item.displayTitle, item.reply, item.draftKey, item.sequence);
+      this.onOpenTopicWithDraft(item.topicId, item.displayTitle, item.reply, item.draftKey, item.sequence,
+        item.replyToPostNumber);
       return;
     }
     const path: string = this.username.length > 0 ? `/u/${this.username}/activity/drafts` : '/my/activity/drafts';

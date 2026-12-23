@@ -1,11 +1,12 @@
+import { SessionEventBus } from '../../services/session/SessionEventBus';
+import { CurrentSite } from '../../services/site/CurrentSite';
 import { HdsNavigation, HdsNavigationTitleMode } from '@kit.UIDesignKit';
 import { User } from '../../models/User';
 import { JsonNetworkClient, NetworkResult } from '../../services/network/NetworkTypes';
-import { friendlyFailure, rawFailure } from '../../services/network/UserFacingError';
+import { friendlyFailure } from '../../services/network/UserFacingError';
 import { UserProfileService } from '../../services/user/UserProfileService';
 import { CreateTopicOutcome, TopicService } from '../../services/topic/TopicService';
 import { LoginGate } from '../../services/session/LoginGate';
-import { Log } from '../../services/logging/Log';
 import { ChoiceChip } from '../components/ChoiceChip';
 import { showToast, TOAST_SHORT_MS } from '../../common/utils/Toast';
 import { SYS_TOP_INSET_KEY, SYS_BOTTOM_INSET_KEY } from '../../common/utils/ImmersiveWindow';
@@ -17,7 +18,6 @@ import {
 } from '../../common/ui/ImmersiveLightMaterial';
 import { buildImmersiveTitleBarStyle } from '../../common/ui/ImmersiveTitleBarStyle';
 
-const LOG_TAG: string = '[ArkDO][PmCompose]';
 const USER_SEARCH_LIMIT: number = 8;
 const SEARCH_DEBOUNCE_MS: number = 280;
 
@@ -40,6 +40,7 @@ export struct PrivateMessageComposePage {
   // 从用户主页/卡片进入时预填的收件人(单人)。为空就是全新私信。
   initialRecipient: string = '';
   onBack: () => void = () => {};
+  isRouteActive: () => boolean = () => true;
 
   @State private recipients: string[] = [];
   @State private recipientInput: string = '';
@@ -47,11 +48,30 @@ export struct PrivateMessageComposePage {
   @State private title: string = '';
   @State private body: string = '';
   @State private sending: boolean = false;
+  @State private sent: boolean = false;
+  @State private editorExpired: boolean = false;
+  private unsubscribeEditorSession?: () => void = undefined;
+  private pageActive: boolean = false;
+  private pageEpoch: number = 0;
+  private sessionVersion: number = -1;
+  private siteEpoch: number = -1;
   private searchTimer: number = -1;
   // 联想请求序号:丢弃过期响应(边打字边搜,后发先至会把旧结果盖上来)。
   private searchSeq: number = 0;
 
   aboutToAppear(): void {
+    this.pageActive = true;
+    this.pageEpoch++;
+    this.sessionVersion = SessionEventBus.getCurrentVersion();
+    this.siteEpoch = CurrentSite.epoch;
+    this.editorExpired = false;
+    this.unsubscribeEditorSession?.();
+    this.unsubscribeEditorSession = SessionEventBus.subscribe(() => {
+      if (!this.pageActive) return;
+      // 版本变化未必已确认同一账号，不自动重新绑定旧表单或重发未知结果。
+      this.editorExpired = true;
+      this.pageEpoch++;
+    });
     const seed: string = this.initialRecipient.trim();
     if (seed.length > 0) {
       this.recipients = [seed];
@@ -59,7 +79,22 @@ export struct PrivateMessageComposePage {
   }
 
   aboutToDisappear(): void {
+    this.unsubscribeEditorSession?.();
+    this.unsubscribeEditorSession = undefined;
+    this.pageActive = false;
+    this.pageEpoch++;
+    this.searchSeq++;
     this.clearSearchTimer();
+  }
+
+  private isPageCurrent(epoch: number): boolean {
+    return this.pageActive && !this.editorExpired && epoch === this.pageEpoch &&
+      this.sessionVersion === SessionEventBus.getCurrentVersion() && CurrentSite.isCurrentEpoch(this.siteEpoch);
+  }
+
+  private goBack(): void {
+    this.aboutToDisappear();
+    this.onBack();
   }
 
   private clearSearchTimer(): void {
@@ -70,6 +105,9 @@ export struct PrivateMessageComposePage {
   }
 
   private addRecipient(username: string): void {
+    this.clearSearchTimer();
+    this.searchSeq++;
+    this.suggestions = [];
     const name: string = username.trim().replace(/^@/, '');
     if (name.length === 0) {
       return;
@@ -97,9 +135,11 @@ export struct PrivateMessageComposePage {
 
   private onRecipientInputChanged(value: string): void {
     this.recipientInput = value;
+    this.searchSeq++;
+    this.suggestions = [];
     this.clearSearchTimer();
     const term: string = value.trim().replace(/^@/, '');
-    if (term.length === 0) {
+    if (term.length === 0 || !this.isPageCurrent(this.pageEpoch) || !this.isRouteActive()) {
       this.suggestions = [];
       return;
     }
@@ -111,26 +151,29 @@ export struct PrivateMessageComposePage {
 
   private async searchUsers(term: string): Promise<void> {
     const bridge: JsonNetworkClient | undefined = this.bridge;
-    if (bridge === undefined) {
+    const epoch: number = this.pageEpoch;
+    if (bridge === undefined || !this.isPageCurrent(epoch) || !this.isRouteActive()) {
       return;
     }
-    this.searchSeq++;
-    const seq: number = this.searchSeq;
-    const result: NetworkResult<User[]> =
-      await new UserProfileService(bridge).searchUsers(term, USER_SEARCH_LIMIT);
-    if (seq !== this.searchSeq) {
-      return;
+    const seq: number = ++this.searchSeq;
+    try {
+      const result: NetworkResult<User[]> =
+        await new UserProfileService(bridge).searchUsers(term, USER_SEARCH_LIMIT);
+      if (!this.isPageCurrent(epoch) || !this.isRouteActive() || seq !== this.searchSeq) {
+        return;
+      }
+      // 手输完整用户名仍可添加；联想失败不打断输入。
+      this.suggestions = result.success && result.data !== undefined ? result.data : [];
+    } catch (_) {
+      if (this.isPageCurrent(epoch) && this.isRouteActive() && seq === this.searchSeq) {
+        this.suggestions = [];
+      }
     }
-    if (!result.success || result.data === undefined) {
-      // 联想失败不打断输入:手输完整用户名仍可添加。
-      this.suggestions = [];
-      return;
-    }
-    this.suggestions = result.data;
   }
 
   private async send(): Promise<void> {
-    if (this.sending) {
+    const epoch: number = this.pageEpoch;
+    if (this.sending || this.sent || !this.isPageCurrent(epoch) || !this.isRouteActive()) {
       return;
     }
     if (!LoginGate.ensureLoggedIn()) {
@@ -151,21 +194,50 @@ export struct PrivateMessageComposePage {
       return;
     }
     this.sending = true;
-    const result: NetworkResult<CreateTopicOutcome> = await new TopicService(bridge)
-      .createPrivateMessage(this.recipients, raw, this.title.trim());
-    this.sending = false;
-    if (!result.success) {
-      showToast(this.getUIContext(), friendlyFailure(result, { subject: '私信', action: '发送' }), 2500);
-      Log.i(`${LOG_TAG} send failed recipients=${this.recipients.join(',')} ${rawFailure(result)}`);
-      return;
+    try {
+      const result: NetworkResult<CreateTopicOutcome> = await new TopicService(bridge)
+        .createPrivateMessage(this.recipients.slice(), raw, this.title.trim());
+      if (!this.isPageCurrent(epoch)) {
+        return;
+      }
+      // 被另一目的页覆盖时也记住明确成功，返回本页后显示“已发送”，不可重复提交。
+      this.sent = result.success;
+      if (!this.isRouteActive()) {
+        return;
+      }
+      if (!result.success) {
+        showToast(this.getUIContext(), friendlyFailure(result, { subject: '私信', action: '发送' }), 2500);
+        return;
+      }
+      showToast(this.getUIContext(), '私信已发送', TOAST_SHORT_MS);
+      this.goBack();
+    } catch (_) {
+      if (this.isPageCurrent(epoch) && this.isRouteActive()) {
+        showToast(this.getUIContext(), '发送结果未能确认，请先检查私信列表，勿重复发送', 2500);
+      }
+    } finally {
+      if (this.isPageCurrent(epoch)) {
+        this.sending = false;
+      }
     }
-    showToast(this.getUIContext(), '私信已发送', TOAST_SHORT_MS);
-    this.onBack();
   }
 
   build() {
     HdsNavigation() {
-      this.Content()
+      if (this.editorExpired) {
+        Column() {
+          Text('会话已更新，请返回后重新打开私信；如已发送，请先检查私信列表，勿重复发送。')
+            .fontSize(14)
+            .fontColor($r('app.color.text_secondary'))
+          Button('返回')
+            .margin({ top: 12 })
+            .onClick(() => { this.goBack(); })
+        }
+        .width('100%')
+        .padding(24)
+      } else {
+        this.Content()
+      }
     }
     .titleBar({
       avoidLayoutSafeArea: requiresHdsLayoutSafeAreaAvoidance(ImmersiveLightArea.TITLE_BAR),
@@ -179,7 +251,7 @@ export struct PrivateMessageComposePage {
           icon: $r('sys.symbol.chevron_left'),
           label: '返回',
           action: () => {
-            this.onBack();
+            this.goBack();
           }
         },
         menu: {
@@ -187,7 +259,7 @@ export struct PrivateMessageComposePage {
             content: {
               icon: $r('sys.symbol.paperplane'),
               label: '发送',
-              isEnabled: !this.sending,
+              isEnabled: !this.editorExpired && !this.sending && !this.sent,
               action: () => {
                 this.send();
               }
@@ -314,7 +386,7 @@ export struct PrivateMessageComposePage {
           .height(240)
           .margin({ left: 12, right: 12, top: 10 })
 
-        Button(this.sending ? '发送中…' : '发送')
+        Button(this.sent ? '已发送' : (this.sending ? '发送中…' : '发送'))
           .width('calc(100% - 24vp)')
           .height(44)
           .fontSize(15)
@@ -323,7 +395,7 @@ export struct PrivateMessageComposePage {
           .backgroundColor($r('app.color.brand'))
           .borderRadius(22)
           .margin({ left: 12, right: 12, top: 14 })
-          .enabled(!this.sending)
+          .enabled(!this.sending && !this.sent)
           .onClick(() => {
             this.send();
           })
