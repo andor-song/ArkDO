@@ -3,7 +3,7 @@ import { AppConstants, LinuxDoConstants } from '../../common/constants/AppConsta
 import { APP_IS_WIDE_STORAGE_KEY, APP_SPLIT_NAV_BAR_WIDTH_STORAGE_KEY, BreakpointManager,
   SPLIT_NAV_BAR_MAX_WIDTH } from '../../common/utils/BreakpointManager';
 import { ActivityRouteParam, AppRouteName, BadgesRouteParam, BookmarksRouteParam, buildActivityRouteParam, buildBadgesRouteParam, buildBookmarksRouteParam, buildDraftsRouteParam, buildDohSettingsRouteParam, buildMuteSettingsRouteParam, isMuteSettingsRouteParam, MuteSettingsRouteParam, buildFollowingFeedRouteParam, isFollowingFeedRouteParam, FollowingFeedRouteParam, buildStorageSettingsRouteParam, buildPmComposeRouteParam, isPmComposeRouteParam, PmComposeRouteParam, buildPushSettingsRouteParam, buildNetworkSettingsRouteParam, buildDiagnosticsSettingsRouteParam, buildReadingFontSizeSettingsRouteParam,
-  buildTopicListStyleSettingsRouteParam, buildLevelProgressRouteParam, buildNotificationsRouteParam, buildProfileEditRouteParam, buildProfileRouteParam, buildReadTopicsRouteParam, buildSettingsRouteParam, buildSolvedRouteParam, buildTopicDetailRouteParam, buildTopicDetailDraftRouteParam, buildTopicDetailEditDraftRouteParam, buildUserHistoryRouteParam, buildUserProfileRouteParam, buildWebRouteParam, isActivityRouteParam, isBadgesRouteParam, isBookmarksRouteParam, isDraftsRouteParam, DraftsRouteParam, isProfileEditRouteParam, isSolvedRouteParam, isTopicDetailRouteParam, isUserHistoryRouteParam, isUserProfileRouteParam, isWebRouteParam, LevelProgressRouteParam, ProfileEditRouteParam, SolvedRouteParam, TopicDetailRouteParam, UserHistoryRouteParam, UserProfileRouteParam, WebRouteParam, FollowListRouteParam, buildFollowListRouteParam, isFollowListRouteParam, MessagesRouteParam, buildMessagesRouteParam, isMessagesRouteParam, ChatRouteParam, buildChatRouteParam, isChatRouteParam } from '../../navigation/AppRoutes';
+  buildTopicListStyleSettingsRouteParam, buildLevelProgressRouteParam, buildNotificationsRouteParam, buildProfileEditRouteParam, buildProfileRouteParam, buildReadTopicsRouteParam, buildSettingsRouteParam, buildSolvedRouteParam, buildTopicDetailRouteParam, buildTopicDetailDraftRouteParam, buildTopicDetailEditDraftRouteParam, buildUserHistoryRouteParam, buildUserProfileRouteParam, buildWebRouteParam, isActivityRouteParam, isBadgesRouteParam, isBookmarksRouteParam, isDraftsRouteParam, DraftsRouteParam, isProfileEditRouteParam, isSolvedRouteParam, isTopicDetailRouteParam, isUserHistoryRouteParam, isUserProfileRouteParam, isWebRouteParam, LevelProgressRouteParam, ProfileEditRouteParam, SolvedRouteParam, TopicDetailRouteParam, UserHistoryRouteParam, UserProfileRouteParam, WebRouteParam, FollowListRouteParam, buildFollowListRouteParam, isFollowListRouteParam, buildMessagesRouteParam, isMessagesRouteParam, ChatRouteParam, buildChatRouteParam, isChatRouteParam } from '../../navigation/AppRoutes';
 import { LinkRouter, LinkTarget, LinkTargetKind } from '../../services/content/LinkRouter';
 import { DownloadService } from '../../services/content/DownloadService';
 import { DownloadEventBus, DownloadResult } from '../../services/content/DownloadEventBus';
@@ -54,7 +54,7 @@ import { ensureTagIconsLoaded } from '../components/TagIconRegistry';
 import { CfChallengePage } from './CfChallengePage';
 import { HomePage } from './HomePage';
 import { LoginPage } from './LoginPage';
-import { NotificationPage } from './NotificationPage';
+import { MessageCenterPage, MessageCenterSection, MessageCenterHostState } from './MessageCenterPage';
 import { ProfilePage } from './ProfilePage';
 import { SettingsPage } from './SettingsPage';
 import { DohSettingsPage } from './DohSettingsPage';
@@ -88,7 +88,6 @@ import { UserProfilePage } from './UserProfilePage';
 import { SolvedPostsPage } from './SolvedPostsPage';
 import { UserHistoryListPage } from './UserHistoryListPage';
 import { FollowersListPage } from './FollowersListPage';
-import { MessageInboxPage } from './MessageInboxPage';
 import { ChatPage } from './ChatPage';
 import { TopicDetailPage } from './TopicDetailPage';
 import { QUICK_ACTION_COMPOSE, QUICK_ACTION_NOTIFICATIONS, QUICK_ACTION_SEARCH, quickActionOfToken } from '../../services/quickaction/QuickAction';
@@ -96,7 +95,7 @@ import { bumpTick, COMPOSER_OVERLAY_BACK_TICK_KEY, COMPOSER_OVERLAY_VISIBLE_KEY,
   DRAFTS_COMPOSER_VISIBLE_KEY, DRAFTS_REFRESH_TICK_KEY, IMAGE_VIEWER_BACK_TICK_KEY, IMAGE_VIEWER_VISIBLE_KEY,
   HOME_COMPOSER_REQUEST_KEY, HOME_COMPOSER_VISIBLE_KEY, PROFILE_DRAFT_COUNT_KEY, PROFILE_PM_BACK_TICK_KEY, PROFILE_PM_VISIBLE_KEY,
   QUICK_ACTION_KEY, SEARCH_OVERLAY_BACK_TICK_KEY, SEARCH_OVERLAY_VISIBLE_KEY, SETTINGS_DOH_TICK,
-  CATEGORY_SHEET_VISIBLE_KEY } from '../../common/constants/StorageKeys';
+  CATEGORY_SHEET_VISIBLE_KEY, MESSAGE_CENTER_HOST_TICK } from '../../common/constants/StorageKeys';
 import { DraftEventBus } from '../../services/draft/DraftEventBus';
 import { WebViewPage } from './WebViewPage';
 import { showToast as promptToast } from '../../common/utils/Toast';
@@ -189,24 +188,24 @@ export struct RootTabPage {
   @State private showSearchFlow: boolean = false;
   // 系统返回键信号:SearchFlow 不进主 Navigation 栈,由 Index @Entry 拦截后 bump,SearchFlow 自己处理。
   @StorageProp(SEARCH_OVERLAY_BACK_TICK_KEY) private searchBackTick: number = 0;
-  @State private isArkWebReady: boolean = false;
+  @State @Watch('onMessageCenterHostChanged') private isArkWebReady: boolean = false;
   // 宿主真就绪信号:仅在 onReady(onPageEnd,executor 已挂)时自增。isArkWebReady 会被看门狗/失败路径
   // 提前置真且烧掉 false→true 跳变,导致真就绪时首页的 @Watch(isArkWebReady) 不再触发、列表卡在失败态;
   // 用这个独立单调计数专门驱动「真就绪后重拉列表」,与 UI 解锁标志解耦。
-  @State private hostReadyEpoch: number = 0;
+  @State @Watch('onMessageCenterHostChanged') private hostReadyEpoch: number = 0;
   private hostReadySequence: number = 0;
   // 每个站点代次只写回一次冷启动备份;重连共用完成中的任务,避免旧 session 覆盖新 cookie。
   private authRestoreSiteEpoch: number = -1;
   private authRestoreTask?: Promise<void> = undefined;
-  @State private currentUser?: User = undefined;
+  @State @Watch('onMessageCenterHostChanged') private currentUser?: User = undefined;
   // 侧栏自选的标签与版块(current_user.sidebar_tags / sidebar_category_ids),首页筛选抽屉用。
   // 独立于 currentUser 持有,不是图省事:它有两个更新源——会话检查(权威,会改登录态)与通知轮询
   // 的静默快照(绝不能碰登录态)。单独存这两份,轮询那条路就不必去复制/合并整个 User,
   // 也就没有「哪天 User 加了字段忘了同步」的坑。
   @State private sidebarTags: SidebarTag[] = [];
   @State private sidebarCategoryIds: number[] = [];
-  @State private isCheckingSession: boolean = false;
-  @State private hasCheckedSession: boolean = false;
+  @State @Watch('onMessageCenterHostChanged') private isCheckingSession: boolean = false;
+  @State @Watch('onMessageCenterHostChanged') private hasCheckedSession: boolean = false;
   private bridge: ArkWebNetworkBridge = new ArkWebNetworkBridge();
   private activeRoot: boolean = false;
   private notificationService: NotificationService = new NotificationService(this.bridge);
@@ -234,7 +233,7 @@ export struct RootTabPage {
   // 旧请求返回后会自动启动最新一轮,避免旧的「未登录」结果覆盖刚登录状态。
   private sessionCheckQueued: boolean = false;
   // 上次会话检查是否失败(CF 盾/网络原因,状态可能不真实),下拉刷新/回前台时据此补查。
-  private lastSessionCheckFailed: boolean = false;
+  @State @Watch('onMessageCenterHostChanged') private lastSessionCheckFailed: boolean = false;
   // 匿名振数(策略 B):只有「404 且 cookie 探测不确定」才累加,第二次才真正清态;
   // 任何登录成功/确认匿名/切站都会清零。见 services/auth/SessionVerdict.ets 与设计文档。
   private anonymousStrikes: number = 0;
@@ -800,28 +799,44 @@ export struct RootTabPage {
       }
       .hideTitleBar(true)
       .backgroundColor($r('app.color.page_bg'))
-    } else if (name === AppRouteName.NOTIFICATIONS) {
+    } else if (name === AppRouteName.NOTIFICATIONS || (name === AppRouteName.MESSAGES && isMessagesRouteParam(param))) {
       NavDestination() {
-        NotificationPage({
+        MessageCenterPage({
           bridge: this.bridge,
           isArkWebReady: this.isArkWebReady,
+          hostReadyEpoch: this.hostReadyEpoch,
+          username: this.currentUser?.username ?? '',
+          isLoggedIn: this.currentUser !== undefined,
+          isCheckingSession: this.isCheckingSession,
+          hasCheckedSession: this.hasCheckedSession,
+          sessionCheckFailed: this.lastSessionCheckFailed,
+          initialSection: name === AppRouteName.MESSAGES ? MessageCenterSection.PRIVATE : MessageCenterSection.REMINDERS,
+          readHostState: () => this.readMessageCenterHostState(),
           onBack: () => {
             this.popNavigation();
           },
           onOpenTopic: (topicId: number, slug: string | undefined, title: string, postNumber?: number) => {
             this.openTopicDetailById(topicId, slug, title, postNumber, postNumber !== undefined);
           },
-          // 通知的两条额外分流:聊天通知进原生聊天页(与私信收件箱同一入口),
-          // 「有人关注了你」这类没帖子的通知进发起人主页。判据在 NotificationRouting。
           onOpenChat: (channelId: number, title: string) => {
             this.openChat(channelId, title);
           },
           onOpenUser: (username: string) => {
             this.openUserProfile(username, '', '', 0);
+          },
+          onComposePrivateMessage: () => {
+            this.navPathStack.pushPath(new NavPathInfo(AppRouteName.PM_COMPOSE, buildPmComposeRouteParam('')));
+          },
+          onOpenFollowingFeed: () => {
+            this.openFollowingFeed();
+          },
+          onRetrySession: () => {
+            this.checkCurrentUser();
           }
         })
       }
       .hideTitleBar(true)
+      .onShown(() => { bumpTick(MESSAGE_CENTER_HOST_TICK); })
       // NavDestination 自身背景默认铺满含状态栏区域;统一为 page_bg,让各二级页顶部状态栏
       // 与页内头部/导航栏同色(否则暗色下露出默认浅底,与内容不一致)。
       .backgroundColor($r('app.color.page_bg'))
@@ -852,7 +867,7 @@ export struct RootTabPage {
           onOpenDrafts: (username: string) => {
             this.navPathStack.pushPath(new NavPathInfo(AppRouteName.DRAFTS, buildDraftsRouteParam(username)));
           },
-          // 私信收件箱已原生化:进原生收件箱页(GET /u/{username}/messages.json)。
+          // 兼容原私信入口,进入统一消息中心的「私信」分区;身份始终取当前账号。
           onOpenMessages: (username: string) => {
             this.navPathStack.pushPath(new NavPathInfo(AppRouteName.MESSAGES, buildMessagesRouteParam(username)));
           },
@@ -1358,32 +1373,6 @@ export struct RootTabPage {
       // NavDestination 自身背景默认铺满含状态栏区域;统一为 page_bg,让各二级页顶部状态栏
       // 与页内头部/导航栏同色(否则暗色下露出默认浅底,与内容不一致)。
       .backgroundColor($r('app.color.page_bg'))
-    } else if (name === AppRouteName.MESSAGES && isMessagesRouteParam(param)) {
-      NavDestination() {
-        MessageInboxPage({
-          bridge: this.bridge,
-          isArkWebReady: this.isArkWebReady,
-          username: (param as MessagesRouteParam).username,
-          onBack: () => {
-            this.popNavigation();
-          },
-          onOpenTopic: (topicId: number, title: string) => {
-            this.openTopicDetailById(topicId, undefined, title, undefined, undefined);
-          },
-          // Chat 直聊会话:原生聊天页(气泡+输入+实时,不再走 WebView)。channelId=topicId。
-          onOpenChat: (channelId: number, title: string) => {
-            this.openChat(channelId, title);
-          },
-          onComposePrivateMessage: () => {
-            this.navPathStack.pushPath(new NavPathInfo(AppRouteName.PM_COMPOSE,
-              buildPmComposeRouteParam('')));
-          }
-        })
-      }
-      .hideTitleBar(true)
-      // NavDestination 自身背景默认铺满含状态栏区域;统一为 page_bg,让各二级页顶部状态栏
-      // 与页内头部/导航栏同色(否则暗色下露出默认浅底,与内容不一致)。
-      .backgroundColor($r('app.color.page_bg'))
     } else if (name === AppRouteName.CHAT && isChatRouteParam(param)) {
       NavDestination() {
         ChatPage({
@@ -1787,7 +1776,7 @@ export struct RootTabPage {
   }
 
   // ===== 底部飞书式导航栏 =====
-  // 通过 Navigation interception 的 didShow 跟踪栈顶:一级 tab(首页/分类/通知/我的)
+  // 通过 Navigation interception 的 didShow 跟踪栈顶:一级 tab(话题/板块/消息/我的)
   // 在 navBar 或对应路由在栈顶时显示 TabBar,进详情/Web/设置等二级页隐藏。
   private installBottomTabInterception(): void {
     if (this.bottomTabInterceptionSet) {
@@ -1813,7 +1802,7 @@ export struct RootTabPage {
     // 一级 tab 的 NavDestination:显示并同步选中。其余一律隐藏。
     const ctx: NavDestinationContext = to as NavDestinationContext;
     const topName: string = ctx.pathInfo.name;
-    if (topName === AppRouteName.NOTIFICATIONS) {
+    if (topName === AppRouteName.NOTIFICATIONS || topName === AppRouteName.MESSAGES) {
       this.showBottomTab = true;
       this.bottomTabIndex = BottomTabId.NOTIFICATIONS;
       return;
@@ -1824,6 +1813,24 @@ export struct RootTabPage {
       return;
     }
     this.showBottomTab = false;
+  }
+
+  // Navigation 会保留目的页子树,普通输入属性不能保证跨账号/恢复时更新。
+  // 这里只发内存变更信号,中心经 getter 读取根页的实时会话,不使用旧路由携带的用户名。
+  private onMessageCenterHostChanged(): void {
+    bumpTick(MESSAGE_CENTER_HOST_TICK);
+  }
+
+  private readMessageCenterHostState(): MessageCenterHostState {
+    return {
+      username: this.currentUser?.username ?? '',
+      isLoggedIn: this.currentUser !== undefined,
+      isCheckingSession: this.isCheckingSession,
+      hasCheckedSession: this.hasCheckedSession,
+      sessionCheckFailed: this.lastSessionCheckFailed,
+      isArkWebReady: this.isArkWebReady,
+      hostReadyEpoch: this.hostReadyEpoch
+    };
   }
 
   // 认领并执行长按图标的快捷入口。@Watch(热启动)与 aboutToAppear(冷启动)共用这一个入口。
@@ -2344,18 +2351,13 @@ export struct RootTabPage {
     }
     this.stopNotificationPolling();
     this.stopSessionWatchdog();
-    if (tokenDeclaredDead) {
-      await this.handleDeadToken(requestId);
-      if (requestId !== this.sessionCheckSequence || !CurrentSite.isCurrentEpoch(epoch)) {
-        return;
-      }
-    }
+    // 已确认匿名,界面身份立即清除。密钥库处置可跨帧,不能在等待时重新挂载旧账号面板。
+    this.currentUser = undefined;
     this.sessionCheckQueued = false;
     this.anonymousStrikes = 0;
     this.lastSessionCheckFailed = false;
     this.hasSelfHealedNetwork = false;
     this.hasCheckedSession = true;
-    this.currentUser = undefined;
     this.clearIdentitySnapshot();
     this.applySidebarPrefs(undefined);
     LoginGate.setLoggedIn(false);
@@ -2363,6 +2365,12 @@ export struct RootTabPage {
     AppStorage.setOrCreate(PROFILE_DRAFT_COUNT_KEY, 0);
     NotificationEventBus.publish({ unread: 0, highPriority: 0 });
     this.pushCoordinator.resetReconcileState();
+    if (tokenDeclaredDead) {
+      await this.handleDeadToken(requestId);
+      if (requestId !== this.sessionCheckSequence || !CurrentSite.isCurrentEpoch(epoch)) {
+        return;
+      }
+    }
     this.updateSessionWatchdog();
     Log.i(`${LOG_TAG} confirmed anonymous applied dead=${tokenDeclaredDead}`);
   }
@@ -2390,9 +2398,6 @@ export struct RootTabPage {
       return;
     }
 
-    this.isCheckingSession = false;
-    this.hasCheckedSession = true;
-
     // 会话落地判据见 SessionVerdict:服务端正面证据一次即清(2xx 无 current_user,或 404 且
     // 带回 Discourse-Logged-Out),证据不足的 404 降级为 anonymous-unconfirmed 要两振才清。
     const probe: SessionProbe | undefined = result.success ? result.data : undefined;
@@ -2404,7 +2409,10 @@ export struct RootTabPage {
         this.bridge.suspendMessageBus();
       }
       // 直接落地本次证据,不能再发一次请求后丢失原始拒签头。
-      await this.applyConfirmedAnonymous(requestId, probe.tokenDeclaredDead === true);
+      const cleanup: Promise<void> = this.applyConfirmedAnonymous(requestId, probe.tokenDeclaredDead === true);
+      this.isCheckingSession = false;
+      this.hasCheckedSession = true;
+      await cleanup;
       this.startQueuedSessionCheckIfNeeded();
       return;
     }
@@ -2422,6 +2430,9 @@ export struct RootTabPage {
       LoginGate.setLoggedIn(true);
       LoginGate.setUserPrivileges(
         user.trustLevel !== undefined ? user.trustLevel : 0, user.admin === true || user.moderator === true);
+      // 先提交新身份再放开读者,避免 A→B 时短暂重新挂载 A 的列表。
+      this.isCheckingSession = false;
+      this.hasCheckedSession = true;
       Log.i(`${LOG_TAG} current user checked loggedIn=true username=${user.username} hasAvatar=${user.avatarTemplate !== undefined}`);
       NotificationEventBus.publish({
         unread: user.unreadNotifications !== undefined ? user.unreadNotifications : 0,
@@ -2445,6 +2456,8 @@ export struct RootTabPage {
     const previousStrikes: number = this.anonymousStrikes;
     this.anonymousStrikes = verdict !== undefined ? nextAnonymousStrikes(verdict, this.anonymousStrikes) : 0;
     this.lastSessionCheckFailed = true;
+    this.isCheckingSession = false;
+    this.hasCheckedSession = true;
     // 第一振(404 待确认)后立刻复探一次:第二振马上到,真登出仍是秒级落地而不是等 5 分钟。
     if (verdict === 'anonymous-unconfirmed' && previousStrikes === 0 && this.sessionConfirmTimer === -1) {
       this.sessionConfirmTimer = setTimeout(() => {
@@ -2598,8 +2611,9 @@ export struct RootTabPage {
     this.sessionCheckSequence++;
     Log.i(`${LOG_TAG} network session recheck upgraded to logged-in username=${user.username}`);
     this.anonymousStrikes = 0;
-    this.lastSessionCheckFailed = false;
+    // 与权威检查一致：先提交新身份，再清除失败门闩，避免读者观察到旧账号。
     this.currentUser = user;
+    this.lastSessionCheckFailed = false;
     this.applySidebarPrefs(user);
     AppStorage.setOrCreate(PROFILE_DRAFT_COUNT_KEY, user.draftCount !== undefined ? user.draftCount : 0);
     LoginGate.setLoggedIn(true);

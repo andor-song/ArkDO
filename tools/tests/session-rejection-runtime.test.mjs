@@ -98,7 +98,7 @@ function fixture() {
     'updateSessionWatchdog', 'updateAuthStashTimer', 'shouldRunSessionWatchdog', 'stopSessionWatchdog',
     'checkCurrentUser', 'startQueuedSessionCheckIfNeeded', 'applySessionUpgradeOnly',
     'startNotificationPolling', 'stopNotificationPolling', 'clearIdentitySnapshot', 'saveIdentitySnapshot',
-    'handleSessionRejected', 'applyConfirmedAnonymous'];
+    'handleSessionRejected', 'applyConfirmedAnonymous', 'readMessageCenterHostState'];
   const bodies = methods.flatMap(name => {
     const declaration = new RegExp(`^  (?:private )?(?:async )?${name}\\(`, 'm').exec(pageSource);
     // New methods intentionally do not exist during RED; the integrated assertions still run.
@@ -244,6 +244,74 @@ test('a network recheck applies its own decisive rejection without losing eviden
   assert.equal(f.loggedIn(), false);
   assert.equal(f.page.currentUser, undefined);
   assert.equal(f.store.isMarkedDead({}, '_t', 'old-token'), true);
+});
+
+// Observe every host-state assignment, including intermediate states. A retained
+// NavDestination can react to any of these before the next network await ends.
+function observeMessageReaders(page) {
+  const readable = [];
+  for (const field of ['isCheckingSession', 'hasCheckedSession', 'currentUser', 'lastSessionCheckFailed']) {
+    let value = page[field];
+    Object.defineProperty(page, field, { configurable: true, get: () => value, set(next) {
+      value = next;
+      const state = page.readMessageCenterHostState();
+      if (state.isArkWebReady && state.hasCheckedSession && !state.isCheckingSession
+        && !state.sessionCheckFailed && state.isLoggedIn) readable.push(state.username);
+    } });
+  }
+  return readable;
+}
+
+test('failed identity confirmation keeps the display snapshot but never reopens message readers', async () => {
+  const f = fixture(), readable = observeMessageReaders(f.page);
+  f.responses.push(response(503));
+  await f.page.checkCurrentUser();
+  assert.equal(f.page.currentUser.username, 'example', 'profile snapshot may survive a network error');
+  assert.equal(f.page.readMessageCenterHostState().sessionCheckFailed, true);
+  assert.deepEqual(readable, [], 'an unconfirmed snapshot is not an account scope for private readers');
+  f.responses.push(response(200, '{"current_user":{"id":8,"username":"bob"}}'));
+  await f.page.checkCurrentUser();
+  assert.equal(f.page.readMessageCenterHostState().sessionCheckFailed, false);
+  assert.deepEqual([...new Set(readable)], ['bob']);
+});
+
+test('a successful account switch publishes the new identity before reopening message readers', async () => {
+  const f = fixture(), readable = observeMessageReaders(f.page);
+  f.responses.push(response(200, '{"current_user":{"id":8,"username":"bob"}}'));
+  await f.page.checkCurrentUser();
+  assert.deepEqual([...new Set(readable)], ['bob']);
+});
+
+test('a network upgrade reopens message readers only after committing the confirmed identity', async () => {
+  const f = fixture();
+  f.page.hasCheckedSession = true;
+  f.page.lastSessionCheckFailed = true;
+  const readable = observeMessageReaders(f.page);
+  f.responses.push(response(200, '{"current_user":{"id":8,"username":"bob"}}'));
+  await f.page.applySessionUpgradeOnly();
+  assert.equal(f.page.lastSessionCheckFailed, false);
+  assert.deepEqual([...new Set(readable)], ['bob'], 'never reopen the previous account while clearing a failed check');
+});
+
+test('confirmed anonymity hides the old identity before asynchronous credential quarantine completes', async () => {
+  const f = fixture(), readable = observeMessageReaders(f.page);
+  const load = f.context.AuthSecretStore.load;
+  let release;
+  f.context.AuthSecretStore.load = async alias => {
+    const value = await load(alias);
+    await new Promise(resolve => { release = resolve; });
+    return value;
+  };
+  f.responses.push(response(404, undefined, true));
+  const check = f.page.checkCurrentUser();
+  await flush();
+  const hiddenWhileWaiting = f.page.currentUser === undefined;
+  const readsWhileWaiting = readable.slice();
+  f.context.AuthSecretStore.load = load;
+  release();
+  await check;
+  assert.equal(hiddenWhileWaiting, true);
+  assert.deepEqual(readsWhileWaiting, []);
 });
 
 for (const [name, raw] of [

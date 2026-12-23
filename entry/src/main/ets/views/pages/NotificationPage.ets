@@ -43,6 +43,10 @@ export struct NotificationPage {
   @StorageProp(SYS_TOP_INSET_KEY) private sysTopInset: number = 0;
   bridge: JsonNetworkClient | undefined = undefined;
   isArkWebReady: boolean = false;
+  // 消息中心显式传入账号作用域;接口本身按宿主当前会话读取。
+  username: string = '';
+  embedded: boolean = false;
+  @Prop @Watch('onRefreshRequested') refreshVersion: number = 0;
   onBack: () => void = () => {};
   // postNumber:通知指向的具体楼层,详情页据此定位并高亮;无楼层的通知(徽章等)为 undefined。
   onOpenTopic: (topicId: number, slug: string | undefined, title: string, postNumber?: number) => void = () => {};
@@ -65,6 +69,9 @@ export struct NotificationPage {
   @State private notLoggedIn: boolean = false;
   private api?: NotificationApi = undefined;
   private loading: boolean = false;
+  private mounted: boolean = false;
+  private requestVersion: number = 0;
+  private retryInitial: boolean = true;
   private scroller: Scroller = new Scroller();
   private chipScroller: Scroller = new Scroller();
   // 「整页重载」撞上在途请求时记的账:请求收尾后补拉一次(与首页 pendingSessionRefresh 同一手法)。
@@ -74,6 +81,7 @@ export struct NotificationPage {
   private unsubscribeBecameLoggedIn?: () => void = undefined;
 
   aboutToAppear(): void {
+    this.mounted = true;
     if (this.bridge) {
       this.api = new NotificationApi(this.bridge);
     }
@@ -83,63 +91,77 @@ export struct NotificationPage {
       this.unsubscribeBecameLoggedIn();
       this.unsubscribeBecameLoggedIn = undefined;
     }
-    this.unsubscribeBecameLoggedIn = LoginGate.subscribeBecameLoggedIn(() => {
-      this.notLoggedIn = false;
-      // 登录态刚翻真:直接重拉首页列表(此时 cookie 已带 _t,不会再见 403)。
-      this.loadInitial();
-    });
+    // 嵌入消息中心时由宿主的实时账号作用域负责重建,不在账号尚未确定时抢先发私有请求。
+    if (!this.embedded) {
+      this.unsubscribeBecameLoggedIn = LoginGate.subscribeBecameLoggedIn(() => {
+        this.notLoggedIn = false;
+        this.loadInitial();
+      });
+    }
     this.loadInitial();
   }
 
   aboutToDisappear(): void {
+    this.mounted = false;
+    this.requestVersion++;
+    this.pendingReload = false;
+    this.loading = false;
     if (this.unsubscribeBecameLoggedIn) {
       this.unsubscribeBecameLoggedIn();
       this.unsubscribeBecameLoggedIn = undefined;
     }
   }
 
+  private onRefreshRequested(): void {
+    this.loadInitial();
+  }
+
   build() {
-    HdsNavigation() {
+    if (this.embedded) {
       this.Content()
-    }
-    .titleBar({
-      avoidLayoutSafeArea: requiresHdsLayoutSafeAreaAvoidance(ImmersiveLightArea.TITLE_BAR),
-      enableComponentSafeArea: requiresHdsComponentSafeArea(ImmersiveLightArea.TITLE_BAR),
-      style: buildImmersiveTitleBarStyle({ enableRefreshOffsetChange: true }),
-      content: {
-        title: {
-          mainTitle: '通知'
-        },
-        backIcon: {
-          icon: $r('sys.symbol.chevron_left'),
-          label: '返回',
-          action: () => {
-            this.onBack();
-          }
-        },
-        menu: this.hasUnread() ? {
-          value: [{
-            content: {
-              icon: $r('sys.symbol.checkmark'),
-              label: '全部已读',
-              isEnabled: true,
-              action: () => {
-                this.markAllRead();
-              }
-            }
-          }]
-        } : undefined
+    } else {
+      HdsNavigation() {
+        this.Content()
       }
-    })
-    .bindToScrollable([this.scroller])
-    .titleMode(HdsNavigationTitleMode.MINI)
-    // 只当标题栏容器用,不参与分栏(分栏由 RootTabPage 根 Navigation 负责)。默认 Auto 会在
-    // 宽度 ≥600vp 时自切 Split——平板横屏右详情栏就会多出一条可拖的分割线,菜单也被挤到线左边。
-    .mode(NavigationMode.Stack)
-    .ignoreLayoutSafeArea([LayoutSafeAreaType.SYSTEM], [LayoutSafeAreaEdge.TOP, LayoutSafeAreaEdge.BOTTOM])
-    .width('100%')
-    .height('100%')
-    .backgroundColor($r('app.color.page_bg_gray'))
+      .titleBar({
+        avoidLayoutSafeArea: requiresHdsLayoutSafeAreaAvoidance(ImmersiveLightArea.TITLE_BAR),
+        enableComponentSafeArea: requiresHdsComponentSafeArea(ImmersiveLightArea.TITLE_BAR),
+        style: buildImmersiveTitleBarStyle({ enableRefreshOffsetChange: true }),
+        content: {
+          title: {
+            mainTitle: '提醒'
+          },
+          backIcon: {
+            icon: $r('sys.symbol.chevron_left'),
+            label: '返回',
+            action: () => {
+              this.onBack();
+            }
+          },
+          menu: this.hasUnread() ? {
+            value: [{
+              content: {
+                icon: $r('sys.symbol.checkmark'),
+                label: '全部已读',
+                isEnabled: true,
+                action: () => {
+                  this.markAllRead();
+                }
+              }
+            }]
+          } : undefined
+        }
+      })
+      .bindToScrollable([this.scroller])
+      .titleMode(HdsNavigationTitleMode.MINI)
+      // 只当标题栏容器用,不参与分栏(分栏由 RootTabPage 根 Navigation 负责)。默认 Auto 会在
+      // 宽度 ≥600vp 时自切 Split——平板横屏右详情栏就会多出一条可拖的分割线,菜单也被挤到线左边。
+      .mode(NavigationMode.Stack)
+      .ignoreLayoutSafeArea([LayoutSafeAreaType.SYSTEM], [LayoutSafeAreaEdge.TOP, LayoutSafeAreaEdge.BOTTOM])
+      .width('100%')
+      .height('100%')
+      .backgroundColor($r('app.color.page_bg_gray'))
+    }
   }
 
   @Builder
@@ -150,32 +172,37 @@ export struct NotificationPage {
         // 用户就被困在「暂无通知」里换不回别的筛选(只能退出重进)。
         // 未登录除外:任何筛选都是 403,chips 只会把一个说不清的入口摆在那儿。
         if (!this.notLoggedIn) {
-          Blank()
-            .height(immersiveTitleBarContentTopSpacer(this.sysTopInset))
+          if (!this.embedded) {
+            Blank()
+              .height(immersiveTitleBarContentTopSpacer(this.sysTopInset))
+          }
           this.FilterChips()
         }
         // 未登录:显示「去登录」引导(带登录按钮),而不是「加载失败」。登录成功后订阅回调自动重拉。
         if (this.notLoggedIn) {
           this.LoginGuide()
         } else {
-          LoadStateView({
-            isLoading: this.isInitialLoading,
-            loadingText: '加载中…',
-            message: this.message.length > 0 ? this.message : '通知加载失败,请重试',
-            showRetry: this.loadFailed,
-            // 筛选后的空态要说「这一类没有」而不是「没有通知」,并且给一句换回去的话——
-            // 与已读/未读那几个 feed 的空态同一口径(参见 1.0.12 的改动)。
-            emptyTitle: this.filterKey === NOTIFICATION_FILTER_ALL ? '暂无通知' : '这个类型下暂无通知',
-            emptySubtitle: this.filterKey === NOTIFICATION_FILTER_ALL ? '' : '换其他类型看看,或点「全部」',
-            onRetry: () => {
-              this.loadInitial();
-            }
-          })
+          Column() {
+            LoadStateView({
+              isLoading: this.isInitialLoading,
+              loadingText: '加载中…',
+              message: this.message.length > 0 ? this.message : '提醒加载失败,请重试',
+              showRetry: this.loadFailed,
+              // 筛选后的空态要说「这一类没有」而不是「没有通知」,并且给一句换回去的话——
+              // 与已读/未读那几个 feed 的空态同一口径(参见 1.0.12 的改动)。
+              emptyTitle: this.filterKey === NOTIFICATION_FILTER_ALL ? '暂无提醒' : '这个类型下暂无提醒',
+              emptySubtitle: this.filterKey === NOTIFICATION_FILTER_ALL ? '' : '换其他类型看看,或点「全部」',
+              onRetry: () => {
+                this.loadInitial();
+              }
+            })
+          }
+          .width('100%')
+          .layoutWeight(1)
         }
       }
       .width('100%')
       .height('100%')
-      .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])
     } else {
       Refresh({ refreshing: this.isRefreshing, promptText: '刷新中' }) {
         List({ scroller: this.scroller }) {
@@ -193,25 +220,36 @@ export struct NotificationPage {
             }, (item: NotificationItem) => `${item.id}_${item.read}`)
 
             ListItem() {
-              ListFooter({
-                isLoading: this.isLoadingMore,
-                hasMore: this.hasMore,
-                endText: '已到底',
-                accentColor: $r('app.color.brand'),
-                textColor: $r('app.color.text_secondary')
-              })
+              if (this.loadFailed) {
+                Column({ space: 8 }) {
+                  Text(this.message)
+                    .fontSize(13)
+                    .fontColor($r('app.color.text_secondary'))
+                  Button('重试加载')
+                    .onClick(() => { this.retryLoad(); })
+                }
+                .width('100%')
+                .padding(16)
+              } else {
+                ListFooter({
+                  isLoading: this.isLoadingMore,
+                  hasMore: this.hasMore,
+                  endText: '已到底',
+                  accentColor: $r('app.color.brand'),
+                  textColor: $r('app.color.text_secondary')
+                })
+              }
             }
           }
         }
         .width('100%')
-        .height(`calc(100% + ${immersiveTitleBarContentTopSpacer(this.sysTopInset)}vp)`)
-        .position({ x: 0, y: -immersiveTitleBarContentTopSpacer(this.sysTopInset) })
+        .height(this.embedded ? '100%' : `calc(100% + ${immersiveTitleBarContentTopSpacer(this.sysTopInset)}vp)`)
+        .position({ x: 0, y: this.embedded ? 0 : -immersiveTitleBarContentTopSpacer(this.sysTopInset) })
         .clip(false)
         .scrollBar(BarState.Off)
         // 一级 tab 页底部有飞书式导航栏悬浮覆盖;列表尾部留出 TabBar 高度,最后一条不被遮。
         // 宽屏双栏下 TabBar 隐藏,不预留封底空档。
-        .contentEndOffset(this.appIsWide ? 0 : BOTTOM_TAB_BAR_HEIGHT)
-        .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])
+        .contentEndOffset(this.embedded || this.appIsWide ? 0 : BOTTOM_TAB_BAR_HEIGHT)
         .onReachEnd(() => {
           this.loadMore();
         })
@@ -219,7 +257,6 @@ export struct NotificationPage {
       .width('100%')
       .height('100%')
       .clip(false)
-      .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])
       .onRefreshing(() => {
         this.loadInitial();
       })
@@ -229,8 +266,10 @@ export struct NotificationPage {
   @Builder
   private TitleBarListHeader() {
     Column() {
-      Blank()
-        .height(immersiveTitleBarContentTopSpacer(this.sysTopInset))
+      if (!this.embedded) {
+        Blank()
+          .height(immersiveTitleBarContentTopSpacer(this.sysTopInset))
+      }
       // 列表分支的筛选条挂在分组头部(而不是列表外面的固定行):
       // 本页用 position(y:-spacer) 让列表顶到状态栏、内容从标题栏下滑过,固定行会跟这个
       // 负偏移打架;挂头部则与占位 Blank 同一段,滚动关系保持单一。
@@ -243,6 +282,18 @@ export struct NotificationPage {
   @Builder
   private FilterChips() {
     Column() {
+      if (this.embedded && this.hasUnread()) {
+        Row() {
+          Blank()
+          Button('全部已读')
+            .fontSize(13)
+            .fontColor($r('app.color.ld_accent'))
+            .backgroundColor(Color.Transparent)
+            .onClick(() => { this.markAllRead(); })
+        }
+        .width('100%')
+        .margin({ bottom: 4 })
+      }
       List({ scroller: this.chipScroller }) {
         ForEach(NOTIFICATION_FILTER_OPTIONS, (option: NotificationFilterOption) => {
           ListItem() {
@@ -285,7 +336,10 @@ export struct NotificationPage {
   // 于是本地那个 0 是假象,下一次轮询 / MessageBus 拿权威值一覆盖,数字就「反弹」回原样
   // (进通知页 → 返回 → 数字涨回去)。现在只有「确实把某条读掉了」才动数字,见 handleItemClick。
   private async loadInitial(): Promise<void> {
-    if (!this.api) {
+    if (!this.mounted) {
+      return;
+    }
+    if (!this.api || !this.isArkWebReady) {
       this.message = '正在准备请求环境';
       this.isRefreshing = false;
       return;
@@ -306,11 +360,13 @@ export struct NotificationPage {
     this.isInitialLoading = isFirstLoad;
     this.isRefreshing = !isFirstLoad;
     this.loadFailed = false;
+    this.retryInitial = true;
+    const version: number = ++this.requestVersion;
     try {
       const result: NetworkResult<NotificationItem[]> =
         await this.api.load(PAGE_SIZE, 0, true, notificationFilterTypeNames(requestedFilter));
 
-      if (requestedFilter !== this.filterKey) {
+      if (!this.mounted || version !== this.requestVersion || requestedFilter !== this.filterKey) {
         // 在途期间切了筛选:这批是旧筛选的结果,丢掉(补拉在 finally 里排队)。
         Log.i(`${LOG_TAG} drop stale initial load ${requestedFilter} -> ${this.filterKey}`);
         return;
@@ -320,8 +376,10 @@ export struct NotificationPage {
         if (result.notLoggedIn) {
           // 未登录(403 not_logged_in):这是「引导登录」而非「重试」——显示登录按钮,不显示重试。
           this.notLoggedIn = true;
+          this.items = [];
+          this.hasMore = false;
           this.loadFailed = false;
-          this.message = '登录后即可查看通知';
+          this.message = '登录后即可查看提醒';
           Log.i(`${LOG_TAG} initial load not logged in status=${result.statusCode}`);
           return;
         }
@@ -329,28 +387,33 @@ export struct NotificationPage {
         this.loadFailed = true;
         // 与其余列表页同一套分类:挑战/断网/请求环境没就绪/站点限流各有各的说法,
         // 不再一律「通知加载失败」——那会让「还没选论坛」看起来像网络故障。
-        this.message = friendlyFailure(result, { subject: '通知', action: '加载' });
+        this.message = friendlyFailure(result, { subject: '提醒', action: '加载' });
         Log.i(`${LOG_TAG} initial load failed ${rawFailure(result)}`);
         return;
       }
 
       this.items = result.data;
+      this.notLoggedIn = false;
       this.hasMore = result.data.length >= PAGE_SIZE;
       this.message = '';
     } finally {
-      this.loading = false;
-      this.isInitialLoading = false;
-      this.isRefreshing = false;
-      this.drainPendingReload();
+      if (this.mounted && version === this.requestVersion) {
+        this.loading = false;
+        this.isInitialLoading = false;
+        this.isRefreshing = false;
+        this.drainPendingReload();
+      }
     }
   }
 
   private async loadMore(): Promise<void> {
-    if (!this.api || this.loading || !this.hasMore || this.items.length === 0) {
+    if (!this.mounted || !this.api || this.loading || this.loadFailed || !this.hasMore || this.items.length === 0) {
       return;
     }
     this.loading = true;
     this.isLoadingMore = true;
+    this.retryInitial = false;
+    const version: number = ++this.requestVersion;
 
     const requestedFilter: string = this.filterKey;
     // 偏移在发请求那一刻取:翻页必须带同一份筛选条件,否则这一页是「别的集合」的第 N 条。
@@ -359,12 +422,21 @@ export struct NotificationPage {
       const result: NetworkResult<NotificationItem[]> =
         await this.api.load(PAGE_SIZE, offset, false, notificationFilterTypeNames(requestedFilter));
 
-      if (requestedFilter !== this.filterKey) {
+      if (!this.mounted || version !== this.requestVersion || requestedFilter !== this.filterKey) {
         // 翻页途中切了筛选:这一页属于旧筛选,不能接进列表(新旧混排比少一页难看得多)。
         Log.i(`${LOG_TAG} drop stale page ${requestedFilter} -> ${this.filterKey}`);
         return;
       }
       if (!result.success || result.data === undefined) {
+        if (result.notLoggedIn) {
+          this.items = [];
+          this.notLoggedIn = true;
+          this.hasMore = false;
+          this.loadFailed = false;
+          return;
+        }
+        this.loadFailed = true;
+        this.message = friendlyFailure(result, { subject: '提醒', action: '加载' });
         Log.i(`${LOG_TAG} load more failed status=${result.statusCode}`);
         return;
       }
@@ -375,20 +447,31 @@ export struct NotificationPage {
       this.items = this.items.concat(result.data);
       this.hasMore = result.data.length >= PAGE_SIZE;
     } finally {
-      this.loading = false;
-      this.isLoadingMore = false;
-      this.drainPendingReload();
+      if (this.mounted && version === this.requestVersion) {
+        this.loading = false;
+        this.isLoadingMore = false;
+        this.drainPendingReload();
+      }
     }
   }
 
   // 把在途期间攒下的重载补做掉。放 finally 而不是各条 return 前:
   // loadInitial 有四个出口,漏一个就永久停在「chip 高亮了但列表还是旧的」那种状态。
   private drainPendingReload(): void {
-    if (!this.pendingReload) {
+    if (!this.mounted || !this.pendingReload) {
       return;
     }
     this.pendingReload = false;
     this.loadInitial();
+  }
+
+  private retryLoad(): void {
+    this.loadFailed = false;
+    if (this.retryInitial) {
+      this.loadInitial();
+    } else {
+      this.loadMore();
+    }
   }
 
   // 切筛选:先换高亮、清空结果集,再重取。清空不是多余的一步 ——

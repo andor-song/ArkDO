@@ -3,9 +3,9 @@ import { SYS_BOTTOM_INSET_KEY } from '../../common/utils/ImmersiveWindow';
 import { BOTTOM_TAB_BAR_HEIGHT } from '../../common/theme/Metrics';
 
 // ===== 飞书/微信式底部导航栏 =====
-// 4 个一级 tab 等分:首页 / 分类 / 通知 / 我的。选中深色高亮、未选中灰色,
-// 顶部 1vp 分隔线、底部跟随 HOME 指示条安全区。通知 tab 订阅事件总线显示红点角标。
-// 分类 tab 用 2×2 四格方块(square_grid_2x2)图标,表意「分类筛选」。
+// 4 个一级 tab 等分:话题 / 板块 / 消息 / 我的。选中深色高亮、未选中灰色,
+// 顶部 1vp 分隔线、底部跟随 HOME 指示条安全区。消息 tab 订阅提醒未读事件显示红点角标。
+// 板块 tab 用 2×2 四格方块(square_grid_2x2)图标。
 // 悬浮在 RootTabPage 根 Stack 底部,选中态由宿主单向驱动(@Prop current),
 // 仅四个一级 tab 在栈顶时由宿主挂载。
 
@@ -22,7 +22,7 @@ export enum BottomTabId {
   PROFILE = 3
 }
 
-const TAB_LABELS: string[] = ['首页', '分类', '通知', '我的'];
+const TAB_LABELS: string[] = ['话题', '板块', '消息', '我的'];
 
 @Component
 export struct BottomTabBar {
@@ -52,7 +52,7 @@ export struct BottomTabBar {
     switch (index) {
       case BottomTabId.HOME: return $r('sys.symbol.house');
       case BottomTabId.CATEGORIES: return $r('sys.symbol.square_grid_2x2');
-      case BottomTabId.NOTIFICATIONS: return $r('sys.symbol.bell_fill');
+      case BottomTabId.NOTIFICATIONS: return $r('sys.symbol.message_fill');
       case BottomTabId.PROFILE: return $r('sys.symbol.person');
       default: return $r('sys.symbol.house');
     }
@@ -62,7 +62,7 @@ export struct BottomTabBar {
     switch (index) {
       case BottomTabId.HOME: return $r('sys.symbol.house');
       case BottomTabId.CATEGORIES: return $r('sys.symbol.square_grid_2x2');
-      case BottomTabId.NOTIFICATIONS: return $r('sys.symbol.bell');
+      case BottomTabId.NOTIFICATIONS: return $r('sys.symbol.message');
       case BottomTabId.PROFILE: return $r('sys.symbol.person');
       default: return $r('sys.symbol.house');
     }
@@ -97,7 +97,7 @@ export struct BottomTabBar {
           .fontSize(TAB_ICON_SIZE)
           .fontColor([index === this.current ? $r('app.color.tab_fg_on') : $r('app.color.tab_fg_off')])
           .renderingStrategy(SymbolRenderingStrategy.SINGLE)
-        // 未读红点:仅通知 tab 且未读 >0 时显示(简洁飞书风,数字在顶部铃铛与通知页内)。
+        // 未读红点目前代表站内提醒,不把私信或聊天数量混算到提醒数量里。
         if (index === BottomTabId.NOTIFICATIONS && this.unread > 0) {
           Circle()
             .width(7)

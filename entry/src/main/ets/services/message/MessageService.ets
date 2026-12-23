@@ -5,12 +5,9 @@ import { ChallengeState, JsonNetworkClient, NetworkResult } from '../network/Net
 import { forwardFailure, unexpectedResponse } from '../network/NetworkResults';
 import { HtmlText } from '../content/HtmlText';
 
-// 私信收件箱服务。
-//
-// 数据源按站点能力自适应,先试 Chat 再落 PM:
-//   - Chat 源:GET /chat/api/me/channels。linux.do 等启用 Discourse Chat 的站点,
-//     私信会话实际存放在 chat 直聊频道(direct_message_channels[])里,传统私信主题收件箱
-//     往往是空的。响应结构:
+// 消息中心的两个独立数据源,不相互回退或混合分页:
+//   - 聊天:GET /chat/api/me/channels,读取 direct_message_channels 中的单聊/群聊。
+//     响应结构:
 //       {
 //         public_channels: [...],            // 公开频道,忽略
 //         direct_message_channels: [{
@@ -25,8 +22,8 @@ import { HtmlText } from '../content/HtmlText';
 //       }
 //   - PM 源:GET /topics/private-messages/{username}.json → topic_list.topics[],
 //     兼容 user_message_topics[] 旧形态。
-// 打开聊天页走 /chat/c/{title}/{id}(通用 WebViewPage);PM 会话走原生主题详情页。
-const LOG_TAG: string = '[ArkDO][Message]';
+// 聊天进入原生 ChatPage;PM 进入原生主题详情页。
+const PM_PAGE_SIZE: number = 30;
 
 // 单个 PM 会话(可 null)。旧版 topic_list 壳里的发帖人引用字段。
 interface DiscourseMessageTopic {
@@ -66,6 +63,7 @@ interface DiscourseUserBrief {
 interface DiscourseMessageTopicList {
   topics?: DiscourseMessageTopic[];
   more_topics_url?: string;
+  per_page?: number;
 }
 
 interface DiscourseMessageResponse {
@@ -132,19 +130,8 @@ export class MessageService {
     this.bridge = bridge;
   }
 
-  // 私信列表一页。page 从 1 起。优先 Chat 源;Chat 请求失败或无直聊频道时回退传统 PM。
-  async getInbox(username: string, page: number): Promise<NetworkResult<MessageInboxPage>> {
-    const chatTry: NetworkResult<MessageInboxPage> = await this.tryChatInbox();
-    if (chatTry.success && chatTry.data !== undefined && chatTry.data.threads.length > 0) {
-      return chatTry;
-    }
-    // Chat 没有会话(可能是未启用 chat 的站点,或真的一条都没有):
-    // 落到传统 PM 收件箱兜底。首页走 PM,更多页继续走 PM。
-    return this.getPmInbox(username, page);
-  }
-
-  // Chat 直聊频道列表 → 会话行。失败(未启用 chat/无权限/结构变化)返回失败,由外层回落。
-  private async tryChatInbox(): Promise<NetworkResult<MessageInboxPage>> {
+  // Chat 直聊频道列表 → 会话行。保留该数据源自身的权限/验证/网络错误。
+  async getChatInbox(): Promise<NetworkResult<MessageInboxPage>> {
     const path: string = '/chat/api/me/channels';
     const response: NetworkResult<string> = await this.bridge.getJson(path);
     if (!response.success) {
@@ -157,7 +144,11 @@ export class MessageService {
 
     try {
       const payload: ChatMeChannelsResponse = JSON.parse(response.data) as ChatMeChannelsResponse;
-      const channels: ChatChannel[] = payload.direct_message_channels ?? [];
+      if (!Array.isArray(payload.direct_message_channels)) {
+        return unexpectedResponse<MessageInboxPage>(response.statusCode, response.challengeState,
+          '站点聊天响应缺少会话列表。');
+      }
+      const channels: ChatChannel[] = payload.direct_message_channels;
       const threads: MessageThread[] = [];
       for (let index: number = 0; index < channels.length; index++) {
         const channel: ChatChannel = channels[index];
@@ -165,11 +156,11 @@ export class MessageService {
         if (channelId === undefined) {
           continue;
         }
-        // 标题:频道 title(群聊为群名,单聊为对方用户名),空则退回「私信」。
+        // 标题:频道 title(群聊为群名,单聊为对方用户名),空则退回「聊天」。
         const rawTitle: string = channel.title && channel.title.length > 0
           ? channel.title : (channel.unicode_title && channel.unicode_title.length > 0
             ? channel.unicode_title : '');
-        const displayTitle: string = rawTitle.length > 0 ? HtmlText.decodeEntities(rawTitle) : '私信';
+        const displayTitle: string = rawTitle.length > 0 ? HtmlText.decodeEntities(rawTitle) : '聊天';
         // 参与者:直聊对象(自己除外)。
         const chatables: ChatUser[] = channel.chatable?.users ?? [];
         const participants: User[] = [];
@@ -232,7 +223,7 @@ export class MessageService {
     }
   }
 
-  // 聊天页 WebView 地址:/chat/c/{channel_title}/{channel_id}。
+  // 聊天频道的站点地址,同时用作行的数据源标记;点击行仍进入原生聊天页。
   // 与 Discourse 前端一致:公开频道是 /chat/c/{slug}/{id},直聊频道 title 常为对方用户名。
   private buildChatChannelUrl(channel: ChatChannel): string {
     const title: string = channel.title && channel.title.length > 0
@@ -244,10 +235,11 @@ export class MessageService {
 
   // ==================== PM 源(传统私信主题收件箱)====================
 
-  // 收件箱一页。page 从 1 起(?page=N),走 list 控制器私信列表端点。
-  // hasMore 优先按响应里 more_topics_url 是否有值判定。
-  private async getPmInbox(username: string, page: number): Promise<NetworkResult<MessageInboxPage>> {
-    const path: string = `/topics/private-messages/${encodeURIComponent(username)}.json?page=${page}`;
+  // 原生列表 page 从 1 起;Discourse TopicQuery 的 page 从 0 起,在此转换。
+  // more_topics_url 优先,无该字段时按响应 per_page(默认 30)及 total 判定。
+  async getPrivateInbox(username: string, page: number): Promise<NetworkResult<MessageInboxPage>> {
+    const serverPage: number = Math.max(0, page - 1);
+    const path: string = `/topics/private-messages/${encodeURIComponent(username)}.json?page=${serverPage}`;
     const response: NetworkResult<string> = await this.bridge.getJson(path);
     if (!response.success) {
       return forwardFailure<MessageInboxPage>(response);
@@ -259,7 +251,11 @@ export class MessageService {
 
     try {
       const payload: DiscourseMessageResponse = JSON.parse(response.data) as DiscourseMessageResponse;
-      const raw: DiscourseMessageTopic[] = payload.user_message_topics ?? payload.topic_list?.topics ?? [];
+      const raw: DiscourseMessageTopic[] | undefined = payload.user_message_topics ?? payload.topic_list?.topics;
+      if (!Array.isArray(raw)) {
+        return unexpectedResponse<MessageInboxPage>(response.statusCode, response.challengeState,
+          '站点收件箱响应缺少私信列表。');
+      }
       const userDict: Map<number, DiscourseUserBrief> = new Map<number, DiscourseUserBrief>();
       const briefs: DiscourseUserBrief[] = payload.users ?? [];
       for (let index: number = 0; index < briefs.length; index++) {
@@ -298,11 +294,14 @@ export class MessageService {
         });
       }
 
-      const total: number = typeof payload.total === 'number' ? payload.total : raw.length;
       const moreUrl: string | undefined = payload.topic_list?.more_topics_url;
-      const hasMore: boolean = (typeof moreUrl === 'string' && moreUrl.length > 0)
-        || threads.length < total
-        || raw.length >= 50;
+      const reportedPageSize: number | undefined = payload.topic_list?.per_page;
+      const pageSize: number = typeof reportedPageSize === 'number' && reportedPageSize > 0
+        ? reportedPageSize : PM_PAGE_SIZE;
+      const hasMore: boolean = raw.length > 0 && ((typeof moreUrl === 'string' && moreUrl.length > 0)
+        || (typeof payload.total === 'number'
+          ? serverPage * pageSize + raw.length < payload.total
+          : raw.length >= pageSize));
       return {
         success: true,
         statusCode: response.statusCode,

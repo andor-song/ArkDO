@@ -47,6 +47,10 @@ export const DRAFTS_REFRESH_TICK_KEY: string = 'draftsRefreshTick';
 // 「我的」页草稿角标。单独绑定 AppStorage，避免页面藏在 Navigation 栈中时 @Prop 对象停留在旧快照。
 export const PROFILE_DRAFT_COUNT_KEY: string = 'profileDraftCount';
 
+// 根页账号/会话及宿主就绪状态变更,或消息中心重新可见。中心通过实时 getter 重读状态,
+// 不依赖 Navigation 保留子树中可能停在旧快照的输入属性,也不持久化私有账号数据。
+export const MESSAGE_CENTER_HOST_TICK: string = 'messageCenterHostTick';
+
 // 长按图标快捷入口(发帖 / 搜索 / 通知)。
 //
 // QUICK_ACTION_KEY 是 EntryAbility 写入、RootTabPage 消费的**令牌**:快捷入口要在冷启动就生效,

@@ -243,13 +243,13 @@ export interface UserActivityPage {
   hasMore: boolean;
 }
 
-// 关注/粉丝列表里的一行:用户 + 当前登录者是否已关注 TA(列表接口的 is_followed 字段)。
+// 列表用户 + 当前登录者是否已关注 TA。BasicUserSerializer 通常不提供关系,未知时不允许行内 toggle。
 export interface FollowUserItem {
   user: User;
-  isFollowed: boolean;
+  isFollowed?: boolean;
 }
 
-// 一页关注/粉丝列表(discourse-follow 插件 /u/{username}/followers.json 与 /following.json)。
+// discourse-follow /u/{username}/follow/{followers|following}.json 返回完整列表,hasMore 为 false。
 export interface FollowListPage {
   items: FollowUserItem[];
   hasMore: boolean;

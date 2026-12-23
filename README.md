@@ -27,9 +27,11 @@ ArkDO 是 LINUX DO 社区的**非官方**第三方客户端，由社区成员 [@
 
 ## 界面
 
+底部导航为 **话题 · 板块 · 消息 · 我的**。「消息」集中提供提醒、私信、聊天和佬友入口。以下截图为历史版本展示，尚未重新拍摄本轮导航与消息中心界面，不作为当前送审截图。
+
 <div align="center">
 
-| 首页 | 版块 | 话题详情 |
+| 话题 | 板块 | 话题详情 |
 | :--: | :--: | :--: |
 | <img src="docs/screenshots/home-light.jpg" width="220" /> | <img src="docs/screenshots/categories-light.jpg" width="220" /> | <img src="docs/screenshots/topic-light.jpg" width="220" /> |
 | <img src="docs/screenshots/home-dark.jpg" width="220" /> | <img src="docs/screenshots/categories-dark.jpg" width="220" /> | <img src="docs/screenshots/topic-dark.jpg" width="220" /> |
@@ -77,8 +79,10 @@ ArkDO 是 LINUX DO 社区的**非官方**第三方客户端，由社区成员 [@
 - 个人主页、用户动态（我的话题 / 回复 / 点赞）、徽章墙
 - 静音 / 忽略用户（忽略可选时长，到期自动恢复；入口按服务端权限位显示）
 - 等级进度（读取 connect.linux.do 的升级要求）
-- 通知中心，覆盖 30+ 种通知类型（含 Boost、Follow），可按类型筛选（回复 / 提及 / 私信 / 点赞）
-- 未读数在头像挖孔胶囊上显数、底栏「通知」红点提示（不是铃铛角标）
+- 消息中心：提醒 / 私信 / 聊天 / 佬友四个栏目；提醒覆盖 30+ 种通知类型（含 Boost、Follow），可按类型筛选（回复 / 提及 / 私信 / 点赞）
+- 私信读取 Discourse 私信话题收件箱，聊天独立读取 Discourse Chat 私聊 / 群聊列表，两者不互相回退或混充；私信支持原生新建与话题阅读，聊天进入原生聊天页
+- 佬友显示当前账号关注的人，可打开原生用户主页；关注动态单独进入原生动态页。刷新和从详情返回保留当前栏目及提醒筛选
+- 提醒未读数在头像挖孔胶囊上显数、底栏「消息」红点提示（不是私信、聊天的合计未读数，也不是铃铛角标）
 - LINUX DO Credit：余额、最近七日统计与红包中心；独立登录须经账户接口确认，余额过期和统计失败分别提示、分别恢复，不冒充退出或空记录
 
 **阅读体验**
@@ -98,7 +102,7 @@ ArkDO 是 LINUX DO 社区的**非官方**第三方客户端，由社区成员 [@
 - 三态深色模式：跟随系统 / 强制浅色 / 强制深色
 - 平板横屏与折叠屏展开态双栏，竖屏 / 折叠态单栏自适应
 - DoH 自定义 DNS（内置优选服务器可切换与逐条测速，自定义服务器可增删；内置项不可删）
-- 长按应用图标的快捷入口：发帖 / 搜索 / 通知
+- 长按应用图标的快捷入口：发帖 / 搜索 / 消息
 - 「设置 → 诊断日志」网络快照：DoH 与直连实测 + 登录态 + 最近关键日志，一键给排查材料
 
 ## 技术实现
@@ -165,7 +169,7 @@ entry/src/main/ets/
 │   ├── topic/       话题分页、回应、投票
 │   ├── session/     登录态与写操作拦截
 │   ├── push/        系统推送：Push Kit token、中继订阅、通知深链
-│   ├── quickaction/ 长按图标的快捷入口（发帖 / 搜索 / 通知）
+│   ├── quickaction/ 长按图标的快捷入口（发帖 / 搜索 / 消息）
 │   └── ...          auth / bookmark / connect / draft / logging / notification / reading / site / user / web
 └── views/
     ├── pages/       33 个页面
@@ -221,7 +225,7 @@ hvigorw assembleApp -m project -p product=default -p buildMode=release \
 正常情况下 App 会在后台静默过盾。若首页空白超过几秒，会浮现「手动验证」按钮，点进去完成验证即可。也可在「设置 → 刷新 Cloudflare 通行证」主动刷新。
 
 **能发新帖吗？**
-能：发新主题、回复、上传图片/附件/音视频都在原生编辑器里完成，私信也是原生页面（收件箱 + 聊天页）。
+能：发新主题、回复、上传图片/附件/音视频都在原生编辑器里完成。「消息 → 私信」按私信话题阅读与回复；「消息 → 聊天」是独立的 Discourse Chat 原生聊天页，不将私信话题当成聊天频道。
 
 ## 更新日志
 

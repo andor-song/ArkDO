@@ -319,7 +319,7 @@ export function isDraftsRouteParam(param: Object | undefined): boolean {
   return typeof candidate.username === 'string';
 }
 
-// 私信收件箱页参数:当前登录用户名(数据走 /u/{username}/messages.json)。
+// 兼容私信入口参数：进入消息中心的私信栏目；请求身份以根页面实时登录态为准。
 export interface MessagesRouteParam {
   username: string;
 }

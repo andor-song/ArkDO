@@ -6,6 +6,7 @@ import { RelativeTime } from '../../common/utils/RelativeTime';
 import { JsonNetworkClient, NetworkResult } from '../../services/network/NetworkTypes';
 import { friendlyFailure, rawFailure } from '../../services/network/UserFacingError';
 import { MessageService } from '../../services/message/MessageService';
+import { LoginGate } from '../../services/session/LoginGate';
 import { LoadStateView } from '../components/LoadStateView';
 import { UserAvatar } from '../components/UserAvatar';
 import { SYS_TOP_INSET_KEY } from '../../common/utils/ImmersiveWindow';
@@ -22,11 +23,7 @@ import { CARD_RADIUS } from '../../common/theme/Metrics';
 const LOG_TAG: string = '[ArkDO][MessageInboxPage]';
 const PAGE_PADDING: number = 16;
 const AVATAR_SIZE: number = 44;
-// 服务端固定 50 条/页;翻页号从 1 起。
-const PAGE_SIZE: number = 50;
-
-// 私信收件箱:列表页。数据源自适应(MessageService 内部:优先 Chat 直聊频道,
-// 否则回退传统 PM 收件箱)。
+// 私信/聊天列表页。由宿主显式选定数据源,两类消息互不覆盖。
 // 行 = 参与者头像 + 会话标题 + 副行(参与者/@回复数/时间) + 未读蓝点。
 // 点行进目的地按行类型:chat 会话(channelId 有效) → 原生聊天页;否则原生主题详情页。
 @Component
@@ -35,6 +32,9 @@ export struct MessageInboxPage {
   bridge: JsonNetworkClient | undefined = undefined;
   isArkWebReady: boolean = false;
   username: string = '';
+  embedded: boolean = false;
+  @Prop @Watch('onRefreshRequested') refreshVersion: number = 0;
+  inboxKind: 'private' | 'chat' = 'private';
   onBack: () => void = () => {};
   onOpenTopic: (topicId: number, title: string) => void = () => {};
   // 打开原生聊天页(带直聊频道 id 与标题)。chat 会话走它,代替旧 WebView /chat/c/...。
@@ -48,83 +48,114 @@ export struct MessageInboxPage {
   @State private isLoadingMore: boolean = false;
   @State private hasMore: boolean = true;
   @State private loadFailed: boolean = false;
+  @State private notLoggedIn: boolean = false;
   @State private message: string = '';
   private service?: MessageService = undefined;
   private loading: boolean = false;
+  private mounted: boolean = false;
+  private requestVersion: number = 0;
+  private nextPage: number = 2;
+  private retryInitial: boolean = true;
+  private pendingReload: boolean = false;
   private scroller: Scroller = new Scroller();
   // 当前按下的会话行(topicId,0 = 无)。ThreadRow 是 @Builder,不能自带 @State,
   // 所以按下态由页面持有:按下时记 id、抬起/取消时清空。
   @State private pressedThreadId: number = 0;
 
   aboutToAppear(): void {
+    this.mounted = true;
     if (this.bridge) {
       this.service = new MessageService(this.bridge);
     }
     this.loadInitial();
   }
 
+  aboutToDisappear(): void {
+    this.mounted = false;
+    this.requestVersion++;
+    this.pendingReload = false;
+    this.loading = false;
+  }
+
+  private onRefreshRequested(): void {
+    this.loadInitial();
+  }
+
   build() {
-    HdsNavigation() {
+    if (this.embedded) {
       this.Content()
-    }
-    .titleBar({
-      avoidLayoutSafeArea: requiresHdsLayoutSafeAreaAvoidance(ImmersiveLightArea.TITLE_BAR),
-      enableComponentSafeArea: requiresHdsComponentSafeArea(ImmersiveLightArea.TITLE_BAR),
-      style: buildImmersiveTitleBarStyle({ enableRefreshOffsetChange: true }),
-      content: {
-        title: {
-          mainTitle: '私信'
-        },
-        backIcon: {
-          icon: $r('sys.symbol.chevron_left'),
-          label: '返回',
-          action: () => {
-            this.onBack();
-          }
-        },
-        // 「＋」新建私信:收件人自己填、可多人。放在标题栏而不是列表里 ——
-        // 空收件箱时列表里没有可依附的位置,而新建恰恰是空态下最想要的动作。
-        menu: {
-          value: [{
-            content: {
-              icon: $r('sys.symbol.plus'),
-              label: '新建私信',
-              isEnabled: true,
-              action: () => {
-                this.onComposePrivateMessage();
-              }
-            }
-          }]
-        }
+    } else {
+      HdsNavigation() {
+        this.Content()
       }
-    })
-    .bindToScrollable([this.scroller])
-    .titleMode(HdsNavigationTitleMode.MINI)
-    .mode(NavigationMode.Stack)
-    .ignoreLayoutSafeArea([LayoutSafeAreaType.SYSTEM], [LayoutSafeAreaEdge.TOP, LayoutSafeAreaEdge.BOTTOM])
-    .width('100%')
-    .height('100%')
-    .backgroundColor($r('app.color.page_bg_gray'))
+      .titleBar({
+        avoidLayoutSafeArea: requiresHdsLayoutSafeAreaAvoidance(ImmersiveLightArea.TITLE_BAR),
+        enableComponentSafeArea: requiresHdsComponentSafeArea(ImmersiveLightArea.TITLE_BAR),
+        style: buildImmersiveTitleBarStyle({ enableRefreshOffsetChange: true }),
+        content: {
+          title: {
+            mainTitle: this.inboxLabel()
+          },
+          backIcon: {
+            icon: $r('sys.symbol.chevron_left'),
+            label: '返回',
+            action: () => {
+              this.onBack();
+            }
+          },
+          // 「＋」新建私信:收件人自己填、可多人。放在标题栏而不是列表里 ——
+          // 空收件箱时列表里没有可依附的位置,而新建恰恰是空态下最想要的动作。
+          menu: this.inboxKind === 'private' ? {
+            value: [{
+              content: {
+                icon: $r('sys.symbol.plus'),
+                label: '新建私信',
+                isEnabled: true,
+                action: () => {
+                  this.onComposePrivateMessage();
+                }
+              }
+            }]
+          } : undefined
+        }
+      })
+      .bindToScrollable([this.scroller])
+      .titleMode(HdsNavigationTitleMode.MINI)
+      .mode(NavigationMode.Stack)
+      .ignoreLayoutSafeArea([LayoutSafeAreaType.SYSTEM], [LayoutSafeAreaEdge.TOP, LayoutSafeAreaEdge.BOTTOM])
+      .width('100%')
+      .height('100%')
+      .backgroundColor($r('app.color.page_bg_gray'))
+    }
   }
 
   @Builder
   private Content() {
     if (this.threads.length === 0) {
       Column() {
-        LoadStateView({
-          isLoading: this.isInitialLoading,
-          loadingText: '加载中…',
-          message: this.message.length > 0 ? this.message : '加载失败',
-          showRetry: this.loadFailed,
-          emptyTitle: '还没有私信',
-          onRetry: () => {
-            this.loadInitial();
-          }
-        })
+        if (this.notLoggedIn) {
+          Text(`登录后即可查看${this.inboxLabel()}`)
+            .fontSize(15)
+            .fontColor($r('app.color.text_secondary'))
+          Button('立即登录')
+            .margin({ top: 16 })
+            .onClick(() => { LoginGate.requestLogin(); })
+        } else {
+          LoadStateView({
+            isLoading: this.isInitialLoading,
+            loadingText: '加载中…',
+            message: this.message.length > 0 ? this.message : '加载失败',
+            showRetry: this.loadFailed,
+            emptyTitle: this.inboxKind === 'chat' ? '还没有聊天' : '还没有私信',
+            onRetry: () => {
+              this.loadInitial();
+            }
+          })
+        }
       }
       .width('100%')
       .height('100%')
-      .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])
+      .justifyContent(FlexAlign.Center)
     } else {
       Refresh({ refreshing: this.isRefreshing, promptText: '刷新中' }) {
         List({ scroller: this.scroller }) {
@@ -133,22 +164,33 @@ export struct MessageInboxPage {
               ListItem() {
                 this.ThreadRow(item, index)
               }
-            // key 必须并入这一行实际渲染到的一切(本仓 ForumsPage/DohSettingsPage 都踩过):
-            // 按下态由页面级 @State 驱动,key 里不带它时 ForEach 复用旧行、opacity 不会刷新。
+              // key 必须并入这一行实际渲染到的一切(本仓 ForumsPage/DohSettingsPage 都踩过):
+              // 按下态由页面级 @State 驱动,key 里不带它时 ForEach 复用旧行、opacity 不会刷新。
             }, (item: MessageThread, index: number) =>
               `msg_${item.topicId}_${index}_${this.pressedThreadId === item.topicId ? 'p' : 'n'}`)
 
             ListItem() {
-              ListFooter({ isLoading: this.isLoadingMore, hasMore: this.hasMore })
+              if (this.loadFailed) {
+                Column({ space: 8 }) {
+                  Text(this.message)
+                    .fontSize(13)
+                    .fontColor($r('app.color.text_secondary'))
+                  Button('重试加载')
+                    .onClick(() => { this.retryLoad(); })
+                }
+                .width('100%')
+                .padding(16)
+              } else {
+                ListFooter({ isLoading: this.isLoadingMore, hasMore: this.hasMore })
+              }
             }
           }
         }
         .width('100%')
-        .height(`calc(100% + ${immersiveTitleBarContentTopSpacer(this.sysTopInset)}vp)`)
-        .position({ x: 0, y: -immersiveTitleBarContentTopSpacer(this.sysTopInset) })
+        .height(this.embedded ? '100%' : `calc(100% + ${immersiveTitleBarContentTopSpacer(this.sysTopInset)}vp)`)
+        .position({ x: 0, y: this.embedded ? 0 : -immersiveTitleBarContentTopSpacer(this.sysTopInset) })
         .clip(false)
         .scrollBar(BarState.Off)
-        .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])
         .onReachEnd(() => {
           this.loadMore();
         })
@@ -156,7 +198,6 @@ export struct MessageInboxPage {
       .width('100%')
       .height('100%')
       .clip(false)
-      .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])
       .onRefreshing(() => {
         this.loadInitial();
       })
@@ -166,8 +207,10 @@ export struct MessageInboxPage {
   @Builder
   private TitleBarListHeader() {
     Column() {
-      Blank()
-        .height(immersiveTitleBarContentTopSpacer(this.sysTopInset))
+      if (!this.embedded) {
+        Blank()
+          .height(immersiveTitleBarContentTopSpacer(this.sysTopInset))
+      }
     }
     .width('100%')
   }
@@ -282,16 +325,32 @@ export struct MessageInboxPage {
     return {
       id: 0,
       username: 'unknown',
-      displayName: '私信'
+      displayName: this.inboxLabel()
     };
   }
 
   // ==================== 数据加载 ====================
 
+  private inboxLabel(): string {
+    return this.inboxKind === 'chat' ? '聊天' : '私信';
+  }
+
+  private readPage(page: number): Promise<NetworkResult<MessageInboxData>> {
+    const service: MessageService = this.service as MessageService;
+    return this.inboxKind === 'chat' ? service.getChatInbox() : service.getPrivateInbox(this.username, page);
+  }
+
   private async loadInitial(): Promise<void> {
-    if (!this.service || this.loading) {
+    if (!this.mounted) {
+      return;
+    }
+    if (!this.service || !this.isArkWebReady) {
       this.message = '正在准备请求环境';
       this.isRefreshing = false;
+      return;
+    }
+    if (this.loading) {
+      this.pendingReload = true;
       return;
     }
     const isFirstLoad: boolean = this.threads.length === 0;
@@ -299,46 +358,102 @@ export struct MessageInboxPage {
     this.isInitialLoading = isFirstLoad;
     this.isRefreshing = !isFirstLoad;
     this.loadFailed = false;
-
-    const result: NetworkResult<MessageInboxData> = await this.service.getInbox(this.username, 1);
-    this.loading = false;
-    this.isInitialLoading = false;
-    this.isRefreshing = false;
-
-    if (!result.success || result.data === undefined) {
-      this.loadFailed = true;
-      this.message = friendlyFailure(result, { subject: '私信', action: '加载' });
-      Log.i(`${LOG_TAG} initial load failed ${rawFailure(result)}`);
-      return;
+    this.retryInitial = true;
+    const version: number = ++this.requestVersion;
+    try {
+      const result: NetworkResult<MessageInboxData> = await this.readPage(1);
+      if (!this.mounted || version !== this.requestVersion) {
+        return;
+      }
+      if (!result.success || result.data === undefined) {
+        this.applyFailure(result);
+        return;
+      }
+      this.notLoggedIn = false;
+      this.threads = this.mergeThreads([], result.data.threads);
+      this.nextPage = 2;
+      this.hasMore = this.inboxKind === 'private' && result.data.hasMore;
+      this.message = '';
+    } finally {
+      if (this.mounted && version === this.requestVersion) {
+        this.loading = false;
+        this.isInitialLoading = false;
+        this.isRefreshing = false;
+        this.drainPendingReload();
+      }
     }
-
-    this.threads = result.data.threads;
-    this.hasMore = result.data.hasMore;
-    this.message = '';
-    Log.i(`${LOG_TAG} initial loaded count=${this.threads.length} hasMore=${this.hasMore}`);
   }
 
   private async loadMore(): Promise<void> {
-    if (!this.service || this.loading || !this.hasMore || this.threads.length === 0) {
+    if (!this.mounted || !this.service || this.inboxKind === 'chat' || this.loading || this.loadFailed
+      || !this.hasMore || this.threads.length === 0) {
       return;
     }
     this.loading = true;
     this.isLoadingMore = true;
-
-    const page: number = Math.floor(this.threads.length / PAGE_SIZE) + 1;
-    const result: NetworkResult<MessageInboxData> = await this.service.getInbox(this.username, page);
-    this.loading = false;
-    this.isLoadingMore = false;
-
-    if (!result.success || result.data === undefined) {
-      Log.i(`${LOG_TAG} load more failed status=${result.statusCode}`);
-      return;
+    this.retryInitial = false;
+    const page: number = this.nextPage;
+    const version: number = ++this.requestVersion;
+    try {
+      const result: NetworkResult<MessageInboxData> = await this.readPage(page);
+      if (!this.mounted || version !== this.requestVersion) {
+        return;
+      }
+      if (!result.success || result.data === undefined) {
+        this.applyFailure(result);
+        return;
+      }
+      this.threads = this.mergeThreads(this.threads, result.data.threads);
+      this.nextPage = page + 1;
+      this.hasMore = result.data.hasMore;
+      this.message = '';
+    } finally {
+      if (this.mounted && version === this.requestVersion) {
+        this.loading = false;
+        this.isLoadingMore = false;
+        this.drainPendingReload();
+      }
     }
-    if (result.data.threads.length === 0) {
+  }
+
+  private applyFailure(result: NetworkResult<MessageInboxData>): void {
+    if (result.notLoggedIn) {
+      this.threads = [];
       this.hasMore = false;
+      this.notLoggedIn = true;
+      this.loadFailed = false;
       return;
     }
-    this.threads = this.threads.concat(result.data.threads);
-    this.hasMore = result.data.hasMore;
+    this.loadFailed = true;
+    this.message = friendlyFailure(result, { subject: this.inboxLabel(), action: '加载' });
+    Log.i(`${LOG_TAG} load failed ${rawFailure(result)}`);
+  }
+
+  private mergeThreads(current: MessageThread[], incoming: MessageThread[]): MessageThread[] {
+    const seen: Set<number> = new Set<number>();
+    const next: MessageThread[] = [];
+    for (const item of current.concat(incoming)) {
+      if (!seen.has(item.topicId)) {
+        seen.add(item.topicId);
+        next.push(item);
+      }
+    }
+    return next;
+  }
+
+  private retryLoad(): void {
+    this.loadFailed = false;
+    if (this.retryInitial) {
+      this.loadInitial();
+    } else {
+      this.loadMore();
+    }
+  }
+
+  private drainPendingReload(): void {
+    if (this.pendingReload) {
+      this.pendingReload = false;
+      this.loadInitial();
+    }
   }
 }
