@@ -27,11 +27,6 @@ export class SiteCapabilities {
     return CurrentSite.isLinuxDo;
   }
 
-  /** 「反馈与建议」入口。指向写死的 topic id,只在 linux.do 上存在。 */
-  static get feedbackTopic(): boolean {
-    return CurrentSite.isLinuxDo;
-  }
-
   /**
    * 「我的站点」生态站点快捷方式。它的卖点是「复用论坛登录态免登录进生态站点」,
    * 而那依赖 linux.do 作为 OAuth 身份提供方 —— 换站后既没有生态站点可去,

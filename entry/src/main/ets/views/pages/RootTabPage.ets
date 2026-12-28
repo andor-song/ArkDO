@@ -1,5 +1,5 @@
 import { Log } from '../../services/logging/Log';
-import { AppConstants, LinuxDoConstants } from '../../common/constants/AppConstants';
+import { AppConstants } from '../../common/constants/AppConstants';
 import { APP_IS_WIDE_STORAGE_KEY, APP_SPLIT_NAV_BAR_WIDTH_STORAGE_KEY, BreakpointManager,
   SPLIT_NAV_BAR_MAX_WIDTH } from '../../common/utils/BreakpointManager';
 import { ActivityRouteParam, AppRouteName, BadgesRouteParam, BookmarksRouteParam, buildActivityRouteParam, buildBadgesRouteParam, buildBookmarksRouteParam, buildDraftsRouteParam, buildDohSettingsRouteParam, buildMuteSettingsRouteParam, isMuteSettingsRouteParam, MuteSettingsRouteParam, buildFollowingFeedRouteParam, isFollowingFeedRouteParam, FollowingFeedRouteParam, buildStorageSettingsRouteParam, buildPmComposeRouteParam, isPmComposeRouteParam, PmComposeRouteParam, buildPushSettingsRouteParam, buildNetworkSettingsRouteParam, buildDiagnosticsSettingsRouteParam, buildReadingFontSizeSettingsRouteParam,
@@ -965,10 +965,6 @@ export struct RootTabPage {
           },
           onOpenUser: (username: string, displayName: string) => {
             this.openUserProfile(username, displayName, '', 0);
-          },
-          onOpenFeedback: () => {
-            // 标题留空:详情页拉到帖子后自会填真实标题,不必在此硬编码一份易过期的副本。
-            this.openTopicDetailById(LinuxDoConstants.FEEDBACK_TOPIC_ID);
           },
           onOpenPush: () => {
             this.navPathStack.pushPath(new NavPathInfo(AppRouteName.PUSH_SETTINGS, buildPushSettingsRouteParam('settings')));

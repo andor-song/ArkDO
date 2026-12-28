@@ -98,7 +98,4 @@ export class LinuxDoConstants {
   static readonly CREDIT_HOME_URL: string = 'https://credit.linux.do/home';
   // credit.linux.do 的登录态凭证(经 LinuxDO OAuth 换取)。只判存在性,值一律不落代码、不落日志。
   static readonly CREDIT_SESSION_COOKIE: string = 'linux_do_credit_session_id';
-  // 反馈与建议:站内反馈帖 https://linux.do/t/topic/2590051。设置页入口按 id 直开原生详情页,
-  // 用户可就地回帖/点赞(复用登录态与 LoginGate),不走 WebView。
-  static readonly FEEDBACK_TOPIC_ID: number = 2590051;
 }

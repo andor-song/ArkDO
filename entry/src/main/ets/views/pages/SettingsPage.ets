@@ -53,8 +53,6 @@ export struct SettingsPage {
   onBack: () => void = () => {};
   // 关于弹框里"开发者 @JoeyYin"跳原生用户主页(UserProfilePage,按 username 加载),push 由 RootTabPage 注入。
   onOpenUser: (username: string, displayName: string) => void = () => {};
-  // 反馈与建议:打开站内反馈帖的原生详情页。本页拿不到 navPathStack,push 由 RootTabPage 注入。
-  onOpenFeedback: () => void = () => {};
   // 四个分类子页入口:本页不持有 navPathStack,push 均由 RootTabPage 注入。
   onOpenPush: () => void = () => {};
   // 静音的版块与标签:与「通知」同组,但改的是版块/标签维度的通知档位。
@@ -645,18 +643,10 @@ export struct SettingsPage {
     })
   }
 
-  // 关于组:反馈入口直开站内反馈帖;关于弹框展示版本号与开发者链接;诊断日志入口进子页。
   @Builder
   private AboutGroup() {
     this.GroupLabel('关于')
     Column() {
-      // 反馈帖是写死的 topic id,只在 linux.do 上存在;换站后点进去会是一篇无关的帖子。
-      if (SiteCapabilities.feedbackTopic) {
-        this.SettingCell($r('sys.symbol.message'), '反馈与建议', '', () => {
-          this.onOpenFeedback();
-        })
-        this.HairlineInset()
-      }
       this.SettingCell($r('sys.symbol.info_circle'), '关于 ArkDO', this.getVersionLabel(), () => {
         this.aboutDialogController.open();
       })
