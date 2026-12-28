@@ -16,6 +16,7 @@ export class CreditHistoryController {
   error: string = '';
   needsLogin: boolean = false;
   needsVerification: boolean = false;
+  serviceDisabled: boolean = false;
   onChange: () => void = () => {};
   private owner: string = '';
   private ownerVersion: number = -1;
@@ -58,6 +59,7 @@ export class CreditHistoryController {
     const generation: number = this.generation;
     this.loading = true;
     this.error = '';
+    this.serviceDisabled = false;
     this.onChange();
     const result: NetworkResult<CreditHistoryData> = await this.service.load(this.tab, this.nextPage);
     if (this.disposed || generation !== this.generation) { return; }
@@ -80,6 +82,9 @@ export class CreditHistoryController {
       this.hasMore = data.envelopes.length + data.transactions.length > 0 && data.page * data.pageSize < data.total;
       this.nextPage = data.page + 1;
     } else {
+      // 只有经过白名单解析的业务原因表示关闭，不能由 403、展示文案或网络错误推断。
+      this.serviceDisabled = !this.needsLogin && !this.needsVerification &&
+        result.error?.userReason === '红包功能未启用';
       if (this.needsLogin) {
         LdcCreditSession.clearCache();
         this.owner = '';
@@ -113,6 +118,7 @@ export class CreditHistoryController {
     this.hasMore = true;
     this.nextPage = 1;
     this.error = '';
+    this.serviceDisabled = false;
     this.needsLogin = false;
     this.needsVerification = false;
     this.onChange();

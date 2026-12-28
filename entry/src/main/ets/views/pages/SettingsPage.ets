@@ -627,8 +627,10 @@ export struct SettingsPage {
       if (value.length > 0) {
         Text(value)
           .fontSize(13)
-          .fontColor($r('app.color.text_faint'))
-          .margin({ right: 6 })
+          .fontColor($r('app.color.text_secondary'))
+          .constraintSize({ maxWidth: '46%' })
+          .textAlign(TextAlign.End)
+          .margin({ left: 10, right: 6 })
       }
       if (onCellClick !== undefined) {
         this.ChevronIcon()

@@ -2,6 +2,7 @@ import { CreditHistoryData, CreditHistoryTab, isCreditHistoryRequest } from '../
 import { ChallengeState, NetworkFailureKind, NetworkResult } from '../network/NetworkTypes';
 import { forwardFailure, unexpectedFrom, unexpectedResponse } from '../network/NetworkResults';
 import { CreditHistoryParser } from './CreditHistoryParser';
+import { RedEnvelopeParser } from './RedEnvelopeParser';
 
 export interface CreditHistoryClient {
   requestCreditHistory(tab: CreditHistoryTab, page: number): Promise<NetworkResult<string>>;
@@ -23,6 +24,12 @@ export class CreditHistoryService {
     if (!result.success) {
       const failure: NetworkResult<CreditHistoryData> = forwardFailure<CreditHistoryData>(result);
       failure.notLoggedIn = result.statusCode === 401 && result.challengeState === ChallengeState.NONE;
+      if (result.challengeState === ChallengeState.NONE && result.error?.requiresChallenge !== true) {
+        const reason: string = RedEnvelopeParser.businessReason(result.data || '');
+        if (reason.length > 0) {
+          failure.error = unexpectedFrom<CreditHistoryData>(result, 'Credit 红包记录请求失败。', reason).error;
+        }
+      }
       return failure;
     }
     const data: CreditHistoryData | null = CreditHistoryParser.parse(result.data || '', tab);

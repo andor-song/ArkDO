@@ -36,9 +36,11 @@ export struct CreditHistoryPage {
   @State private externalError: string = '';
   @State private needsLogin: boolean = false;
   @State private needsVerification: boolean = false;
+  @State private serviceDisabled: boolean = false;
   private bridge: ArkWebNetworkBridge = new ArkWebNetworkBridge();
   private lifecycle: CreditReadLifecycle = new CreditReadLifecycle();
   private flow?: CreditHistoryController;
+  private recordsScroller: Scroller = new Scroller();
   private active: boolean = false;
   private readGeneration: number = 0;
   private hostReady: boolean = false;
@@ -90,17 +92,14 @@ export struct CreditHistoryPage {
       })
       Column() {
         this.TitleBar()
-        Scroll() {
+        this.TabBar()
+        Scroll(this.recordsScroller) {
           Column({ space: CARD_GAP }) {
-            this.OfficialEntry()
-            this.TabBar()
-            if (this.checking || this.hostLoading || (this.loading && this.envelopes.length + this.transactions.length === 0)) {
-              LoadingProgress().width(36).height(36).color($r('app.color.ld_accent'))
-              Text('正在读取红包记录').fontSize(14).fontColor($r('app.color.text_secondary'))
-            }
             if (this.tab === CreditHistoryTab.TRANSACTIONS) {
-              Text('按创建时间排序。发放支出含手续费；过期退款仅退剩余本金，不退手续费。')
-                .fontSize(12).lineHeight(20).fontColor($r('app.color.text_secondary')).width('100%')
+              if (this.transactions.length > 0) {
+                Text('按创建时间排序。发放支出含手续费；过期退款仅退剩余本金，不退手续费。')
+                  .fontSize(12).lineHeight(20).fontColor($r('app.color.text_secondary')).width('100%')
+              }
               ForEach(this.transactions, (item: CreditTransaction) => {
                 this.TransactionRow(item)
               }, (item: CreditTransaction) => item.id)
@@ -109,14 +108,18 @@ export struct CreditHistoryPage {
                 this.EnvelopeRow(item)
               }, (item: CreditEnvelopeSummary) => item.envelope.id)
             }
-            if (this.error.length > 0) {
-              Text(this.error).fontSize(14).lineHeight(22)
-                .fontColor($r('app.color.text_secondary')).width('100%')
-              Button(this.needsLogin || this.needsVerification ? '登录 / 完成验证' : '重试')
-                .onClick(() => this.needsLogin || this.needsVerification ? this.onLogin() : this.retry())
-            } else if (!this.checking && !this.hostLoading && !this.loading) {
+            if (this.checking || this.hostLoading || this.loading) {
+              Row({ space: 10 }) {
+                LoadingProgress().width(22).height(22).color($r('app.color.ld_accent'))
+                Text('正在读取红包记录').fontSize(14).fontColor($r('app.color.text_secondary'))
+              }.padding(20)
+            } else if (this.serviceDisabled) {
+              this.HistoryNotice('红包功能未启用', 'Credit 暂未开放官方红包。积分乐园里的第三方红包仍可从帖子打开。')
+            } else if (this.error.length > 0) {
+              this.HistoryNotice(this.needsLogin || this.needsVerification ? '需要验证 Credit 账号' : '未能加载红包记录', this.error)
+            } else {
               if (this.envelopes.length + this.transactions.length === 0) {
-                Text('暂无记录').fontSize(15).fontColor($r('app.color.text_secondary')).padding(24)
+                this.HistoryNotice('暂无记录', '')
               } else if (this.hasMore) {
                 Button('加载更多', { type: ButtonType.Normal })
                   .fontColor($r('app.color.ld_accent')).backgroundColor(Color.Transparent)
@@ -124,12 +127,15 @@ export struct CreditHistoryPage {
               } else {
                 Text('已显示全部记录').fontSize(12).fontColor($r('app.color.text_secondary')).padding(12)
               }
+              if (this.tab === CreditHistoryTab.SENT) {
+                this.OfficialEntry()
+              }
             }
           }
           .constraintSize({ maxWidth: 600 }).width('100%')
           .padding({ left: PAGE_MARGIN, right: PAGE_MARGIN, top: 16, bottom: Math.max(24, this.bottomInset) })
         }
-        .layoutWeight(1).width('100%').scrollBar(BarState.Off)
+        .layoutWeight(1).width('100%').scrollBar(BarState.Off).align(Alignment.Top)
       }
       .width('100%').height('100%').padding({ top: this.topInset })
       .backgroundColor($r('app.color.page_bg_gray'))
@@ -161,12 +167,32 @@ export struct CreditHistoryPage {
   }
 
   @Builder
+  private HistoryNotice(title: string, detail: string) {
+    Column({ space: 10 }) {
+      Text(title).fontSize(17).fontWeight(FontWeight.Medium)
+        .fontColor($r('app.color.text_primary')).textAlign(TextAlign.Center)
+      if (detail.length > 0) {
+        Text(detail).fontSize(14).lineHeight(22).textAlign(TextAlign.Center)
+          .fontColor($r('app.color.text_secondary')).constraintSize({ maxWidth: 360 })
+      }
+      if (!this.serviceDisabled && this.error.length > 0) {
+        Button(this.needsLogin || this.needsVerification ? '登录 / 完成验证' : '重试')
+          .height(44).fontSize(15).fontColor(Color.White).backgroundColor($r('app.color.ld_accent'))
+          .padding({ left: 28, right: 28 }).margin({ top: 6 })
+          .onClick(() => this.needsLogin || this.needsVerification ? this.onLogin() : this.retry())
+      }
+    }
+    .width('100%').padding({ left: 22, right: 22, top: 28, bottom: 28 })
+    .borderRadius(CARD_RADIUS).backgroundColor($r('app.color.surface_card'))
+  }
+
+  @Builder
   private OfficialEntry() {
     Column({ space: 8 }) {
       Button('前往官网发红包', { type: ButtonType.Normal })
         .width('100%').height(44).fontColor($r('app.color.ld_accent'))
         .backgroundColor(Color.Transparent).onClick(() => this.openOfficialTrade())
-      Text('官网「活动 → 积分红包 → 发红包」。将打开浏览器或关联应用；外部登录独立，不导入 App 的 Cookie。')
+      Text('在外部浏览器或关联应用中打开，需单独登录。')
         .fontSize(12).lineHeight(20).fontColor($r('app.color.text_secondary')).width('100%')
       if (this.externalError.length > 0) {
         Text(this.externalError).fontSize(13).lineHeight(20).fontColor($r('app.color.text_primary')).width('100%')
@@ -182,7 +208,9 @@ export struct CreditHistoryPage {
       this.TabButton('已发红包', CreditHistoryTab.SENT)
       this.TabButton('已领红包', CreditHistoryTab.RECEIVED)
       this.TabButton('红包流水', CreditHistoryTab.TRANSACTIONS)
-    }.width('100%')
+    }
+    .width('100%').constraintSize({ maxWidth: 600 })
+    .padding({ left: PAGE_MARGIN, right: PAGE_MARGIN, top: CARD_GAP, bottom: 4 })
   }
 
   @Builder
@@ -191,10 +219,14 @@ export struct CreditHistoryPage {
       .layoutWeight(1).height(44).borderRadius(12).fontSize(14)
       .fontColor(this.tab === tab ? Color.White : $r('app.color.text_primary'))
       .backgroundColor(this.tab === tab ? $r('app.color.ld_accent') : $r('app.color.surface_card'))
+      .accessibilitySelected(this.tab === tab)
       .enabled(!this.checking && !this.hostLoading && this.flow?.hasVerifiedOwner() === true)
       .onClick(() => {
         // 未验证时保留页面的登录/重试提示，不能让切 tab 的 reset 伪造成功空态。
         if (!this.lifecycle.canRead() || this.checking || this.hostLoading || !this.flow?.hasVerifiedOwner()) { return; }
+        if (this.tab === tab) { return; }
+        this.recordsScroller.scrollTo({ xOffset: 0, yOffset: 0 });
+        this.externalError = '';
         this.flow.selectTab(tab);
         this.flow.load();
       })
@@ -230,12 +262,13 @@ export struct CreditHistoryPage {
         Text(this.transactionTitle(item.type)).fontSize(16).fontWeight(FontWeight.Medium)
           .fontColor($r('app.color.text_primary')).layoutWeight(1)
         Text(`${this.transactionAmount(item)} LDC`).fontSize(16).fontWeight(FontWeight.Medium)
+          .constraintSize({ maxWidth: '52%' })
           .fontColor(item.type === 'red_envelope_send' ? $r('app.color.text_primary') : $r('app.color.ldc_income'))
       }.width('100%')
       Text(this.transactionStatus(item.status)).fontSize(13).fontColor($r('app.color.text_secondary'))
       Text(`创建于 ${this.dateLabel(item.createdAt)}`).fontSize(12).fontColor($r('app.color.text_secondary'))
       Text(`交易时间 ${this.dateLabel(item.tradeTime)}`).fontSize(12).fontColor($r('app.color.text_secondary'))
-      Text(`订单号 ${item.orderNo}`).fontSize(12).fontColor($r('app.color.text_secondary'))
+      Text(`订单号 ${item.orderNo}`).width('100%').fontSize(12).fontColor($r('app.color.text_secondary'))
     }
     .alignItems(HorizontalAlign.Start).width('100%').padding(CARD_PADDING)
     .borderRadius(CARD_RADIUS).backgroundColor($r('app.color.surface_card'))
@@ -324,6 +357,7 @@ export struct CreditHistoryPage {
     this.error = this.flow.error;
     this.needsLogin = this.flow.needsLogin;
     this.needsVerification = this.flow.needsVerification;
+    this.serviceDisabled = this.flow.serviceDisabled;
   }
 
   private invalidateVerification(): void {

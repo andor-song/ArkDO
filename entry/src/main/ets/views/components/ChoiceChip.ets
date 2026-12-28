@@ -26,6 +26,7 @@ export struct ChoiceChip {
   @Prop chipDisabled: boolean = false;
   // 紧凑档:密集的次级筛选(搜索面板)用,比标准档小一号。
   @Prop compact: boolean = false;
+  @Prop segment: boolean = false;
   // 尾部带 ✕ 的可移除形态(已选标签)。视觉上恒为选中态。
   @Prop removable: boolean = false;
   // 可选的前导图标:传 FaIcon 名(空 = 不画)。标签 chip 靠它把自己的专属图标带上,
@@ -65,15 +66,21 @@ export struct ChoiceChip {
           .fontColor(this.chipForeground())
       }
     }
-    .height(this.compact ? 30 : 32)
+    // layoutWeight 分配的是外层组件的空间，内部点击行也要铺满这一格。
+    .width(this.segment ? '100%' : 'auto')
+    .height(this.segment ? 44 : (this.compact ? 30 : 32))
     // 带 ✕ 时右侧内边距收一点:✕ 本身已经贡献了视觉留白,照常给会显得右边空一块。
     .padding({
-      left: this.compact ? 12 : 14,
-      right: this.removable ? (this.compact ? 9 : 10) : (this.compact ? 12 : 14)
+      left: this.segment ? 2 : (this.compact ? 12 : 14),
+      right: this.segment ? 2 : (this.removable ? (this.compact ? 9 : 10) : (this.compact ? 12 : 14))
     })
-    .margin({ right: 8, bottom: 8 })
+    .margin({ right: this.segment ? 0 : 8, bottom: this.segment ? 0 : 8 })
+    .justifyContent(FlexAlign.Center)
+    .accessibilityGroup(true)
+    .accessibilityText(this.removable ? `移除${this.label}` : this.label)
+    .accessibilitySelected(this.selected)
     .backgroundColor(this.chipBackground())
-    .borderRadius(this.compact ? 15 : 16)
+    .borderRadius(this.segment ? 12 : (this.compact ? 15 : 16))
     // 禁用态不再整体压暗:压暗的是「文字 + 底色」一起,对比度反而掉到 1.5:1。不可选由文字色表达。
     .opacity(this.pressed ? 0.7 : 1)
     .alignItems(VerticalAlign.Center)

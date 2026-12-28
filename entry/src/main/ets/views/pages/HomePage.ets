@@ -926,12 +926,15 @@ export struct HomePage {
           .margin({ bottom: 12 })
       }
 
-      Text(this.isHostConnecting ? '正在重新连接…' : '无法连接站点')
+      Text(this.isHostConnecting ? '正在重新连接…' : '暂时无法连接 Linux.DO')
         .fontSize(15)
         .fontColor($r('app.color.text_secondary'))
         .textAlign(TextAlign.Center)
 
       if (!this.isHostConnecting) {
+        Text('请检查网络连接，稍后再试。若仍无法连接，可查看网络设置。')
+          .fontSize(13).lineHeight(20).fontColor($r('app.color.text_secondary'))
+          .textAlign(TextAlign.Center).margin({ top: 8 })
         Button('重试')
           .fontSize(15)
           .fontColor($r('app.color.ld_accent'))

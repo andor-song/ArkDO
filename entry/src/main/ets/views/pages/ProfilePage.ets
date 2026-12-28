@@ -53,7 +53,7 @@ const LOG_TAG: string = '[ArkDO][Profile]';
 // 页面两侧留白 12,卡片圆角 16,卡片内部留白 16,卡片间距 12。
 // 统计区固定高度:加载占位与 4×2 数据网格同高,避免数据回来后卡片长高跳动。
 const STATS_AREA_HEIGHT: number = 126;
-// 用户卡 meta 行(加入天数/最近发帖/浏览量)固定高度,同理防跳动。
+// 用户卡 meta 行(加入天数/最近发帖/浏览量)预留单行高度，允许大字体换行。
 const USER_META_HEIGHT: number = 26;
 
 // 昵称后小金标色,与帖子详情楼层作者头的徽章图标同色(TopicPostItem 的 BADGE_GOLD)。
@@ -318,14 +318,15 @@ export struct ProfilePage {
             }
             .width('100%')
             .alignItems(VerticalAlign.Center)
-            Row() {
+            Flex({ wrap: FlexWrap.Wrap, alignItems: ItemAlign.Center }) {
               Text(this.getUsernameLabel())
                 .fontSize(13)
                 .fontColor($r('app.color.text_secondary'))
+                .maxLines(1)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+                .constraintSize({ maxWidth: '100%' })
+                .margin({ right: 6 })
               if (trustLabelWithTitleOf(this.profileDetail).length > 0) {
-                Text(' · ')
-                  .fontSize(13)
-                  .fontColor($r('app.color.text_secondary'))
                 // 信任等级标做成可点药丸:tap 进等级进度页。
                 // 信任等级本身是 Discourse 标准信息,恒显;但「点进去看升级进度」的数据取自
                 // connect.linux.do,是专属能力 —— 非该站时去掉箭头与点击,退化为纯展示标签,
@@ -333,6 +334,7 @@ export struct ProfilePage {
                 Row() {
                   Text(trustLabelWithTitleOf(this.profileDetail))
                     .fontSize(13)
+                    .flexShrink(1)
                     .fontWeight(FontWeight.Medium)
                     .fontColor($r('app.color.ld_accent'))
                   if (SiteCapabilities.levelProgress) {
@@ -342,7 +344,10 @@ export struct ProfilePage {
                       .margin({ left: 1 })
                   }
                 }
-                .padding({ left: 8, right: SiteCapabilities.levelProgress ? 6 : 8, top: 2, bottom: 2 })
+                .constraintSize({ maxWidth: '100%', minHeight: 28 })
+                .padding({ left: 8, right: SiteCapabilities.levelProgress ? 6 : 8, top: 3, bottom: 3 })
+                .accessibilityGroup(true)
+                .accessibilityText(trustLabelWithTitleOf(this.profileDetail) + (SiteCapabilities.levelProgress ? '，查看等级进度' : ''))
                 .backgroundColor($r('app.color.surface_muted'))
                 .borderRadius(10)
                 .onClick(() => {
@@ -352,6 +357,7 @@ export struct ProfilePage {
                 })
               }
             }
+            .width('100%')
             .margin({ top: 3 })
           }
           .layoutWeight(1)
@@ -369,13 +375,13 @@ export struct ProfilePage {
         .width('100%')
         .padding({ left: CARD_PADDING, right: CARD_PADDING, top: CARD_PADDING, bottom: 6 })
 
-        // meta 行固定高度:资料回来前后卡片不跳动。
+        // 资料未返回时保留单行高度，长内容按需增高。
         Text(this.getUserMetaLine())
           .fontSize(12)
-          .fontColor($r('app.color.text_faint'))
+          .fontColor($r('app.color.text_secondary'))
           .width('100%')
-          .height(USER_META_HEIGHT)
-          .padding({ left: CARD_PADDING, right: CARD_PADDING })
+          .constraintSize({ minHeight: USER_META_HEIGHT })
+          .padding({ left: CARD_PADDING, right: CARD_PADDING, bottom: 6 })
 
         this.HairlineInset()
 

@@ -243,3 +243,10 @@ test('host failure during initial restore prevents a stale ready callback from p
   s.restores[0].resolve(); await pending;
   assert.deepEqual(s.sessionChecks, [1], 'only failure handling may check session; stale ready must stop');
 });
+
+test('offline home identifies Linux.DO without assuming DNS is at fault', () => {
+  const s = fixture();
+  assert.ok(s.visible.some(v => typeof v === 'string' && v.includes('Linux.DO')));
+  assert.ok(!s.visible.some(v => typeof v === 'string' && v.includes('DNS')));
+  assert.ok(s.controls.some(c => c.label === '网络设置'));
+});

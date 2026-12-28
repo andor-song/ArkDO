@@ -89,9 +89,9 @@ export struct LoadStateView {
       .fontSize(15)
       .fontColor($r('app.color.ld_accent'))
       .backgroundColor($r('app.color.fill_subtle'))
-      .height(38)
+      .height(44)
       .padding({ left: 18, right: 18 })
-      .borderRadius(19)
+      .borderRadius(22)
       .margin({ top: 16 })
       .onClick(() => {
         this.onManualVerify();
@@ -124,11 +124,12 @@ export struct LoadStateView {
 
       if (this.emptySubtitle.length > 0) {
         Text(this.emptySubtitle)
-          .fontSize(13)
-          .fontColor($r('app.color.text_faint'))
+          .fontSize(14)
+          .lineHeight(22)
+          .fontColor($r('app.color.text_secondary'))
           .textAlign(TextAlign.Center)
-          .margin({ top: 6 })
-          .padding({ left: 40, right: 40 })
+          .margin({ top: 8 })
+          .constraintSize({ maxWidth: 360 })
       }
     } else {
       Text(this.message)
@@ -187,9 +188,9 @@ export struct LoadStateView {
           .fontSize(15)
           .fontColor($r('app.color.ld_accent'))
           .backgroundColor($r('app.color.fill_subtle'))
-          .height(38)
+          .height(44)
           .padding({ left: 18, right: 18 })
-          .borderRadius(19)
+          .borderRadius(22)
           .margin({ top: 16 })
           .onClick(() => {
             this.onRetry();

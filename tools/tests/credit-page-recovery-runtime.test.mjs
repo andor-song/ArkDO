@@ -180,3 +180,80 @@ test('verified history owners can switch tabs after a list transport error witho
   assert.equal(f.reads(), 1); assert.equal(f.historyReads(), 2); assert.equal(f.posts(), 0);
   f.page.aboutToDisappear();
 });
+
+test('disabled official envelopes show guidance instead of retry, issue or empty state; refresh recovers', async () => {
+  let result = creditFailure(403);
+  result.error.userReason = '红包功能未启用';
+  const f = creditPageFixture('CreditHistoryPage', { history: () => result });
+  const render = () => { f.nodes.length = 0; f.page.build(); return f.nodes.map(n => n.args[0]); };
+  f.mount(); f.ready(); await flushCredit();
+  const labels = render();
+  assert.ok(labels.includes('红包功能未启用'));
+  assert.equal(f.nodes.find(n => n.name === 'Scroll').props.align, 'Top');
+  assert.ok(labels.some(label => typeof label === 'string' && label.includes('积分乐园')));
+  for (const label of ['重试', '前往官网发红包', '暂无记录']) assert.ok(!labels.includes(label));
+  result = creditOk({ envelopes: [], transactions: [], page: 1, pageSize: 20, total: 0 });
+  f.nodes.find(n => n.args[0] === '刷新').props.onClick(); await flushCredit();
+  const recovered = render();
+  assert.ok(!recovered.includes('红包功能未启用'));
+  assert.ok(recovered.includes('暂无记录'));
+  assert.ok(recovered.indexOf('前往官网发红包') > recovered.indexOf('暂无记录'));
+  assert.equal(f.posts(), 0); f.page.aboutToDisappear();
+});
+
+test('reselecting the visible history tab never requests a page; a disabled tab does not block transactions', async () => {
+  const pages = [];
+  const f = creditPageFixture('CreditHistoryPage', { history: (tab, page) => {
+    pages.push([tab, page]);
+    if (tab !== 'transactions') {
+      const failure = creditFailure(403); failure.error.userReason = '红包功能未启用'; return failure;
+    }
+    return creditOk({ envelopes: [], transactions: [{ id: '1', type: 'red_envelope_receive', amount: '125.00',
+      status: 'success', orderNo: 'A'.repeat(60), createdAt: '', tradeTime: '' }], page, pageSize: 1, total: 2 });
+  } });
+  f.mount(); f.ready(); await flushCredit();
+  const click = async label => {
+    f.nodes.length = 0; f.page.build();
+    f.nodes.find(n => n.name === 'Button' && n.args[0] === label).props.onClick(); await flushCredit();
+  };
+  await click('已发红包');
+  assert.equal(f.page.recordsScroller.offset, undefined);
+  await click('红包流水');
+  assert.equal(f.page.recordsScroller.offset.yOffset, 0);
+  f.page.recordsScroller.offset = { yOffset: 90 };
+  await click('红包流水');
+  assert.equal(f.page.recordsScroller.offset.yOffset, 90);
+  assert.deepEqual(pages, [['sent', 1], ['transactions', 1]]);
+  assert.ok(!f.nodes.some(n => n.args[0] === '红包功能未启用'));
+  assert.ok(f.nodes.some(n => n.args[0] === '+125.00 LDC'));
+  await click('加载更多'); assert.deepEqual(pages.at(-1), ['transactions', 2]);
+  assert.equal(f.posts(), 0); f.page.aboutToDisappear();
+});
+
+test('the single refresh control sits next to the Credit balance label, including for cached balances', async () => {
+  const f = creditPageFixture('LdcCreditPage');
+  f.Session.setCachedInfo(creditUser()); f.Session.invalidate(); f.mount();
+  assert.equal(f.page.infoStale, true);
+  assert.ok(f.labels().includes('余额待刷新'));
+  f.ready(); await flushCredit();
+  f.nodes.length = 0; f.page.build();
+  const controls = f.nodes.filter(n => n.args[0] === '刷新余额');
+  assert.equal(controls.length, 1);
+  assert.equal(controls[0].parent.name, 'Row');
+  assert.ok(f.nodes.some(n => n.args[0] === '可用余额' && n.parent === controls[0].parent));
+  assert.ok(controls[0].props.height >= 44);
+  f.page.aboutToDisappear();
+});
+
+test('login and verification keep priority over the disabled-envelope reason', async () => {
+  for (const challenge of [false, true]) {
+    const result = creditFailure(challenge ? 403 : 401, challenge);
+    result.notLoggedIn = !challenge; result.error.userReason = '红包功能未启用';
+    const f = creditPageFixture('CreditHistoryPage', { history: () => result });
+    f.mount(); f.ready(); await flushCredit();
+    f.nodes.length = 0; f.page.build();
+    assert.ok(!f.labels().includes('红包功能未启用'));
+    assert.ok(f.nodes.some(n => n.name === 'Button' && n.args[0] === '登录 / 完成验证'));
+    assert.equal(f.posts(), 0); f.page.aboutToDisappear();
+  }
+});

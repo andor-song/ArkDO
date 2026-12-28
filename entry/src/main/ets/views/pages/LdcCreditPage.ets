@@ -254,7 +254,6 @@ export struct LdcCreditPage {
 
         if (this.phase === LdcPhase.READY && this.info) {
           this.BalanceCard(this.info)
-          this.RefreshNotice()
           this.HistoryEntry()
           this.DailyCard()
           this.PoweredByFooter()
@@ -283,20 +282,6 @@ export struct LdcCreditPage {
   }
 
   @Builder
-  private RefreshNotice() {
-    Column({ space: 8 }) {
-      if (this.infoStale || this.isLoading || this.errorMessage.length > 0) {
-        Text(this.errorMessage || (this.isLoading ? '正在刷新余额' : '余额待刷新，当前显示上次记录'))
-          .fontSize(13).lineHeight(20).fontColor($r('app.color.text_secondary')).width('100%')
-      }
-      Button(this.needsVerification ? '完成访问验证' : '刷新余额', { type: ButtonType.Normal })
-        .fontSize(14).height(40).fontColor($r('app.color.ld_accent')).backgroundColor(Color.Transparent)
-        .enabled(!this.isLoading)
-        .onClick(() => this.needsVerification ? this.beginLogin() : this.retry())
-    }.width('100%').margin({ bottom: CARD_GAP })
-  }
-
-  @Builder
   private HistoryEntry() {
     Button('红包中心', { type: ButtonType.Normal })
       .width('100%').height(48)
@@ -310,14 +295,20 @@ export struct LdcCreditPage {
   @Builder
   private BalanceCard(info: LdcUserInfo) {
     Column() {
-      Text('可用余额')
-        .fontSize(13)
-        .fontColor($r('app.color.text_secondary'))
-        .width('100%')
-
+      Row() {
+        Text('可用余额')
+          .fontSize(14).fontColor($r('app.color.text_secondary')).layoutWeight(1)
+        Button(this.needsVerification ? '完成访问验证' : '刷新余额', { type: ButtonType.Normal })
+          .fontSize(14).height(44).fontColor($r('app.color.ld_accent')).backgroundColor(Color.Transparent)
+          .padding({ left: 12, right: 12 })
+          .enabled(!this.isLoading)
+          .onClick(() => this.needsVerification ? this.beginLogin() : this.retry())
+      }
+      .width('100%')
       Row() {
         Text(formatLdcAmount(info.availableBalance))
           .fontSize(34)
+          .flexShrink(1)
           .fontWeight(FontWeight.Bold)
           .fontColor($r('app.color.text_primary'))
         Text('LDC')
@@ -328,7 +319,11 @@ export struct LdcCreditPage {
       }
       .width('100%')
       .alignItems(VerticalAlign.Bottom)
-      .margin({ top: 4 })
+      if (this.infoStale || this.isLoading || this.errorMessage.length > 0) {
+        Text(this.errorMessage || (this.isLoading ? '正在刷新余额' : '余额待刷新，当前显示上次记录'))
+          .fontSize(13).lineHeight(20).fontColor($r('app.color.text_secondary')).width('100%')
+          .margin({ top: 8 })
+      }
 
       Divider()
         .strokeWidth(0.5)
@@ -349,10 +344,10 @@ export struct LdcCreditPage {
       .margin({ top: 14 })
     }
     .width('100%')
-    .padding(CARD_PADDING)
+    .padding({ left: CARD_PADDING, right: CARD_PADDING, top: 4, bottom: CARD_PADDING })
     .backgroundColor($r('app.color.surface_card'))
     .borderRadius(CARD_RADIUS)
-    .margin({ top: CARD_GAP })
+    .margin({ top: CARD_GAP, bottom: CARD_GAP })
     .alignItems(HorizontalAlign.Start)
   }
 

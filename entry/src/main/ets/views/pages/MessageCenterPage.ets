@@ -134,18 +134,24 @@ export struct MessageCenterPage {
 
   @Builder
   private SectionChips() {
-    Row() {
-      ChoiceChip({ label: '提醒', selected: this.activeSection === MessageCenterSection.REMINDERS,
+    Row({ space: 4 }) {
+      ChoiceChip({ label: '提醒', segment: true, selected: this.activeSection === MessageCenterSection.REMINDERS,
         onTap: () => { this.activeSection = MessageCenterSection.REMINDERS; } })
-      ChoiceChip({ label: '私信', selected: this.activeSection === MessageCenterSection.PRIVATE,
+        .layoutWeight(1)
+      ChoiceChip({ label: '私信', segment: true, selected: this.activeSection === MessageCenterSection.PRIVATE,
         onTap: () => { this.activeSection = MessageCenterSection.PRIVATE; } })
-      ChoiceChip({ label: '聊天', selected: this.activeSection === MessageCenterSection.CHAT,
+        .layoutWeight(1)
+      ChoiceChip({ label: '聊天', segment: true, selected: this.activeSection === MessageCenterSection.CHAT,
         onTap: () => { this.activeSection = MessageCenterSection.CHAT; } })
-      ChoiceChip({ label: '佬友', selected: this.activeSection === MessageCenterSection.FOLLOWING,
+        .layoutWeight(1)
+      ChoiceChip({ label: '佬友', segment: true, selected: this.activeSection === MessageCenterSection.FOLLOWING,
         onTap: () => { this.activeSection = MessageCenterSection.FOLLOWING; } })
+        .layoutWeight(1)
     }
-    .width('100%')
-    .padding({ left: 12, right: 4, top: 4 })
+    .padding(4)
+    .borderRadius(16)
+    .backgroundColor($r('app.color.surface_card'))
+    .margin({ left: 12, right: 12, bottom: 8 })
   }
 
   @Builder

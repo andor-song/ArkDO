@@ -60,6 +60,20 @@ test('history 401 requires independent Credit login, 403 challenge does not impe
   response = {...bad(403), challengeState: 'required', error: {requiresChallenge: true}};
   const result = await service.load('received', 1); assert.notEqual(result.notLoggedIn, true); assert.equal(result.error.requiresChallenge, true);
 });
+test('history keeps known Credit errors and leaves private or unknown errors out of the UI', async () => {
+  const f = fixture();
+  let response = { ...bad(403), data: JSON.stringify({ error_msg: '红包功能未启用', data: null }) };
+  const service = new f.Service({ requestCreditHistory: async () => response });
+  let result = await service.load('sent', 1);
+  assert.equal(result.error.userReason, '红包功能未启用');
+  assert.equal(result.notLoggedIn, false);
+  response = { ...response, challengeState: 'required', error: { requiresChallenge: true } };
+  result = await service.load('received', 1);
+  assert.equal(result.error.requiresChallenge, true);
+  assert.equal(result.error.userReason, undefined);
+  response = { ...bad(500), data: JSON.stringify({ error_msg: 'internal SQL error', data: null }) };
+  assert.equal((await service.load('sent', 1)).error.userReason, undefined);
+});
 function flowFixture() {
   const f = fixture(), calls = [], waiting = [];
   const flow = new f.Controller(new f.Service({requestCreditHistory(tab, page) { const d = deferred(); calls.push([tab, page]); waiting.push(d); return d.promise; }}));
