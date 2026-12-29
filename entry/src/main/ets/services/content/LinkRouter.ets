@@ -8,6 +8,7 @@ export enum LinkTargetKind {
   DOWNLOAD = 'download',
   // 站内用户主页链接(/u/<username>,正文里的 @提及 就是这个):跳原生他人主页。
   USER = 'user',
+  USER_SECTION = 'user_section',
   RED_ENVELOPE = 'red_envelope',
   // 其他一切链接(外站、站内非帖子页):进通用 WebView。
   WEB = 'web'
@@ -19,6 +20,7 @@ export interface LinkTarget {
   topicId?: number;
   postNumber?: number;
   username?: string;
+  section?: string;
   redEnvelopeId?: string;
 }
 
@@ -34,7 +36,7 @@ export class LinkRouter {
   // 站内帖子 URL:https://linux.do/t/<slug 可选>/<topicId>[/<postNumber>]
   // slug 段可有可无(旧链接可能是 /t/12345);topicId 必为数字,postNumber 可选。
   static resolve(rawUrl: string): LinkTarget {
-    const url: string = rawUrl ? rawUrl.trim() : '';
+    let url: string = rawUrl ? rawUrl.trim() : '';
     if (url.length === 0) {
       return { kind: LinkTargetKind.WEB, url };
     }
@@ -42,8 +44,18 @@ export class LinkRouter {
     // javascript:/data:/file:/vbscript: 等一律置空 url —— 上层 handleOpenLink 见空串直接
     // 返回（RootTabPage.openWebPage 有 `if (!url || url.length === 0) return`），
     // 后续 WebViewPage 也拿不到可执行的 src。
-    if (!LinkRouter.isSafeWebScheme(url)) {
+    if (!LinkRouter.isSafeWebScheme(url) || /[\\\u0000-\u001f\u007f]/.test(url) || url.startsWith('///')) {
       return { kind: LinkTargetKind.WEB, url: '' };
+    }
+
+    // 先区分协议相对和根相对。下载和网页回退也需要绝对地址。
+    if (url.startsWith('//')) {
+      url = `https:${url}`;
+    } else if (url.startsWith('/')) {
+      if (!AppConstants.BASE_URL) {
+        return { kind: LinkTargetKind.WEB, url: '' };
+      }
+      url = `${AppConstants.BASE_URL}${url}`;
     }
 
     const redEnvelopeId: string = RedEnvelopeLink.idFromUrl(url);
@@ -60,22 +72,29 @@ export class LinkRouter {
         return { kind: LinkTargetKind.DOWNLOAD, url };
       }
 
-      // 用户主页:/u/<username>[/summary|/activity|...]。正文的 @提及 (<a class="mention" href="/u/x">)
-      // 走的就是这条,应跳原生他人主页而不是 WebView。
-      const userMatch: RegExpMatchArray | null = path.match(/^\/u\/([^\/?#]+)/i);
+      // 只接管已有等价原生页的完整路径。偏好、私信、书签等不能降成资料页或映射到本人。
+      const userMatch: RegExpMatchArray | null = path.match(
+        /^\/u\/([^/]+)(?:\/(summary|badges|activity(?:\/(?:topics|replies|likes-given))?))?\/?$/i);
       if (userMatch) {
         const username: string = LinkRouter.decodeSegment(userMatch[1]);
         if (LinkRouter.isUsername(username)) {
+          const section: string = (userMatch[2] ?? '').toLowerCase();
+          if (section && section !== 'summary') {
+            if (/[?#]/.test(url)) {
+              return { kind: LinkTargetKind.WEB, url };
+            }
+            return { kind: LinkTargetKind.USER_SECTION, url, username, section };
+          }
           return { kind: LinkTargetKind.USER, url, username };
         }
       }
 
       // 先匹配无 slug 的形式，否则 /t/42/7 会被贪婪的可选 slug 误读成 topicId=7。
-      const match: RegExpMatchArray | null = path.match(/^\/t\/(\d+)(?:\/(\d+))?(?:\/|$)/) ??
-        path.match(/^\/t\/[^\/]+\/(\d+)(?:\/(\d+))?(?:\/|$)/);
+      const match: RegExpMatchArray | null = path.match(/^\/t\/(\d+)(?:\/(\d+))?\/?$/) ??
+        path.match(/^\/t\/[^\/]+\/(\d+)(?:\/(\d+))?\/?$/);
       if (match) {
         const topicId: number = parseInt(match[1], 10);
-        if (!isNaN(topicId) && topicId > 0) {
+        if (Number.isSafeInteger(topicId) && topicId > 0) {
           const target: LinkTarget = {
             kind: LinkTargetKind.TOPIC,
             url,
@@ -83,9 +102,10 @@ export class LinkRouter {
           };
           if (match[2]) {
             const postNumber: number = parseInt(match[2], 10);
-            if (!isNaN(postNumber) && postNumber > 0) {
-              target.postNumber = postNumber;
+            if (!Number.isSafeInteger(postNumber) || postNumber <= 0) {
+              return { kind: LinkTargetKind.WEB, url };
             }
+            target.postNumber = postNumber;
           }
           return target;
         }
@@ -97,7 +117,7 @@ export class LinkRouter {
 
   // Discourse 用户名字符集:字母数字加 . _ -。保留段(激活/改密链接)不算用户名。
   private static isUsername(segment: string): boolean {
-    if (segment.length === 0 || !/^[A-Za-z0-9._-]+$/.test(segment)) {
+    if (segment === '.' || segment === '..' || !/^[A-Za-z0-9._-]+$/.test(segment)) {
       return false;
     }
     return USER_PATH_RESERVED.indexOf(segment.toLowerCase()) < 0;

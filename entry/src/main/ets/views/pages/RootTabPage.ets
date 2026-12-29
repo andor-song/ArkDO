@@ -1,3 +1,4 @@
+import { buildUserSectionPath } from '../../navigation/UserSectionRoute';
 import { Log } from '../../services/logging/Log';
 import { AppConstants } from '../../common/constants/AppConstants';
 import { APP_IS_WIDE_STORAGE_KEY, APP_SPLIT_NAV_BAR_WIDTH_STORAGE_KEY, BreakpointManager,
@@ -1706,10 +1707,13 @@ export struct RootTabPage {
     return top.topicId === topicId && top.targetPostNumber === targetPostNumber;
   }
 
-  // 统一的链接点击入口:经 LinkRouter 判断——站内帖子链接提取 topicId 跳原生详情页,
-  // 站内用户主页链接(含正文 @提及)跳原生他人主页,其余(外站、站内其他页)一律打开通用 WebView。
+  // 正文链接优先压入当前导航栈，未支持的目标保留原链接。
   private handleOpenLink(url: string): void {
     const target: LinkTarget = LinkRouter.resolve(url);
+    if (target.kind === LinkTargetKind.USER_SECTION) {
+      this.navPathStack.pushPath(buildUserSectionPath(target));
+      return;
+    }
     if (target.kind === LinkTargetKind.RED_ENVELOPE && target.redEnvelopeId) {
       this.navPathStack.pushPath(new NavPathInfo(AppRouteName.RED_ENVELOPE, buildRedEnvelopeRouteParam(target.redEnvelopeId)));
       return;
@@ -1749,6 +1753,10 @@ export struct RootTabPage {
     PushNotificationNavigationEventBus.clearPending(route.id);
     const target: LinkTarget = LinkRouter.resolve(route.url);
     Log.i(`${LOG_TAG} push route path=${describePushNotificationRoute(route)} kind=${target.kind}`);
+    if (target.kind === LinkTargetKind.USER_SECTION) {
+      this.navPathStack.pushPath(buildUserSectionPath(target));
+      return;
+    }
     if (target.kind === LinkTargetKind.TOPIC && target.topicId !== undefined) {
       // 走 selectTopicFromMaster 而非 openTopicDetailById:宽屏(平板横屏)下它会先清回占位基座
       // 再压栈,栈深恒为 2。否则连点多条推送会把详情页一层层摞上去,要按同样次数返回键才退得出来,

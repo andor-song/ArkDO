@@ -1,0 +1,53 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { method, readEts, uiFixture } from './helpers/arkui-vm.mjs';
+
+function fixture() {
+  const paths = [], notices = [];
+  const f = uiFixture({
+    AppConstants: { BASE_URL: 'https://linux.do' }, LinuxDoConstants: { CREDIT_BASE_URL: 'https://credit.linux.do' },
+    NavPathInfo: class { constructor(name, param) { Object.assign(this, { name, param }); } },
+    PushNotificationNavigationEventBus: { clearPending() {} }, describePushNotificationRoute: () => '',
+    Log: { i() {} }, LOG_TAG: '', SEARCH_FLOW_WEB: 'searchWeb'
+  });
+  for (const file of ['services/credit/RedEnvelopeLink', 'services/content/LinkRouter', 'navigation/AppRoutes']) f.load(file);
+  return { f, paths, notices, router: f.run('LinkRouter') };
+}
+
+test('local references and protocol-relative links resolve without changing the destination host', () => {
+  const { router } = fixture();
+  assert.equal(router.resolve('/t/42/7?x').postNumber, 7);
+  assert.equal(router.resolve('//LINUX.DO/u/a/summary').username, 'a');
+  assert.equal(router.resolve('/uploads/a.pdf').url, 'https://linux.do/uploads/a.pdf');
+  assert.equal(router.resolve('/unknown?q=1#part').url, 'https://linux.do/unknown?q=1#part');
+  assert.equal(router.resolve('//credit.linux.do/redenvelope/82').redEnvelopeId, '82');
+  for (const link of ['//linux.do.example/u/b', '//linux.do@other.test/t/12', '/u/a/preferences',
+    '/u/a/activity/bookmarks', '/u/a/activity/topics?order=likes', '/u/password-reset/abc',
+    '/u/..', '/u/%2Fa', '/t/42/7/unrecognized', '/t/999999999999999999999', '/t/42/0']) {
+    assert.equal(router.resolve(link).kind, 'web', link);
+  }
+  for (const bad of ['javascript:alert(1)', '///other.test/u/a', '/\\other.test/t/1', '/u/ab\ncd']) {
+    assert.equal(router.resolve(bad).url, '', bad);
+  }
+});
+
+for (const entry of ['body', 'search', 'push']) test(`${entry}: native user sections stay on the originating stack`, () => {
+  const { f, paths, notices } = fixture();
+  f.load('navigation/UserSectionRoute');
+  const source = readEts(entry === 'search' ? 'views/components/SearchFlow' : 'views/pages/RootTabPage');
+  const methods = entry === 'push' ? ['handlePushNotificationRoute', 'redirectPushRouteToItsForum'] : ['handleOpenLink'];
+  const Page = f.run(`class Page { ${methods.map(name => method(source, name)).join('\n')} }; Page`);
+  const page = Object.assign(new Page(), { navPathStack: { pushPath: x => paths.push(x) }, showToast: s => notices.push(s) });
+  const open = url => entry === 'push' ? page.handlePushNotificationRoute({ siteHost: 'linux.do', url }) : page.handleOpenLink(url);
+  for (const [suffix, filter] of [['activity', '4,5'], ['activity/topics', '4'], ['activity/replies', '5'], ['activity/likes-given', '1']]) {
+    open('https://linux.do/u/%61lice/' + suffix + '/');
+    const { name, param } = paths.pop();
+    assert.equal(name, 'activity'); assert.equal(param.username, 'alice'); assert.equal(param.filter, filter);
+  }
+  open('https://linux.do/u/bob/badges');
+  assert.equal(paths[0].name, 'badges'); assert.equal(paths[0].param.username, 'bob');
+  if (entry === 'push') {
+    open('http://linux.do/u/bob/badges'); open('https://linux.do.other/u/bob/badges');
+    assert.equal(notices.length, 2); assert.equal(paths.length, 1);
+  }
+});

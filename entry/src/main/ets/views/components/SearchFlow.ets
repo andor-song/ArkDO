@@ -1,7 +1,9 @@
+import { buildUserSectionPath } from '../../navigation/UserSectionRoute';
 import { Topic } from '../../models/Topic';
 import { User } from '../../models/User';
 import {
   ActivityRouteParam,
+  AppRouteName,
   BadgesRouteParam,
   buildActivityRouteParam,
   buildBadgesRouteParam,
@@ -47,8 +49,8 @@ const SEARCH_FLOW_RED_ENVELOPE: string = 'searchRedEnvelope';
 // 个人主页及其下级页面都在搜索自己的栈里打开:点搜索结果里的用户不再关掉搜索页,
 // 与「点帖子进详情」一致,返回即回到原来的搜索结果。
 const SEARCH_FLOW_USER_PROFILE: string = 'searchUserProfile';
-const SEARCH_FLOW_ACTIVITY: string = 'searchUserActivity';
-const SEARCH_FLOW_BADGES: string = 'searchUserBadges';
+const SEARCH_FLOW_ACTIVITY: string = AppRouteName.ACTIVITY;
+const SEARCH_FLOW_BADGES: string = AppRouteName.BADGES;
 const SEARCH_FLOW_SOLVED: string = 'searchUserSolved';
 const SEARCH_FLOW_USER_HISTORY: string = 'searchUserHistory';
 const SEARCH_FLOW_FOLLOW_LIST: string = 'searchFollowList';
@@ -365,6 +367,10 @@ export struct SearchFlow {
   // 于是正文里点个 @某人,整个搜索结果就没了——与「点帖子能返回」自相矛盾。
   private handleOpenLink(url: string): void {
     const target: LinkTarget = LinkRouter.resolve(url);
+    if (target.kind === LinkTargetKind.USER_SECTION) {
+      this.navPathStack.pushPath(buildUserSectionPath(target));
+      return;
+    }
     if (target.kind === LinkTargetKind.RED_ENVELOPE && target.redEnvelopeId) {
       this.navPathStack.pushPath(new NavPathInfo(SEARCH_FLOW_RED_ENVELOPE, buildRedEnvelopeRouteParam(target.redEnvelopeId)));
       return;
