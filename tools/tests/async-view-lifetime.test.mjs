@@ -103,41 +103,80 @@ test('a downloaded video cannot populate a recycled component', async () => {
   assert.equal(page.status, 'idle');
 });
 
-function renderFixture() {
-  const time = clock(), scripts = [];
-  const f = uiFixture({ ...time, Log, AppStorage: { setOrCreate() {} }, display: { getDefaultDisplaySync: () => ({ densityPixels: 2 }) } });
-  f.load('services/content/MathRenderService');
-  return { time, scripts, service: f.run('MathRenderService.getInstance()'),
-    controller: { runJavaScript: async script => scripts.push(script) } };
+function renderFixture({ createTask = () => {}, pixelBytes = () => 2048 } = {}) {
+  const time = clock(), tasks = [], cancelled = [], releases = [];
+  const taskpool = {Task: class {constructor(fn, latex, block, dpr) {createTask(); Object.assign(this,{latex,block,dpr});}},
+    execute(task, options) { const job = Promise.withResolvers(); tasks.push({task,options,...job}); return job.promise; },
+    cancel(task) { cancelled.push(task); }};
+  const image = {createImageSource(bytes) {assert.equal(Buffer.from(bytes).toString('utf8'), JSON.parse(rendered).svg);
+    return { async createPixelMap() {return {getPixelBytesNumber:pixelBytes};},
+    async release(){releases.push(1);} };}};
+  const util = {TextEncoder: class {encodeInto(text) { return new TextEncoder().encode(text); }}};
+  const f = uiFixture({ ...time, taskpool, image, util, display: { getDefaultDisplaySync: () => ({ densityPixels: 2 }) } });
+  f.run(readEts('services/content/MathRenderService').replace(/^import .*;$/gm, '').replace('@Concurrent', '').replace(/^export /gm, ''));
+  return { time, tasks, cancelled, releases, service: f.run('MathRenderService.getInstance()') };
 }
 
-test('math timeout also covers host startup; expired formulas are not sent on late attach', async () => {
-  const { service, time, scripts, controller } = renderFixture();
-  service.retain();
-  const pending = service.render('x', true);
-  assert.equal(service.render('x', true), pending);
-  time.fire(8000);
-  await assert.rejects(pending, /timeout/);
-  service.attachController(controller);
-  assert.equal(scripts.length, 0);
-  const retry = service.render('x', true);
-  assert.equal(scripts.length, 1);
-  time.fire(8000);
-  await assert.rejects(retry, /timeout/);
+const rendered = JSON.stringify({svg:'<svg width="32" height="16"></svg>',width:16,height:8,depth:1});
+
+test('task construction failure frees its slot and a missing byte count does not strand a decoded formula', async () => {
+  let failures = 2;
+  const {service, tasks, time} = renderFixture({
+    createTask() { if (failures-- > 0) throw new Error('no task'); },
+    pixelBytes() { throw new Error('unavailable'); }
+  });
+  await assert.rejects(service.render('a', true), /unavailable/);
+  await assert.rejects(service.render('b', true), /unavailable/);
+  const retry = service.render('a', true);
+  assert.equal(tasks.length, 1);
+  tasks[0].resolve(rendered);
+  assert.equal((await retry).cssWidth, 16);
+  assert.equal(service.getCached('a', true), undefined);
+  assert.equal(time.jobs.size, 0);
 });
 
-test('disposing a host settles queued formulas and allows the same formula on a new host', async () => {
-  const { service, time, scripts, controller } = renderFixture();
-  service.retain(); const pending = service.render('y', false); service.release();
-  const result = pending.then(() => 'resolved', () => 'rejected');
-  time.fire(20000);
-  assert.equal(await Promise.race([result, settle().then(() => 'hung')]), 'rejected');
-  service.retain(); service.attachController(controller);
-  const again = service.render('y', false);
-  assert.equal(scripts.length, 1);
-  service.handleError([...service.pending.keys()][0], 'unavailable');
-  await assert.rejects(again, /unavailable/);
-  assert.equal(time.jobs.size, 0);
+test('eviction uses the stored byte count instead of re-reading previously returned pixel maps', async () => {
+  let calls = 0;
+  const {service, tasks} = renderFixture({ pixelBytes() { calls++; return 7 * 1024 * 1024; } });
+  const first = service.render('first', true), second = service.render('second', true);
+  for (const task of tasks) task.resolve(rendered);
+  await Promise.all([first, second]);
+  assert.equal(calls, 2);
+  assert.equal(service.getCached('first', true), undefined);
+  assert.ok(service.getCached('second', true));
+});
+
+test('native math timeouts cover queue and execution; late completion cannot replace a retry', async () => {
+  const {service, time, tasks, cancelled, releases} = renderFixture();
+  service.retain(); const first = service.render('x', true);
+  assert.equal(first, service.render('x', true)); assert.equal(tasks.length, 1);
+  time.fire(8000); await assert.rejects(first, /timeout/); assert.deepEqual(cancelled, [tasks[0].task]);
+  const retry = service.render('x',true); tasks[0].resolve(rendered); await settle();
+  assert.equal(service.getCached('x',true),undefined); assert.equal(tasks.length,2);
+  tasks[1].resolve(rendered); const result = await retry;
+  assert.equal(result.cssWidth,16); assert.equal(result.cssHeight,8); assert.equal(result.depth,1);
+  assert.equal(await service.render('x',true),result);assert.equal(releases.length,1);assert.equal(time.jobs.size,0);
+});
+
+test('last math owner leaving drains the bounded queue and stops incomplete tasks', async () => {
+  const {service, time, tasks, cancelled} = renderFixture();
+  service.retain(); service.retain(); const jobs = Array.from({length:6},(_,i)=>service.render('x'+i, false));
+  const results = Promise.allSettled(jobs); assert.ok(tasks.length > 0 && tasks.length <= 2);
+  service.release(); assert.equal(cancelled.length,0);service.release();time.fire(20000);
+  assert.ok((await results).every(v=>v.status==='rejected'));assert.equal(cancelled.length,tasks.length);
+  assert.ok(tasks.length<=2);assert.equal(time.jobs.size,0);
+  service.retain(); const retry=service.render('x0',false);tasks.at(-1).reject(new Error('sensitive raw tex'));
+  await assert.rejects(retry,/unavailable/);assert.equal(time.jobs.size,0);
+});
+
+test('math respects input and output budgets and keeps inline and block renders separate', async () => {
+  const {service,tasks} = renderFixture(); service.retain();
+  for(const raw of ['', ' '.repeat(100), 'x'.repeat(4097)]) await assert.rejects(service.render(raw,false));
+  assert.equal(tasks.length,0);
+  const a=service.render('y',true), b=service.render('y',false);assert.equal(tasks.length,2);
+  assert.deepEqual(tasks.map(({task})=>[task.latex,task.block,task.dpr]),[['y',true,2],['y',false,2]]);
+  tasks[0].resolve('not an image'); tasks[1].resolve(rendered); await assert.rejects(a);assert.ok(await b);
+  assert.equal(service.getCached('y',true),undefined);
 });
 
 function inputFixture() {

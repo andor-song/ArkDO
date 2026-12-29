@@ -90,7 +90,7 @@
 **阅读体验**
 - ArkTS 版 Discourse 阅读进度跟踪，蓝点淡出、"上次访问"红线
 - cooked HTML 自研解析器 → 原生 ArkUI 渲染
-- LaTeX 数学公式渲染（MathJax 出 SVG → PNG → PixelMap，行内 `ImageSpan` 直贴）
+- LaTeX 数学公式渲染（TaskPool 离线排版，ImageKit 解码 SVG，行内 `ImageSpan` 直贴）
 - 图片预览（双击缩放、下拉关闭）、音视频播放、附件下载
 - 站内 Emoji、FontAwesome 徽章图标、标签图标完整还原
 - 实时新帖 / 新回复提示：列表顶部提示条，点按增量插入并高亮新行
@@ -152,7 +152,9 @@
 > 核心文件：`services/content/MarkdownRenderService.ets`、`services/content/markdown/Compiler.js`、`views/pages/ComposerPage.ets`
 
 ### 数学公式
-`discourse-math` 的裸 LaTeX 交给一个 1×1 的离屏 WebView 跑 MathJax：先在页面里出**自包含矢量 SVG**（`fontCache:'none'` 让每个 SVG 内联自己的字形 path，脱离文档也能光栅化），再用 canvas 转成 **PNG(base64)**，ArkTS 侧解码成 PixelMap 供行内 `ImageSpan` 使用。按需挂载、空闲销毁，没有公式的帖子零开销。
+首次遇到 `discourse-math` 时，TaskPool 按需加载本地 MathJax，在独立的 TeX 上下文中排版。只保留自包含 SVG 的字形和几何属性，再由 ImageKit 直接解码为 PixelMap，供原生行内和块级控件使用。不创建 WebView，不加载外部扩展。无法解析、超过尺寸上限或超时的公式保留 LaTeX 原文。
+
+编译器产物随代码提交，日常构建无需安装 npm 依赖。更新编译器时在 `tools/math-compiler/` 运行 `npm ci --ignore-scripts` 和 `npm run build`，然后从项目根目录运行 `node --test tools/tests/native-math.test.mjs`。
 
 > 核心文件：`services/content/MathRenderService.ets`
 

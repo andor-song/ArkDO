@@ -27,7 +27,7 @@ export enum RichBlockType {
   AUDIO = 'audio',
   VIDEO = 'video',
   // discourse-math 块级公式(<div class="math">):text 存裸 LaTeX(displayMode=true),
-  // 渲染层交离屏 KaTeX 引擎出图后居中显示。
+  // 渲染层用本地 MathJax 排版，由 ImageKit 解码后居中显示。
   MATH = 'math',
   // Markdown 表格(<table>,Discourse 常裹一层 <div class="md-table">):抽成行/单元格结构,
   // 渲染层用等宽列对齐 + 横向 Scroll,过宽时左右滑动而不撑破栏宽。

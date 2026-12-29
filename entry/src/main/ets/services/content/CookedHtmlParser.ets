@@ -382,7 +382,7 @@ export class CookedHtmlParser {
     }
 
     // discourse-math 块级公式:<div class="math">裸 LaTeX</div>。API 只给源码,排版交渲染层的
-    // 离屏引擎;这里只抽出 LaTeX 存进 MATH 块的 text。须在 detectUnsupportedKind 之前拦截。
+    // TaskPool 编译器;这里只抽出 LaTeX 存进 MATH 块的 text。须在 detectUnsupportedKind 之前拦截。
     if (hasClass(openTag, 'math')) {
       const latex: string = htmlToPlainText(innerHtml);
       return latex.length > 0 ? [{ type: RichBlockType.MATH, text: latex }] : [];

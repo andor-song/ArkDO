@@ -1,23 +1,11 @@
-import webview from '@ohos.web.webview';
 import { image } from '@kit.ImageKit';
-import { buffer } from '@kit.ArkTS';
+import { taskpool, util } from '@kit.ArkTS';
 import { display } from '@kit.ArkUI';
-import { Log } from '../logging/Log';
 
-const LOG_TAG: string = '[ArkDO][MathRender]';
-// 离屏页里 window.ArkDOMath 的方法名(供 JS 回调)。
-const BRIDGE_NAME: string = 'ArkDOMath';
-// 单条公式渲染兜底超时:超时即失败,渲染层退回显示裸 LaTeX。
 const RENDER_TIMEOUT_MS: number = 8000;
-// 引擎空闲多久后销毁(离开含公式帖子后不立刻拆,避免来回进出频繁重建)。
 const IDLE_DISPOSE_MS: number = 20000;
-// PixelMap LRU 上限:数学重贴也就几十个公式,足够。
-const CACHE_CAPACITY: number = 128;
-// AppStorage 门控 key:refCount>0 时置 true,RootTabPage 据此挂载/卸载离屏 Web。
-export const MATH_HOST_ACTIVE_KEY: string = 'mathHostActive';
+const MATH_CACHE_LIMIT: number = 12 * 1024 * 1024;
 
-// 一条公式的渲染产物。cssWidth/cssHeight 为逻辑尺寸(vp),pixelMap 是 dpr 倍的清晰位图;
-// depth 是基线以下的下沉量(vp),供行内 ImageSpan 对齐参考。
 export interface MathImage {
   pixelMap: image.PixelMap;
   cssWidth: number;
@@ -25,240 +13,192 @@ export interface MathImage {
   depth: number;
 }
 
-class PendingRender {
-  resolve: (value: MathImage) => void;
-  reject: (reason: Object) => void;
-  timeoutId: number;
+interface Formula {
+  svg: string;
+  width: number;
+  height: number;
+  depth: number;
+}
 
-  constructor(resolve: (value: MathImage) => void, reject: (reason: Object) => void, timeoutId: number) {
-    this.resolve = resolve;
-    this.reject = reject;
-    this.timeoutId = timeoutId;
+interface CachedFormula {
+  value: MathImage;
+  bytes: number;
+}
+
+// 模块只在遇到数学公式时由 TaskPool 加载。线程间只传递标量和字符串。
+@Concurrent
+async function typeset(latex: string, block: boolean, scale: number): Promise<string> {
+  const math = await import('./math/Compiler');
+  return math.compileMath(latex, block, scale);
+}
+
+class FormulaJob {
+  key: string;
+  latex: string;
+  block: boolean;
+  scale: number;
+  started: boolean = false;
+  task?: taskpool.Task;
+  timer: number = -1;
+  resolve: (value: MathImage) => void = () => {};
+  reject: (reason: Error) => void = () => {};
+  promise: Promise<MathImage>;
+
+  constructor(key: string, latex: string, block: boolean, scale: number) {
+    this.key = key;
+    this.latex = latex;
+    this.block = block;
+    this.scale = scale;
+    this.promise = new Promise<MathImage>((resolve: (item: MathImage) => void, reject: (reason: Error) => void) => {
+      this.resolve = resolve;
+      this.reject = reject;
+    });
   }
 }
 
-// 暴露给离屏页 JS 的回调对象。页面出图后调用 onResult / 出错调用 onError。
-class MathBridgeProxy {
-  private service: MathRenderService;
-
-  constructor(service: MathRenderService) {
-    this.service = service;
-  }
-
-  onResult(requestId: string, pngBase64: string, width: number, height: number, depth: number): void {
-    this.service.handleResult(requestId, pngBase64, width, height, depth);
-  }
-
-  onError(requestId: string, message: string): void {
-    this.service.handleError(requestId, message);
-  }
-}
-
-// 单例离屏公式引擎:一个只加载本地 KaTeX/MathJax 页的 Web,LaTeX -> PNG -> PixelMap,LRU 缓存。
-// 与网络 host(ArkWebHost)完全分家:不随 session 重载、不在网络路径上、懒挂载空闲卸载。
 export class MathRenderService {
   private static instance?: MathRenderService;
-
-  private controller?: webview.WebviewController;
-  private proxy: MathBridgeProxy = new MathBridgeProxy(this);
-  private ready: boolean = false;
-  private seq: number = 0;
-  private dpr: number = 2;
-  private readonly pending: Map<string, PendingRender> = new Map();
-  // 等待 host 的请求同样计入 pending，超时或卸载时可按 requestId 同时取消排队。
-  private readonly queued: Map<string, () => void> = new Map();
-  // key -> 产物 的 LRU;key -> 进行中 Promise 的去重表。
-  private readonly cache: Map<string, MathImage> = new Map();
-  private readonly inflight: Map<string, Promise<MathImage>> = new Map();
+  private pending = new Map<string, FormulaJob>();
+  private queue: FormulaJob[] = [];
+  private active: number = 0;
+  private cache = new Map<string, CachedFormula>();
+  private bytes: number = 0;
   private refCount: number = 0;
   private idleTimer: number = -1;
+  private dpr: number = 2;
 
   static getInstance(): MathRenderService {
-    if (!MathRenderService.instance) {
-      MathRenderService.instance = new MathRenderService();
-    }
+    if (!MathRenderService.instance) MathRenderService.instance = new MathRenderService();
     return MathRenderService.instance;
   }
 
-  // 缓存 key:行内/块级 + dpr + 源码。行内与块级 displayMode 不同,须分开缓存。
-  static keyOf(latex: string, display: boolean, dpr: number): string {
-    return `${display ? 'd' : 'i'}|${dpr}|${latex}`;
+  static keyOf(latex: string, block: boolean, dpr: number): string {
+    return `${block ? 'd' : 'i'}|${dpr}|${latex}`;
   }
 
-  createProxy(controller: webview.WebviewController): JavaScriptProxy {
-    return {
-      object: this.proxy,
-      name: BRIDGE_NAME,
-      methodList: ['onResult', 'onError'],
-      controller: controller
-    };
-  }
-
-  // 离屏页 onPageEnd 调用:控制器就绪,放行排队请求。
-  attachController(controller: webview.WebviewController): void {
-    this.controller = controller;
-    this.ready = true;
-    try {
-      this.dpr = Math.min(3, Math.max(1, Math.round(display.getDefaultDisplaySync().densityPixels)));
-    } catch (error) {
-      this.dpr = 2;
-    }
-    Log.i(`${LOG_TAG} host ready dpr=${this.dpr} queued=${this.queued.size}`);
-    const waiters: Array<() => void> = Array.from(this.queued.values());
-    this.queued.clear();
-    for (let i: number = 0; i < waiters.length; i++) {
-      waiters[i]();
-    }
-  }
-
-  private detachController(): void {
-    this.controller = undefined;
-    this.ready = false;
-    // 卸载时把仍在等待的请求全部失败掉,避免永久悬住。
-    const ids: string[] = Array.from(this.pending.keys());
-    for (let i: number = 0; i < ids.length; i++) {
-      this.handleError(ids[i], 'math host detached');
-    }
-  }
-
-  // 帖子进入时 retain / 离开时 release。refCount 0->1 触发挂载,回到 0 后延迟卸载。
   retain(): void {
     this.refCount++;
     if (this.idleTimer >= 0) {
       clearTimeout(this.idleTimer);
       this.idleTimer = -1;
     }
-    AppStorage.setOrCreate(MATH_HOST_ACTIVE_KEY, true);
+    try {
+      this.dpr = Math.min(3, Math.max(1, Math.round(display.getDefaultDisplaySync().densityPixels)));
+    } catch (_) {
+      this.dpr = 2;
+    }
   }
 
   release(): void {
     this.refCount = Math.max(0, this.refCount - 1);
-    if (this.refCount > 0) {
-      return;
-    }
-    if (this.idleTimer >= 0) {
-      clearTimeout(this.idleTimer);
-    }
+    if (this.refCount || this.idleTimer >= 0) return;
     this.idleTimer = setTimeout(() => {
       this.idleTimer = -1;
-      if (this.refCount === 0) {
-        this.detachController();
-        AppStorage.setOrCreate(MATH_HOST_ACTIVE_KEY, false);
-        Log.i(`${LOG_TAG} host disposed (idle)`);
-      }
+      if (this.refCount) return;
+      this.queue = [];
+      const jobs = Array.from(this.pending.values());
+      for (const job of jobs) this.finish(job, undefined, 'disposed');
+      this.cache.clear();
+      this.bytes = 0;
     }, IDLE_DISPOSE_MS);
   }
 
-  getDpr(): number {
-    return this.dpr;
+  getCached(latex: string, block: boolean): MathImage | undefined {
+    return this.cache.get(MathRenderService.keyOf(latex, block, this.dpr))?.value;
   }
 
-  getCached(latex: string, display: boolean): MathImage | undefined {
-    return this.cache.get(MathRenderService.keyOf(latex, display, this.dpr));
+  render(latex: string, block: boolean): Promise<MathImage> {
+    if (latex.length > 4096 || !latex.trim()) return Promise.reject(new Error('formula unavailable'));
+    const key = MathRenderService.keyOf(latex, block, this.dpr);
+    const cached = this.cache.get(key);
+    if (cached) return Promise.resolve(cached.value);
+    const pending = this.pending.get(key);
+    if (pending) return pending.promise;
+    if (this.pending.size >= 128) return Promise.reject(new Error('formula queue full'));
+    const job = new FormulaJob(key, latex, block, this.dpr);
+    job.timer = setTimeout(() => this.finish(job, undefined, 'timeout'), RENDER_TIMEOUT_MS);
+    this.pending.set(key, job);
+    this.queue.push(job);
+    this.pump();
+    return job.promise;
   }
 
-  // 渲染一条公式。命中缓存/进行中则复用;否则待就绪后下发 runJavaScript,页面回调再解码成 PixelMap。
-  render(latex: string, display: boolean): Promise<MathImage> {
-    const key: string = MathRenderService.keyOf(latex, display, this.dpr);
-    const cached: MathImage | undefined = this.cache.get(key);
-    if (cached) {
-      return Promise.resolve(cached);
+  private pump(): void {
+    while (this.active < 2 && this.queue.length) {
+      const job = this.queue.shift()!;
+      if (this.pending.get(job.key) !== job) continue;
+      job.started = true;
+      this.active++;
+      this.run(job);
     }
-    const pendingInflight: Promise<MathImage> | undefined = this.inflight.get(key);
-    if (pendingInflight) {
-      return pendingInflight;
-    }
-
-    const promise: Promise<MathImage> = new Promise<MathImage>(
-      (resolve: (value: MathImage) => void, reject: (reason: Object) => void) => {
-        const requestId: string = `m${this.seq++}`;
-        const timeoutId: number = setTimeout(() => {
-          this.handleError(requestId, 'render timeout');
-        }, RENDER_TIMEOUT_MS);
-        this.pending.set(requestId, new PendingRender(resolve, reject, timeoutId));
-        const dispatch = (): void => {
-          if (!this.controller) {
-            this.handleError(requestId, 'math host not ready');
-            return;
-          }
-          const script: string =
-            `renderMath(${JSON.stringify(requestId)},${JSON.stringify(latex)},${display ? 'true' : 'false'},${this.dpr})`;
-          try {
-            this.controller.runJavaScript(script).catch(() => {
-              this.handleError(requestId, 'runJavaScript failed');
-            });
-          } catch (error) {
-            this.handleError(requestId, 'runJavaScript threw');
-          }
-        };
-
-        if (this.ready) {
-          dispatch();
-        } else {
-          this.queued.set(requestId, dispatch);
-        }
-      });
-
-    // inflight 记录 key(而非 requestId),以便同一公式并发请求去重。
-    const tracked: Promise<MathImage> = promise
-      .then((img: MathImage) => {
-        this.inflight.delete(key);
-        this.putCache(key, img);
-        return img;
-      })
-      .catch((reason: Object) => {
-        this.inflight.delete(key);
-        throw reason as Error;
-      });
-    this.inflight.set(key, tracked);
-    return tracked;
   }
 
-  handleResult(requestId: string, pngBase64: string, width: number, height: number, depth: number): void {
-    const entry: PendingRender | undefined = this.pending.get(requestId);
-    if (!entry) {
-      return;
-    }
-    this.pending.delete(requestId);
-    clearTimeout(entry.timeoutId);
+  private async run(job: FormulaJob): Promise<void> {
     try {
-      const bytes: buffer.Buffer = buffer.from(pngBase64, 'base64');
-      const ab: ArrayBuffer = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.length);
-      const source: image.ImageSource = image.createImageSource(ab);
-      source.createPixelMap()
-        .then((pm: image.PixelMap) => {
-          entry.resolve({ pixelMap: pm, cssWidth: width, cssHeight: height, depth: depth });
-        })
-        .catch((error: Object) => {
-          Log.i(`${LOG_TAG} createPixelMap failed ${JSON.stringify(error)}`);
-          entry.reject(error);
-        });
-    } catch (error) {
-      Log.i(`${LOG_TAG} decode png failed ${JSON.stringify(error)}`);
-      entry.reject(error as Object);
+      job.task = new taskpool.Task(typeset, job.latex, job.block, job.scale);
+      const raw = await taskpool.execute(job.task, { timeout: RENDER_TIMEOUT_MS });
+      if (this.pending.get(job.key) !== job) return;
+      if (typeof raw !== 'string' || raw.length > 1024 * 1024) throw new Error('invalid result');
+      const data = JSON.parse(raw) as Formula;
+      if (!data.svg.startsWith('<svg ') || !(data.width > 0 && data.height > 0 && data.depth >= 0 &&
+        data.width * job.scale <= 4096 && data.height * job.scale <= 2048 &&
+        data.width * data.height * job.scale * job.scale <= 2000000)) throw new Error('invalid size');
+      // 每次编码都给 ImageKit 一段独立的 UTF-8 数据，不能依赖 Buffer 共享池的偏移。
+      const bytes: Uint8Array = new util.TextEncoder().encodeInto(data.svg);
+      const source = image.createImageSource(bytes.buffer as ArrayBuffer);
+      try {
+        const pixelMap = await source.createPixelMap();
+        this.finish(job, { pixelMap, cssWidth: data.width, cssHeight: data.height, depth: data.depth });
+      } finally {
+        await source.release();
+      }
+    } catch (_) {
+      // 异常可能包含帖子或草稿原文。渲染失败时交给调用方显示 LaTeX，不记录原文。
+      this.finish(job);
     }
   }
 
-  handleError(requestId: string, message: string): void {
-    const entry: PendingRender | undefined = this.pending.get(requestId);
-    if (!entry) {
-      return;
+  private finish(job: FormulaJob, result?: MathImage, reason: string = 'unavailable'): void {
+    if (this.pending.get(job.key) !== job) return;
+    this.pending.delete(job.key);
+    clearTimeout(job.timer);
+    if (job.started) {
+      this.active--;
+      if (!result && job.task) {
+        try {
+          taskpool.cancel(job.task);
+        } catch (_) {
+          // 已启动或已完成的任务可能无法取消，由任务身份判断丢弃迟到结果。
+        }
+      }
+    } else {
+      const index = this.queue.indexOf(job);
+      if (index >= 0) this.queue.splice(index, 1);
     }
-    this.pending.delete(requestId);
-    this.queued.delete(requestId);
-    clearTimeout(entry.timeoutId);
-    Log.i(`${LOG_TAG} render failed id=${requestId} msg=${message}`);
-    entry.reject(new Error(message));
+    if (result) {
+      this.remember(job.key, result);
+      job.resolve(result);
+    } else {
+      job.reject(new Error(`formula ${reason}`));
+    }
+    this.pump();
   }
 
-  private putCache(key: string, img: MathImage): void {
-    this.cache.set(key, img);
-    if (this.cache.size <= CACHE_CAPACITY) {
+  private remember(key: string, result: MathImage): void {
+    let size: number;
+    try {
+      size = result.pixelMap.getPixelBytesNumber();
+    } catch (_) {
+      // 读取占用失败时仅跳过缓存；已出图的请求仍须完成。
       return;
     }
-    // Map 迭代按插入序:删最旧一个即 LRU 近似(不追求命中后置顶,数学场景足够)。
-    const oldest: string | undefined = this.cache.keys().next().value;
-    if (oldest !== undefined) {
+    if (!(size > 0 && size <= MATH_CACHE_LIMIT)) return;
+    this.cache.set(key, { value: result, bytes: size });
+    this.bytes += size;
+    // 只移除引用，仍在 ImageSpan 内的位图不能主动 release。
+    while (this.cache.size > 128 || this.bytes > MATH_CACHE_LIMIT) {
+      const oldest: string = this.cache.keys().next().value;
+      this.bytes -= this.cache.get(oldest)!.bytes;
       this.cache.delete(oldest);
     }
   }

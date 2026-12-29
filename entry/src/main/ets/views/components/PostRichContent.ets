@@ -478,7 +478,7 @@ export struct PostRichContent {
       }
     } else if (token.type === RichInlineType.MATH) {
       // 行内公式:出图后以 ImageSpan 基线内联(周围文字仍是原生 Text,字体字号与全帖一致);
-      // 未就绪时用等宽裸 LaTeX 占位,出图后原地替换。PNG 位图,colorFilter 染成正文色。
+      // 未就绪时用等宽裸 LaTeX 占位,出图后原地替换。PixelMap 用 colorFilter 染成正文色。
       if (this.mathImages.has(this.mathLocalKey(token.text, false))) {
         ImageSpan(this.mathImageOf(token.text, false).pixelMap)
           .width(this.mathImageOf(token.text, false).cssWidth)

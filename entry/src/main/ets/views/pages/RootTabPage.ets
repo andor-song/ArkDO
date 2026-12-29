@@ -49,7 +49,6 @@ import { LoginGate } from '../../services/session/LoginGate';
 import { WebSessionManager, AUTH_COOKIE_NAME } from '../../services/web/WebSessionManager';
 import { CookiePresence } from '../../services/web/CookieProbe';
 import { ArkWebHost } from '../components/ArkWebHost';
-import { MathRenderHost } from '../components/MathRenderHost';
 import { ImageViewer, ViewerImage } from '../components/ImageViewer';
 import { SearchFlow } from '../components/SearchFlow';
 import { ensureFaIconsLoaded } from '../components/FaIcon';
@@ -105,7 +104,6 @@ import { bumpTick, COMPOSER_OVERLAY_BACK_TICK_KEY, COMPOSER_OVERLAY_VISIBLE_KEY,
 import { DraftEventBus } from '../../services/draft/DraftEventBus';
 import { WebViewPage } from './WebViewPage';
 import { showToast as promptToast } from '../../common/utils/Toast';
-import { MATH_HOST_ACTIVE_KEY } from '../../services/content/MathRenderService';
 import { PushCoordinator } from '../../services/push/PushCoordinator';
 import { SCRIM } from '../../common/theme/Palette';
 import { MessageCutoutCapsule } from '../components/MessageCutoutCapsule';
@@ -152,8 +150,6 @@ export struct RootTabPage {
   // 单一 bindSheet:同一组件链多个 bindSheet 只有最后一个生效,会导致登录 sheet 不显示。
   @State private isSheetVisible: boolean = false;
   @State private activeSheet: RootSheet = RootSheet.NONE;
-  // 公式离屏引擎挂载门控:由 MathRenderService.retain/release 经 AppStorage 翻转。
-  @StorageProp(MATH_HOST_ACTIVE_KEY) private mathHostActive: boolean = false;
   // 宽屏标志(平板横屏 / 大屏):驱动 Navigation 双栏 Split;手机、平板竖屏恒为 false 走单栏 Stack。
   // @Watch 在宽<->窄切换(旋转)时同步右栏空占位:进宽屏且空栈时垫占位,回窄屏时移除占位。
   @StorageProp(APP_IS_WIDE_STORAGE_KEY) @Watch('onWideChanged') private appIsWide: boolean = false;
@@ -495,10 +491,6 @@ export struct RootTabPage {
           this.handleArkWebLoadFailed();
         }
       })
-      // 公式离屏引擎:仅在有含数学公式的帖子打开时(refCount>0)才挂载,离开后空闲销毁。
-      if (this.mathHostActive) {
-        MathRenderHost()
-      }
       this.RootNavigation()
 
       // 搜索 Flow:根级覆盖层负责首页 -> 搜索的一镜到底;内部 Navigation 负责搜索结果 -> 详情 -> Web。
@@ -1684,7 +1676,7 @@ export struct RootTabPage {
 
   // 左栏(navBar)发起的选帖。宽屏 Split 下左栏与右栏并排常驻、列表一直可点,若沿用 push
   // 就是每点一次往右栏摞一层([占位,详情,详情,…]),返回键要按十几次才退得出,且旧详情页
-  // 连同各自的 Web / 公式引擎全悬着不释放。故宽屏改走「清回占位基座 + 压入新详情」:
+  // 连同各自的正文和图片缓存都悬着不释放。故宽屏改走「清回占位基座 + 压入新详情」:
   // 栈深恒为 2,点一百次也是 2,返回一次即回占位空态。
   // 窄屏(手机 / 平板竖屏)是 Stack 单栏,详情盖满屏、左栏根本点不到,原样 push,与改前完全一致。
   private selectTopicFromMaster(topicId: number, slug?: string, title?: string, targetPostNumber?: number, highlightTarget?: boolean): void {
@@ -1785,7 +1777,7 @@ export struct RootTabPage {
     if (target.kind === LinkTargetKind.TOPIC && target.topicId !== undefined) {
       // 走 selectTopicFromMaster 而非 openTopicDetailById:宽屏(平板横屏)下它会先清回占位基座
       // 再压栈,栈深恒为 2。否则连点多条推送会把详情页一层层摞上去,要按同样次数返回键才退得出来,
-      // 且每层的 Web/MathJax 引擎都悬着不释放。窄屏时它内部自动回退到 openTopicDetailById。
+      // 且每层的 Web 引擎都悬着不释放。窄屏时它内部自动回退到 openTopicDetailById。
       this.selectTopicFromMaster(target.topicId, undefined, route.title, target.postNumber, target.postNumber !== undefined);
       // 点推送即视为已看这条通知:把它标为已读并把铃铛未读数减 1。即发即忘,不阻塞打开帖子。
       this.markPushNotificationRead(target.topicId, target.postNumber);
