@@ -24,6 +24,7 @@ export struct NetworkSettingsPage {
   @StorageProp(SYS_TOP_INSET_KEY) private sysTopInset: number = 0;
   onBack: () => void = () => {};
   // 打开 DoH 配置子页:本页拿不到 navPathStack,push 由 RootTabPage 注入。
+  onOpenPublicReader: () => void = () => {};
   onOpenDoh: () => void = () => {};
   // 主动过盾:通知 RootTabPage 打开交互式 Cloudflare 验证页(唯一能真正拿到新 cf_clearance 的路径)。
   onActiveChallenge: () => void = () => {};
@@ -80,13 +81,17 @@ export struct NetworkSettingsPage {
         Column() {
           this.DohCell()
           if (!this.siteReader) {
-          this.HairlineInset()
-          // 主动过盾:打开交互式 CF 验证页(https://linux.do/challenge)手动过 Cloudflare。
-          this.SettingCell($r('sys.symbol.checkmark_shield'), '刷新 Cloudflare 通行证', '', () => {
-            this.onActiveChallenge();
-          })
-          this.HairlineInset()
-          this.ChallengeShortcutCell()
+            this.HairlineInset()
+            this.SettingCell($r('sys.symbol.doc_text'), '公开阅读', '访客模式', () => {
+              this.onOpenPublicReader();
+            })
+            this.HairlineInset()
+            // 主动过盾:打开交互式 CF 验证页(https://linux.do/challenge)手动过 Cloudflare。
+            this.SettingCell($r('sys.symbol.checkmark_shield'), '刷新 Cloudflare 通行证', '', () => {
+              this.onActiveChallenge();
+            })
+            this.HairlineInset()
+            this.ChallengeShortcutCell()
           }
         }
         .cardStyle()

@@ -1,0 +1,214 @@
+import { HdsNavigation, HdsNavigationTitleMode } from '@kit.UIDesignKit';
+import { CARD_GAP, CARD_PADDING, CARD_RADIUS, PAGE_MARGIN } from '../../common/theme/Metrics';
+import { DEFAULT_ACCENT, THEME_ACCENT_KEY, ThemeAccent } from '../../common/theme/ThemeAccent';
+import {
+  READING_BODY_FONT_SIZE_KEY, READING_FONT_SIZE_DEFAULT, READING_LINE_HEIGHT_RATIO_DEFAULT,
+  READING_LINE_HEIGHT_RATIO_KEY, readingBodyLineHeight, readingHeadingFontSize
+} from '../../common/theme/ReadingFontSizePrefs';
+import {
+  ImmersiveLightArea, requiresHdsComponentSafeArea, requiresHdsLayoutSafeAreaAvoidance
+} from '../../common/ui/ImmersiveLightMaterial';
+import { buildImmersiveTitleBarStyle } from '../../common/ui/ImmersiveTitleBarStyle';
+import { DohManager } from '../../services/network/DohManager';
+import { NetworkResult } from '../../services/network/NetworkTypes';
+import {
+  PUBLIC_POST_BATCH, PublicDetail, PublicList, PublicPost, PublicTopic, PublicTopicReader
+} from '../../services/topic/PublicTopicReader';
+
+// 列表和详情各有自己的页面、滚动位置和请求生命周期，不复用登录态的话题服务。
+@Component
+export struct PublicReaderPage {
+  topicId: number = 0;
+  onBack: () => void = () => {};
+  onTopic: (id: number) => void = () => {};
+  @StorageProp(THEME_ACCENT_KEY) private accent: ThemeAccent = DEFAULT_ACCENT;
+  @StorageProp(READING_BODY_FONT_SIZE_KEY) private fontSize: number = READING_FONT_SIZE_DEFAULT;
+  @StorageProp(READING_LINE_HEIGHT_RATIO_KEY) private lineRatio: number = READING_LINE_HEIGHT_RATIO_DEFAULT;
+  @State private topics: PublicTopic[] = [];
+  @State private posts: PublicPost[] = [];
+  @State private title: string = '';
+  @State private loading: boolean = false;
+  @State private more: boolean = false;
+  @State private message: string = '';
+  private scroller: Scroller = new Scroller();
+  private reader?: PublicTopicReader;
+  private revision: number = 0;
+  private nextPage: number = 0;
+  private remaining: number[] = [];
+  private epoch: number = 0;
+  private retryReset: boolean = true;
+
+  aboutToAppear(): void {
+    const context = this.getUIContext().getHostContext();
+    this.reader = new PublicTopicReader(() => context ? DohManager.publicReadDns(context) : undefined);
+    this.load(true);
+  }
+
+  aboutToDisappear(): void {
+    this.epoch++;
+    this.reader?.cancel();
+    this.reader = undefined;
+    this.loading = false;
+  }
+
+  private async load(reset: boolean): Promise<void> {
+    if (!this.reader || this.loading || (!reset && !this.more)) {
+      return;
+    }
+    const epoch: number = ++this.epoch;
+    this.loading = true;
+    this.retryReset = reset;
+    this.message = '';
+    try {
+      if (this.topicId === 0) {
+        await this.loadList(this.reader, reset, epoch);
+      } else {
+        await this.loadDetail(this.reader, reset, epoch);
+      }
+    } catch (_) {
+      if (epoch === this.epoch) {
+        this.message = '无法加载公开内容，请稍后重试。';
+      }
+    } finally {
+      if (epoch === this.epoch) {
+        this.loading = false;
+      }
+    }
+  }
+
+  private async loadList(reader: PublicTopicReader, reset: boolean, epoch: number): Promise<void> {
+    const page: number = reset ? 0 : this.nextPage;
+    const result: NetworkResult<PublicList> = await reader.latest(page);
+    if (epoch !== this.epoch) {
+      return;
+    }
+    if (!result.success || !result.data) {
+      this.message = result.error?.userReason || '无法加载话题列表。';
+      return;
+    }
+    const previous: PublicTopic[] = reset ? [] : this.topics;
+    const seen: Set<number> = new Set<number>(previous.map((row: PublicTopic): number => row.id));
+    const fresh: PublicTopic[] = result.data.topics.filter((row: PublicTopic): boolean => !seen.has(row.id));
+    if (reset) {
+      this.revision++;
+    }
+    this.topics = previous.concat(fresh);
+    this.nextPage = page + 1;
+    this.more = result.data.hasMore;
+  }
+
+  private async loadDetail(reader: PublicTopicReader, reset: boolean, epoch: number): Promise<void> {
+    if (reset) {
+      const detail: NetworkResult<PublicDetail> = await reader.detail(this.topicId);
+      if (epoch !== this.epoch) {
+        return;
+      }
+      if (!detail.success || !detail.data) {
+        this.message = detail.error?.userReason || '无法加载话题。';
+        return;
+      }
+      this.revision++;
+      this.title = detail.data.title;
+      this.posts = detail.data.posts;
+      this.remaining = detail.data.remaining;
+    } else {
+      const batch: number[] = this.remaining.slice(0, PUBLIC_POST_BATCH);
+      const result: NetworkResult<PublicPost[]> = await reader.replies(this.topicId, batch);
+      if (epoch !== this.epoch) {
+        return;
+      }
+      if (!result.success || !result.data) {
+        this.message = result.error?.userReason || '无法加载回复。';
+        return;
+      }
+      this.posts = this.posts.concat(result.data).sort((a: PublicPost, b: PublicPost): number => a.floor - b.floor);
+      this.remaining = this.remaining.slice(batch.length);
+    }
+    this.more = this.remaining.length > 0;
+  }
+
+  build() {
+    HdsNavigation() {
+      List({ scroller: this.scroller, space: CARD_GAP }) {
+        ListItem() {
+          Column({ space: 8 }) {
+            Row() {
+              Text('访客阅读 · 不同步阅读记录')
+                .fontSize(13).fontColor($r('app.color.text_secondary')).layoutWeight(1)
+              Button('刷新')
+                .fontSize(14).fontColor(this.accent.color).backgroundColor(Color.Transparent)
+                .height(44).enabled(!this.loading).onClick(() => { this.load(true); })
+            }.width('100%')
+            if (this.message && this.retryReset && this.topics.length + this.posts.length > 0) {
+              Text(this.message).fontSize(14).fontColor($r('app.color.text_secondary')).width('100%')
+            }
+            if (this.title) {
+              Text(this.title).fontWeight(FontWeight.Bold).fontSize(readingHeadingFontSize(this.fontSize, 1))
+                .fontColor($r('app.color.text_primary')).width('100%').margin({ bottom: 10 })
+            }
+          }.padding({ top: 8, left: 4, right: 4 })
+        }
+        ForEach(this.topics, (topic: PublicTopic) => {
+          ListItem() {
+            Row({ space: 12 }) {
+              Text(topic.title).fontSize(this.fontSize).fontWeight(FontWeight.Medium)
+                .lineHeight(readingBodyLineHeight(this.fontSize, this.lineRatio))
+                .fontColor($r('app.color.text_primary')).layoutWeight(1)
+              Text(`${Math.max(0, topic.count - 1)} 回复`).fontSize(12).fontColor($r('app.color.text_secondary'))
+            }.width('100%').padding(CARD_PADDING).onClick(() => { this.onTopic(topic.id); })
+          }.borderRadius(CARD_RADIUS).backgroundColor($r('app.color.surface_card'))
+        }, (topic: PublicTopic) => `topic:${this.revision}:${topic.id}`)
+        ForEach(this.posts, (post: PublicPost) => {
+          ListItem() {
+            Column({ space: 10 }) {
+              Row() {
+                Text(post.username || '匿名').fontSize(14).fontColor(this.accent.color).layoutWeight(1)
+                Text(`#${post.floor}`).fontSize(13).fontColor($r('app.color.text_secondary'))
+              }.width('100%')
+              Text(post.text || '此楼层没有可显示的文字。').fontSize(this.fontSize)
+                .lineHeight(readingBodyLineHeight(this.fontSize, this.lineRatio))
+                .fontColor($r('app.color.text_primary')).copyOption(CopyOptions.InApp).width('100%')
+            }.width('100%').padding(CARD_PADDING)
+          }.borderRadius(CARD_RADIUS).backgroundColor($r('app.color.surface_card'))
+        }, (post: PublicPost) => `post:${this.revision}:${post.id}`)
+        ListItem() {
+          this.Footer()
+        }
+      }
+      .width('100%').height('100%').padding({ left: PAGE_MARGIN, right: PAGE_MARGIN })
+      .scrollBar(BarState.Off).edgeEffect(EdgeEffect.Spring)
+      .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])
+    }
+    .titleBar({
+      avoidLayoutSafeArea: requiresHdsLayoutSafeAreaAvoidance(ImmersiveLightArea.TITLE_BAR),
+      enableComponentSafeArea: requiresHdsComponentSafeArea(ImmersiveLightArea.TITLE_BAR),
+      style: buildImmersiveTitleBarStyle(),
+      content: {
+        title: { mainTitle: this.topicId === 0 ? '公开话题' : '话题详情' },
+        backIcon: { icon: $r('sys.symbol.chevron_left'), label: '返回', action: () => { this.onBack(); } }
+      }
+    })
+    .bindToScrollable([this.scroller])
+    .titleMode(HdsNavigationTitleMode.MINI).mode(NavigationMode.Stack)
+    .ignoreLayoutSafeArea([LayoutSafeAreaType.SYSTEM], [LayoutSafeAreaEdge.TOP, LayoutSafeAreaEdge.BOTTOM])
+    .width('100%').height('100%').backgroundColor($r('app.color.page_bg_gray'))
+  }
+
+  @Builder
+  private Footer() {
+    Column({ space: 12 }) {
+      if (this.loading) {
+        LoadingProgress().width(30).height(30).color(this.accent.color)
+      } else if (this.message && (!this.retryReset || this.topics.length + this.posts.length === 0)) {
+        Text(this.message).fontSize(15).fontColor($r('app.color.text_secondary')).textAlign(TextAlign.Center)
+        Button('重试').height(44).backgroundColor(this.accent.fill).onClick(() => { this.load(this.retryReset); })
+      } else if (this.more) {
+        Button(this.topicId === 0 ? '更多话题' : '更多回复').height(44).backgroundColor(this.accent.fill)
+          .onClick(() => { this.load(false); })
+      } else {
+        Text(this.topics.length + this.posts.length > 0 ? '已读到最后' : '暂时没有公开话题')
+          .fontSize(14).fontColor($r('app.color.text_secondary'))
+      }
+    }.width('100%').padding({ top: this.topics.length + this.posts.length === 0 ? 100 : 12, bottom: 48 })
+  }
+}

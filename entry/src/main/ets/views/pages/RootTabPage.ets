@@ -66,6 +66,7 @@ import { FollowingFeedPage } from './FollowingFeedPage';
 import { StorageSettingsPage } from './StorageSettingsPage';
 import { PrivateMessageComposePage } from './PrivateMessageComposePage';
 import { PushSettingsPage } from './PushSettingsPage';
+import { PublicReaderPage } from './PublicReaderPage';
 import { NetworkSettingsPage } from './NetworkSettingsPage';
 import { TopicListStyleSettingsPage } from './TopicListStyleSettingsPage';
 import { ReadingFontSizeSettingsPage } from './ReadingFontSizeSettingsPage';
@@ -1067,11 +1068,26 @@ export struct RootTabPage {
       }
       .hideTitleBar(true)
       .backgroundColor($r('app.color.page_bg'))
+    } else if (name === AppRouteName.PUBLIC_TOPICS || name === AppRouteName.PUBLIC_TOPIC) {
+      NavDestination() {
+        PublicReaderPage({
+          topicId: name === AppRouteName.PUBLIC_TOPIC ? param as number : 0,
+          onBack: () => { this.popNavigation(); },
+          onTopic: (id: number) => {
+            this.navPathStack.pushPath(new NavPathInfo(AppRouteName.PUBLIC_TOPIC, id));
+          }
+        })
+      }
+      .hideTitleBar(true)
+      .backgroundColor($r('app.color.page_bg_gray'))
     } else if (name === AppRouteName.NETWORK_SETTINGS) {
       NavDestination() {
         NetworkSettingsPage({
           onBack: () => {
             this.popNavigation();
+          },
+          onOpenPublicReader: () => {
+            this.navPathStack.pushPath(new NavPathInfo(AppRouteName.PUBLIC_TOPICS, 0));
           },
           onOpenDoh: () => {
             this.navPathStack.pushPath(new NavPathInfo(AppRouteName.DOH_SETTINGS, buildDohSettingsRouteParam('settings')));
@@ -1548,6 +1564,9 @@ export struct RootTabPage {
       isHostConnecting: this.isHostConnecting,
       onRetryConnection: () => {
         this.retryHostConnection();
+      },
+      onOpenPublicReader: () => {
+        this.navPathStack.pushPath(new NavPathInfo(AppRouteName.PUBLIC_TOPICS, 0));
       },
       onOpenNetworkSettings: () => {
         this.navPathStack.pushPath(new NavPathInfo(AppRouteName.NETWORK_SETTINGS, buildNetworkSettingsRouteParam('homeConnection')));
@@ -3040,7 +3059,8 @@ export struct RootTabPage {
   private onLocalSettingsPage(): boolean {
     const names: string[] = this.navPathStack.getAllPathName();
     const top: string = names[names.length - 1];
-    return top === AppRouteName.SETTINGS || top === AppRouteName.NETWORK_SETTINGS ||
+    return top === AppRouteName.PUBLIC_TOPICS || top === AppRouteName.PUBLIC_TOPIC ||
+      top === AppRouteName.SETTINGS || top === AppRouteName.NETWORK_SETTINGS ||
       top === AppRouteName.DOH_SETTINGS || top === AppRouteName.DIAGNOSTICS_SETTINGS ||
       top === AppRouteName.STORAGE_SETTINGS || top === AppRouteName.TOPIC_LIST_STYLE_SETTINGS ||
       top === AppRouteName.READING_FONT_SIZE_SETTINGS;

@@ -273,6 +273,7 @@ export struct HomePage {
   @Prop hostLoadFailed: boolean = false;
   @Prop isHostConnecting: boolean = false;
   onRetryConnection: () => void = () => {};
+  onOpenPublicReader: () => void = () => {};
   onOpenNetworkSettings: () => void = () => {};
   @Prop accountUser: User = { id: 0, username: '' };
   @Prop isLoggedIn: boolean = false;
@@ -1053,6 +1054,14 @@ export struct HomePage {
             this.onRetryConnection();
           })
       }
+
+      Button('阅读公开话题')
+        .fontSize(15)
+        .fontColor(this.accent.color)
+        .backgroundColor(Color.Transparent)
+        .height(44)
+        .margin({ top: 8 })
+        .onClick(() => { this.onOpenPublicReader(); })
 
       Button('网络设置')
         .fontSize(15)

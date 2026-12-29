@@ -123,6 +123,28 @@ export class DohManager {
     }
   }
 
+  // NetworkKit 的 dnsOverHttps 没有 ArkWeb SECURE_ONLY 等价开关。严格模式或读取失败时
+  // 返回 undefined 阻止访客请求，只有明确关闭才用空串指示系统 DNS。不读取临时验证模式。
+  static publicReadDns(context: common.Context): string | undefined {
+    try {
+      const store: preferences.Preferences = DohManager.getStore(context);
+      const enabled = store.getSync(PREF_KEY_ENABLED, false);
+      if (enabled === false) {
+        return '';
+      }
+      if (enabled !== true || store.getSync(PREF_KEY_MODE, DohResolveMode.SECURE_ONLY) !== DohResolveMode.AUTO) {
+        return undefined;
+      }
+      const id: string = store.getSync(PREF_KEY_ACTIVE_ID, DOH_EDGE_ID) as string;
+      const raw: string = store.getSync(PREF_KEY_SERVERS, '') as string;
+      const servers: DohServer[] = raw ? DohManager.parseServers(raw) : DohManager.builtinServers();
+      const active: DohServer | undefined = servers.find((item: DohServer): boolean => item.id === id);
+      return active?.url || undefined;
+    } catch (_) {
+      return undefined;
+    }
+  }
+
   static getMode(context: common.Context): DohResolveMode {
     try {
       const store: preferences.Preferences = DohManager.getStore(context);

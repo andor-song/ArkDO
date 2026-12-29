@@ -1,0 +1,155 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { method, readEts, uiFixture } from './helpers/arkui-vm.mjs';
+
+function fixture() {
+  const requests = [], queue = [];
+  const http = { RequestMethod: { GET: 'GET' }, HttpDataType: { STRING: 'string' }, createHttp() {
+    const record = { destroyed: 0 };
+    requests.push(record);
+    return {
+      enableAutoCookie(value) { record.cookie = value; },
+      async request(url, options) { Object.assign(record, { url, options }); return queue.shift()(); },
+      destroy() { record.destroyed++; }
+    };
+  } };
+  const f = uiFixture({ http, LINUX_DO_HOST: 'linux.do', AppConstants: { BASE_URL: 'https://linux.do' } });
+  for (const path of ['network/NetworkTypes', 'network/NetworkResults', 'content/HtmlContentUtils', 'topic/PublicTopicReader']) {
+    f.load(`services/${path}`);
+  }
+  const Reader = f.run('PublicTopicReader');
+  const settings = { dns: '' };
+  const reader = new Reader(() => settings.dns);
+  const respond = (body, status = 200, type = 'application/json; charset=utf-8') => queue.push(() => ({
+    responseCode: status, header: { 'Content-Type': type }, result: typeof body === 'string' ? body : JSON.stringify(body)
+  }));
+  return { f, requests, queue, reader, respond, settings };
+}
+
+const topic = { id: 42, title: '你好 &amp; 鸿蒙', posts_count: 3 };
+const post = { id: 88, topic_id: 42, post_number: 1, username: 'alice', cooked: '<p>Hello &amp; 你好</p><p>第二段</p>' };
+const latest = { topic_list: { topics: [topic, topic], more_topics_url: 'https://other.test/never-fetch' } };
+
+test('public list, topic and subsequent posts use only local GETs with no shared login state', async () => {
+  const { reader, requests, respond } = fixture();
+  respond(latest); respond({ ...topic, post_stream: { posts: [post], stream: [88, 89, 90] } });
+  respond({ post_stream: { posts: [{ ...post, id: 89, post_number: 2 }] } });
+  const list = await reader.latest(1);
+  assert.equal(list.data.topics.length, 1); assert.equal(list.data.hasMore, true);
+  assert.equal(list.data.topics[0].title, '你好 & 鸿蒙');
+  const detail = await reader.detail(42);
+  assert.equal(detail.data.posts[0].text, 'Hello & 你好\n第二段');
+  assert.deepEqual([...detail.data.remaining], [89, 90]);
+  assert.equal((await reader.replies(42, [89, 90])).data[0].floor, 2);
+  assert.deepEqual(requests.map(r => r.url), ['https://linux.do/latest.json?page=1', 'https://linux.do/t/42.json',
+    'https://linux.do/t/42/posts.json?post_ids%5B%5D=89&post_ids%5B%5D=90&include_suggested=false']);
+  for (const { cookie, options, destroyed } of requests) {
+    assert.equal(cookie, false); assert.equal(destroyed, 1);
+    assert.equal(options.method, 'GET'); assert.deepEqual(Object.keys(options.header), ['Accept']);
+    assert.equal(options.maxRedirects, 0); assert.equal(options.usingCache, false);
+    assert.ok(options.maxLimit > 0 && options.readTimeout > 0 && options.connectTimeout > 0);
+  }
+});
+
+test('public reader never retries access denials, HTML, throttling, transport or bad payloads through a second client', async () => {
+  const { reader, respond, queue, requests } = fixture();
+  const cases = [[latest, 403], [latest, 429], [latest, 302], [latest, 200, 'text/html'], ['<html>private</html>'],
+    [{ topic_list: { topics: {} } }], [{ topic_list: { topics: [{ id: -10, title: 'wrong' }] } }]];
+  for (const args of cases) {
+    respond(...args); const result = await reader.latest(0);
+    assert.equal(result.success, false); assert.equal(result.statusCode, args[1] ?? 200);
+    assert.ok(result.error.userReason); assert.doesNotMatch(JSON.stringify(result), /private/);
+  }
+  queue.push(() => { throw new Error('private'); });
+  const failed = await reader.latest(0);
+  assert.equal(failed.error.failureKind, 'transport'); assert.doesNotMatch(JSON.stringify(failed), /private/);
+  assert.equal(requests.length, cases.length + 1); assert.ok(requests.every(r => r.destroyed === 1));
+});
+
+test('only positive, scoped topic/post IDs and short request batches are accepted', async () => {
+  const { reader, respond, requests } = fixture();
+  for (const id of [0, -3, NaN, 1.1, '42', 1e20]) assert.equal((await reader.detail(id)).success, false);
+  for (const ids of [[], [0], ['88'], Array.from({ length: 21 }, (_, i) => i + 1)]) {
+    assert.equal((await reader.replies(42, ids)).success, false);
+  }
+  assert.equal((await reader.latest(-1)).success, false); assert.equal(requests.length, 0);
+  respond({ ...topic, id: 99, post_stream: { posts: [post] } });
+  assert.equal((await reader.detail(42)).success, false);
+  for (const item of [post, { ...post, id: 89, topic_id: 90 }, { ...post, id: 89, cooked: 7 }]) {
+    respond({ post_stream: { posts: [item] } }); assert.equal((await reader.replies(42, [89])).success, false);
+  }
+});
+
+test('strict or unavailable resolver blocks before send, auto uses NetworkKit DoH, stale replies are discarded', async () => {
+  const { reader, settings, requests, respond, queue } = fixture();
+  for (const dns of [undefined, 'http://dns.test']) {
+    settings.dns = dns; assert.equal((await reader.latest(0)).error.failureKind, 'local_abort');
+  }
+  assert.equal(requests.length, 0);
+  settings.dns = 'https://dns.test/dns-query'; respond(latest);
+  assert.ok((await reader.latest(0)).success); assert.equal(requests[0].options.dnsOverHttps, settings.dns);
+  let release;
+  queue.push(() => new Promise(resolve => { release = () => resolve({ responseCode: 200,
+    header: { 'content-type': 'application/json' }, result: JSON.stringify(latest) }); }));
+  const pending = reader.latest(0); settings.dns = ''; release();
+  assert.equal((await pending).success, false);
+  queue.push(() => new Promise(resolve => { release = resolve; }));
+  const closing = reader.latest(0); reader.cancel(); assert.equal(requests.at(-1).destroyed, 1);
+  release({}); assert.equal((await closing).success, false); assert.equal(requests.at(-1).destroyed, 1);
+});
+
+test('native DNS policy reads the persisted mode and fails closed on settings errors', () => {
+  const prefs = new Map();
+  const f = uiFixture({ preferences: { getPreferencesSync: () => ({ getSync: (k, d) => prefs.get(k) ?? d }) } });
+  f.load('services/network/DohManager');
+  const dns = () => f.run('DohManager.publicReadDns({})');
+  assert.equal(dns(), ''); prefs.set('doh_enabled', true); assert.equal(dns(), undefined);
+  prefs.set('doh_mode', 'auto'); prefs.set('doh_active_id', 'builtin-ali');
+  assert.equal(dns(), 'https://dns.alidns.com/dns-query');
+  f.context.preferences.getPreferencesSync = () => { throw new Error(); };
+  assert.equal(dns(), undefined);
+});
+
+function pageFixture(topicId = 0) {
+  const fx = fixture(), src = readEts('views/pages/PublicReaderPage');
+  const Page = fx.f.run(`class Page { ${['load', 'loadList', 'loadDetail', 'aboutToDisappear'].map(name => method(src, name)).join('\n')} }; Page`);
+  const page = Object.assign(new Page(), { topicId, reader: fx.reader, topics: [], posts: [], remaining: [],
+    loading: false, nextPage: 0, epoch: 0, more: false, message: '', title: '' });
+  return { ...fx, page };
+}
+
+test('guest list preserves pages across errors, deduplicates pinned rows, refreshes atomically', async () => {
+  const { page, requests, respond } = pageFixture();
+  respond(latest); await Promise.all([page.load(true), page.load(true)]);
+  assert.equal(requests.length, 1); assert.equal(page.more, true);
+  respond({}, 429); await page.load(false);
+  assert.equal(page.topics.length, 1); assert.ok(page.message); assert.equal(page.nextPage, 1);
+  respond({ topic_list: { topics: [topic, { ...topic, id: 43 }] } }); await page.load(false);
+  assert.deepEqual([...page.topics.map(t => t.id)], [42, 43]); assert.equal(page.more, false);
+  assert.equal(requests.at(-1).url, requests[1].url); assert.equal(page.message, '');
+  await page.load(false); assert.equal(requests.length, 3);
+  respond({}, 403); await page.load(true); assert.equal(page.topics.length, 2); assert.equal(page.retryReset, true);
+  respond({ topic_list: { topics: [] } }); await page.load(true); assert.equal(page.topics.length, 0);
+});
+
+test('guest topic paging consumes only successful batches; cancellation cannot overwrite visible content', async () => {
+  const { page, queue, requests, respond } = pageFixture(42);
+  respond({ ...topic, post_stream: { posts: [post], stream: [88, 89, 89, 90] } }); await page.load(true);
+  assert.equal(page.title, '你好 & 鸿蒙'); assert.deepEqual([...page.remaining], [89, 90]);
+  respond({}, 500); await page.load(false); assert.equal(page.posts.length, 1); assert.equal(page.more, true);
+  respond({ post_stream: { posts: [{ ...post, id: 90, post_number: 3 }, { ...post, id: 89, post_number: 2 }] } });
+  await page.load(false); assert.deepEqual([...page.posts.map(p => p.floor)], [1, 2, 3]); assert.equal(page.more, false);
+  assert.equal(requests[1].url, requests[2].url);
+  let finish; queue.push(() => new Promise(resolve => { finish = resolve; }));
+  const pending = page.load(true); page.aboutToDisappear(); finish({}); await pending;
+  assert.equal(page.message, ''); assert.equal(requests.at(-1).destroyed, 1);
+});
+
+test('public transport maps NetworkKit diagnostics to safe actionable messages, never the raw exception', async () => {
+  const { reader, queue } = fixture();
+  for (const [code, needle] of [[2300006, /解析/], [2300028, /超时/], [2300060, /证书/], [2300047, /跳转/]]) {
+    queue.push(() => { throw { code, message: 'raw private error' }; });
+    const result = await reader.latest(0); assert.match(result.error.userReason, needle);
+    assert.doesNotMatch(JSON.stringify(result), /raw private error/);
+  }
+});

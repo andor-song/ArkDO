@@ -274,3 +274,11 @@ test('offline home identifies Linux.DO without assuming DNS is at fault', () => 
   assert.ok(!s.visible.some(v => typeof v === 'string' && v.includes('DNS')));
   assert.ok(s.controls.some(c => c.label === '网络设置'));
 });
+
+test('public reader is reachable from recovery and settings and stays clear of automatic login prompts', () => {
+  const s = fixture();
+  s.controls.find(c => c.label === '阅读公开话题').click();
+  assert.equal(s.routes.at(-1).name, 'publicTopics'); assert.equal(s.root.onLocalSettingsPage(), true);
+  s.routes.push({ name: 'publicTopic' }); assert.equal(s.root.onLocalSettingsPage(), true);
+  s.routes.length = 0; s.networkPage().onOpenPublicReader(); assert.equal(s.routes.at(-1).name, 'publicTopics');
+});

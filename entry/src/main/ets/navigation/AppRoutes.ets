@@ -8,6 +8,8 @@ export enum AppRouteName {
   // 设置页拆出的分类子页:通知 / 网络与安全 / 诊断日志。
   PUSH_SETTINGS = 'pushSettings',
   NETWORK_SETTINGS = 'networkSettings',
+  PUBLIC_TOPICS = 'publicTopics',
+  PUBLIC_TOPIC = 'publicTopic',
   DIAGNOSTICS_SETTINGS = 'diagnosticsSettings',
   // 静音的版块与标签(设置 → 通知组)。只读写当前用户的通知档位,不改列表可见性。
   MUTE_SETTINGS = 'muteSettings',
