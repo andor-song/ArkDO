@@ -76,6 +76,7 @@ function fixture() {
       save: async (alias, value) => { secrets.set(alias, value); },
       remove: async alias => { secrets.delete(alias); }
     },
+    DohManager: { isWebEngineReady: () => true },
     WebSessionManager: {
       readCookieValue: (_url, name) => jar.get(name),
       restoreCookie: (_url, name, value) => { restores.push({ name, value }); jar.set(name, value); return true; },

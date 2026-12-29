@@ -38,7 +38,7 @@ function raster(data: ArrayBuffer, type: string): boolean {
   }
 }
 
-// 只在当前详情页共享，无磁盘缓存、无登录桥。离开页面后已失效的下载和解码不能回填。
+// 只在当前访客窗口或阅读页共享，无磁盘缓存、无登录桥。离开后已失效的下载和解码不能回填。
 export class PublicImageLoader {
   private dns: () => string | undefined;
   private closed: boolean = false;
@@ -77,7 +77,27 @@ export class PublicImageLoader {
     const pending = this.pending.get(key);
     if (pending) return pending;
     if (this.waiters.length >= 24) return undefined;
-    const task = this.fetch(key, url, dns, avatar ? 96 : 1024);
+    const task = this.fetch<image.PixelMap>(url, dns, async (source: image.ImageSource, size: image.Size,
+      response: http.HttpResponse): Promise<image.PixelMap | undefined> => {
+      const side = avatar ? 96 : 1024;
+      const stored = Date.now();
+      const expiry = stored + lifetime(response.header);
+      const scale = Math.min(1, side / Math.max(size.width, size.height));
+      const pixels = await source.createPixelMap({ desiredSize: {
+        width: Math.max(1, Math.round(size.width * scale)), height: Math.max(1, Math.round(size.height * scale))
+      } });
+      if (!this.current(dns)) return undefined;
+      const bytes = pixels.getPixelBytesNumber();
+      if (bytes <= 0 || bytes > CACHE_LIMIT) return undefined;
+      if (expiry > Date.now()) {
+        this.cache.set(key, { pixels, bytes, stored, expiry });
+        this.bytes += bytes;
+        while (this.cache.size > 40 || this.bytes > CACHE_LIMIT) {
+          this.evict(this.cache.keys().next().value);
+        }
+      }
+      return pixels;
+    });
     this.pending.set(key, task);
     try {
       return await task;
@@ -86,11 +106,22 @@ export class PublicImageLoader {
     }
   }
 
+  // 仅在用户显式分享时取原图，复用相同的来源、并发、解码尺寸与 DNS 检查，不缓存原图字节。
+  async shareBytes(url: string): Promise<ArrayBuffer | undefined> {
+    const dns = this.dns();
+    if (!publicPhoto(url) || dns === undefined || !validPublicDns(dns) || !this.current(dns) ||
+      this.waiters.length >= 24) return undefined;
+    const bytes = await this.fetch<ArrayBuffer>(url, dns, async (_source: image.ImageSource, _size: image.Size,
+      response: http.HttpResponse): Promise<ArrayBuffer> => response.result as ArrayBuffer);
+    return this.current(dns) ? bytes : undefined;
+  }
+
   private current(dns: string): boolean {
     return !this.closed && this.dns() === dns && AppConstants.BASE_URL === PUBLIC_ORIGIN;
   }
 
-  private async fetch(key: string, url: string, dns: string, side: number): Promise<image.PixelMap | undefined> {
+  private async fetch<T>(url: string, dns: string, consume: (source: image.ImageSource, size: image.Size,
+    response: http.HttpResponse) => Promise<T | undefined>): Promise<T | undefined> {
     if (this.active >= 3) {
       await new Promise<void>((resolve: () => void) => { this.waiters.push(resolve); });
       if (this.closed) return undefined;
@@ -114,28 +145,12 @@ export class PublicImageLoader {
         !raster(response.result, headerValue(response.header, 'content-type').split(';')[0].trim().toLowerCase())) {
         return undefined;
       }
-      const stored = Date.now();
-      const expiry = stored + lifetime(response.header);
       const source = image.createImageSource(response.result);
       try {
         const size = (await source.getImageInfo()).size;
         if (!this.current(dns) || size.width < 1 || size.height < 1 || Math.max(size.width, size.height) > 8192 ||
           size.width * size.height > 16000000) return undefined;
-        const scale = Math.min(1, side / Math.max(size.width, size.height));
-        const pixels = await source.createPixelMap({ desiredSize: {
-          width: Math.max(1, Math.round(size.width * scale)), height: Math.max(1, Math.round(size.height * scale))
-        } });
-        if (!this.current(dns)) return undefined;
-        const bytes = pixels.getPixelBytesNumber();
-        if (bytes <= 0 || bytes > CACHE_LIMIT) return undefined;
-        if (expiry > Date.now()) {
-          this.cache.set(key, { pixels, bytes, stored, expiry });
-          this.bytes += bytes;
-          while (this.cache.size > 40 || this.bytes > CACHE_LIMIT) {
-            this.evict(this.cache.keys().next().value);
-          }
-        }
-        return pixels;
+        return await consume(source, size, response);
       } finally {
         await source.release();
       }

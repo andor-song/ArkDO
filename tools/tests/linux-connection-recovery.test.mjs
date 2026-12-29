@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import { stripTypeScriptTypes } from 'node:module';
 import test from 'node:test';
 import vm from 'node:vm';
+import { lower, uiFixture } from './helpers/arkui-vm.mjs';
 
 const rootUrl = new URL('../../entry/src/main/ets/', import.meta.url);
 const read = path => readFileSync(new URL(path, rootUrl), 'utf8');
@@ -48,7 +49,7 @@ function lowerBuilders(source) {
 // Only native UI primitives, Web transport and unrelated metadata/session I/O are
 // replaced. Tests target reload dispatch, rendered controls, routes and list data.
 function fixture({ holdRestore = false } = {}) {
-  const visible = [], controls = [], routes = [], requests = [], observed = new Set();
+  const visible = [], controls = [], routes = [], requests = [], observed = new Set(), responses = [];
   let canFetch = false, hostReloads = 0, manualChallenges = 0;
   const restores = [], sessionChecks = [], jar = { session: 'cold' };
   const chain = target => new Proxy({}, { get: (_o, key) => (...args) => {
@@ -60,6 +61,7 @@ function fixture({ holdRestore = false } = {}) {
   const context = vm.createContext({
     Log: { i() {}, w() {}, e() {} }, LOG_TAG: '', DIAG_TAG: '', CurrentSite: site, RootSheet: { CHALLENGE: 'verify' },
     EmojiCatalogService: { ensureLoaded() {} },
+    LoginGate: { ensureLoggedIn() { routes.push({ name: 'login' }); } },
     AuthTokenStore: { restoreIntoCookieJar() {
       const epoch = site.epoch;
       let resolve;
@@ -80,6 +82,7 @@ function fixture({ holdRestore = false } = {}) {
     emptyStateForFeed: () => ({ title: 'empty', subtitle: '' }), friendlyFailure: () => '加载失败，请重试', rawFailure: () => 'offline',
     TopicService: class { getQueryPage(query, page) {
       requests.push({ query: { ...query }, page });
+      if (responses.length) return Promise.resolve(responses.shift());
       return Promise.resolve({ success: true, statusCode: 200, data: { topics: [{ id: 42 }], hasMore: false } });
     } }
   });
@@ -134,7 +137,7 @@ function fixture({ holdRestore = false } = {}) {
     return props;
   }
   render();
-  return { root, home, site, jar, restores, sessionChecks, render, reactiveRender, networkPage, controls, visible, requests, routes,
+  return { root, home, site, jar, restores, sessionChecks, render, reactiveRender, networkPage, controls, visible, requests, routes, responses,
     ready: async () => { canFetch = true; await root.handleArkWebReady(); root.HomeRoot(); home.handleHostReadyEpoch(); await settle(); },
     setCanFetch: value => { canFetch = value; }, hostReloads: () => hostReloads, manualChallenges: () => manualChallenges };
 }
@@ -219,6 +222,22 @@ test('ordinary server failure retries list data without reloading the host', asy
   assert.ok(!s.controls.some(button => button.label === '网络设置'));
 });
 
+test('native guest gets network recovery only for network errors, and login on explicit access denial', async () => {
+  const s = fixture(); s.root.hostLoadFailed = false; s.root.nativeGuest = true; s.setCanFetch(true); s.render();
+  for (const [statusCode, suggestNetworkSettings, label] of [[0, true, '网络设置'], [403, false, '去登录'],
+    [401, false, '去登录'], [0, false, ''], [503, false, ''], [429, false, '']]) {
+    s.responses.push({ success: false, statusCode, error: { suggestNetworkSettings } });
+    await s.home.refreshLatestTopics(); s.render();
+    assert.deepEqual(s.controls.map(c => c.label), label ? ['重试', label] : ['重试']);
+    assert.equal(s.routes.length, 0);
+    if (label) {
+      s.controls.at(-1).click(); assert.equal(s.routes.at(-1)?.name, statusCode ? 'login' : 'networkSettings');
+      s.routes.pop();
+    }
+  }
+  s.controls[0].click(); await settle(); assert.equal(s.home.topics[0]?.id, 42); assert.equal(s.hostReloads(), 0);
+});
+
 test('Cloudflare manual validation keeps its existing challenge action', () => {
   const s = fixture(); s.root.hostLoadFailed = false; s.setCanFetch(true); s.home.requiresChallenge = true; s.render();
   const verify = s.controls.find(button => button.label === '手动验证'); assert.ok(verify); verify.click();
@@ -281,4 +300,20 @@ test('public reader is reachable from recovery and settings and stays clear of a
   assert.equal(s.routes.at(-1).name, 'publicTopics'); assert.equal(s.root.onLocalSettingsPage(), true);
   s.routes.push({ name: 'publicTopic' }); assert.equal(s.root.onLocalSettingsPage(), true);
   s.routes.length = 0; s.networkPage().onOpenPublicReader(); assert.equal(s.routes.at(-1).name, 'publicTopics');
+});
+
+test('guest network settings only offer working native options, account sessions retain verification controls', () => {
+  const s = fixture();
+  const f = uiFixture({ immersiveTitleBarContentTopSpacer: () => 0, PAGE_MARGIN: 0 });
+  const source = read('views/pages/NetworkSettingsPage.ets');
+  const page = f.run(`new class Network { ${lower(method(source, 'ScrollableContent'))} }()`);
+  const labels = [];
+  Object.assign(page, { DohCell: () => labels.push('DNS'), HairlineInset() {}, SettingCell: (_, label) => labels.push(label),
+    ChallengeShortcutCell: () => labels.push('shortcut') });
+  for (const guest of [true, false]) {
+    labels.length = 0;
+    s.root.nativeGuest = guest;
+    Object.assign(page, s.networkPage()); page.ScrollableContent();
+    assert.deepEqual(labels, guest ? ['DNS','公开阅读'] : ['DNS','公开阅读','刷新 Cloudflare 通行证','shortcut']);
+  }
 });

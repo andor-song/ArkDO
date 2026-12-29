@@ -37,6 +37,21 @@ test('image requests are isolated bounded HTTPS reads, sized in ImageKit, and co
   assert.equal(releases.length,2);
 });
 
+test('explicit photo sharing uses the same restricted request, raster checks, size guard and cancellation', async () => {
+  const {loader, requests, state, queue} = fixture();
+  assert.equal(await loader.shareBytes('https://elsewhere.test/p.png'), undefined);
+  assert.equal(await loader.shareBytes(avatar), undefined);
+  state.dns = undefined;
+  assert.equal(await loader.shareBytes(src), undefined); assert.equal(requests.length, 0);
+  state.dns = 'https://dns.test/query';
+  assert.equal(await loader.shareBytes(src), png); assert.equal(requests[0].cookies, false);
+  assert.equal(requests[0].options.maxRedirects, 0); assert.equal(requests[0].options.dnsOverHttps, state.dns);
+  queue.push(() => ({...ok, result: new ArrayBuffer(100)})); assert.equal(await loader.shareBytes(src), undefined);
+  state.width = 9999; assert.equal(await loader.shareBytes(src), undefined);
+  state.width = 100; const pending = loader.shareBytes(src); loader.dispose(); assert.equal(await pending, undefined);
+  assert.equal(requests.length,4); assert.ok(requests.every(r => r.destroyed === 1));
+});
+
 test('media never requests other origins, ambiguous paths, unsupported types, or downgraded DNS', async () => {
   const {loader, requests, state} = fixture();
   for (const url of [src+'?key=a',src+'#part',src.replace('img','../img'),src.replace('img','%2fimg'),
@@ -90,4 +105,15 @@ test('recycled pictures drop old pixels and ignore delayed callbacks; failures a
   assert.equal(view.pixels,undefined);view.setVisible(true);await new Promise(setImmediate);
   assert.equal(view.failed,true);await view.load();assert.equal(view.pixels,map);assert.equal(view.failed,false);
   view.setVisible(false);assert.equal(view.pixels,undefined);
+});
+
+test('visible guest pictures discard results from a retired client and retry using the current one', async () => {
+  const f=uiFixture(); const source=readEts('views/components/PublicPicture');
+  const View=f.run(`class View {${method(source,'load')}}; View`);
+  const delayed=Promise.withResolvers(); const fresh={}; let loader={load:()=>delayed.promise};
+  const view=Object.assign(new View(),{loaderProvider:()=>loader, loader:{load(){throw Error('stale loader');}},url:src,epoch:0,visible:true});
+  const first=view.load(); loader={load:async()=>fresh}; delayed.resolve({}); await first;
+  assert.equal(view.pixels,undefined); assert.equal(view.failed,true);
+  await view.load(); assert.equal(view.pixels,fresh); assert.equal(view.failed,false);
+  loader=undefined; await view.load(); assert.equal(view.failed,true); assert.equal(view.pixels,undefined);
 });

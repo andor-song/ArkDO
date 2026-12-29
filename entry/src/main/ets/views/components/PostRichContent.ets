@@ -23,6 +23,8 @@ import { TopicCategory } from '../../models/Topic';
 import { pasteboard } from '@kit.BasicServicesKit';
 import { MathRenderService, MathImage } from '../../services/content/MathRenderService';
 import { ContentImageCache } from '../../services/network/ContentImageCache';
+import { publicPhoto } from '../../services/topic/PublicMedia';
+import { PublicPicture } from './PublicPicture';
 import { BlockedImageHosts } from '../../services/network/BlockedImageHosts';
 import { image } from '@kit.ImageKit';
 import { APP_IS_DARK_STORAGE_KEY } from '../../common/theme/ThemeManager';
@@ -492,6 +494,8 @@ export struct PostRichContent {
           .fontFamily('monospace')
           .fontColor($r('app.color.text_secondary'))
       }
+    } else if (token.type === RichInlineType.IMAGE && ContentImageCache.getInstance().publicImages()) {
+      Span(token.alt || token.text || '[图片]').fontSize(this.readingBodyFontSize)
     } else if (token.type === RichInlineType.IMAGE && token.src && token.src.length > 0) {
       ImageSpan(token.src)
         .width(18)
@@ -862,7 +866,8 @@ export struct PostRichContent {
   // 与正文 InlineToken 区分——后者把普通文字硬编码成 #374151,会盖掉标题主色。
   @Builder
   private CalloutTitleToken(token: RichInlineNode, path: string, accent: string) {
-    if ((token.spoiler && !this.isSpoilerRevealed(path)) || token.type === RichInlineType.MATH) {
+    if ((token.spoiler && !this.isSpoilerRevealed(path)) || token.type === RichInlineType.MATH ||
+      (token.type === RichInlineType.IMAGE && ContentImageCache.getInstance().publicImages())) {
       this.InlineToken(token, path, 0)
     } else if (token.type === RichInlineType.IMAGE && token.src && token.src.length > 0) {
       ImageSpan(token.src)
@@ -1053,7 +1058,17 @@ export struct PostRichContent {
   @Builder
   private ImageBlock(block: RichBlock, marginTop: number) {
     Column() {
-      if (this.isSmallImage(block)) {
+      if (ContentImageCache.getInstance().publicImages()) {
+        if (publicPhoto(block.src)) {
+          PublicPicture({
+            loaderProvider: () => ContentImageCache.getInstance().publicImages(),
+            url: block.src || '', label: block.alt || '帖子图片',
+            onPreview: () => { this.openImageLink(block); }
+          }).id(this.heroIdOf(block))
+        } else {
+          Text(block.alt || '访客模式下未加载此图片').fontSize(14).fontColor($r('app.color.text_secondary'))
+        }
+      } else if (this.isSmallImage(block)) {
         // 小图（如 emoji、图标）：按 cooked 自带的真实尺寸显示，左对齐、不撑满、不显示 alt
         // 手机 / 宽屏一致,不动。
         Image(this.imageSourceOf(block))
@@ -1215,7 +1230,7 @@ export struct PostRichContent {
       Column() {
         if (this.hasOneboxHeader(block)) {
           Row() {
-            if (block.faviconUrl && block.faviconUrl.length > 0) {
+            if (block.faviconUrl && block.faviconUrl.length > 0 && !ContentImageCache.getInstance().publicImages()) {
               Image(block.faviconUrl)
                 .width(16)
                 .height(16)
@@ -1846,7 +1861,7 @@ export struct PostRichContent {
   // 进楼层时把已知走不通域名上的图直接预取,免得每张都先白等一次原生失败。
   // 健康网络下没有任何域名被判定过,这里一次 Set.size 检查就返回,不遍历、不分配、零成本。
   private prepareBlockedImages(): void {
-    if (!BlockedImageHosts.hasAny()) {
+    if (!BlockedImageHosts.hasAny() || ContentImageCache.getInstance().publicImages()) {
       return;
     }
     const images: ViewerImage[] = this.collectImages();
@@ -2001,6 +2016,10 @@ export struct PostRichContent {
 
   // 看图优先用高清原图 href（lightbox 全尺寸）；缺失时才用优化图 src
   private primaryImageUrl(block: RichBlock): string {
+    if (ContentImageCache.getInstance().publicImages()) {
+      const visible = publicPhoto(block.src);
+      return visible ? (publicPhoto(block.href) ?? visible) : '';
+    }
     if (block.href && block.href.length > 0) {
       return block.href;
     }

@@ -55,6 +55,8 @@ export interface NetworkError {
   // 「JSON」这类内部名词,它只进日志与诊断快照;userReason 才是界面语言。
   // 缺省 undefined = 没有可信文案,由映射层按结构分类给一句用户语言。
   userReason?: string;
+  // 访客连接失败或 DNS 配置阻止请求，不包括一般本地取消、限流和站点故障。
+  suggestNetworkSettings?: boolean;
 }
 
 export interface NetworkResult<T> {

@@ -5,9 +5,11 @@ import { PublicImageLoader } from '../../services/topic/PublicImageLoader';
 @Component
 export struct PublicPicture {
   loader?: PublicImageLoader;
+  loaderProvider?: () => PublicImageLoader | undefined;
   url: string = '';
   label: string = '';
   avatar: boolean = false;
+  onPreview?: () => void;
   @State private pixels?: image.PixelMap = undefined;
   @State private failed: boolean = false;
   @State private preview: boolean = false;
@@ -30,13 +32,15 @@ export struct PublicPicture {
   }
 
   private async load(): Promise<void> {
-    if (!this.visible || !this.loader || !this.url) return;
+    if (!this.visible || !this.url) return;
+    // 主窗口切换 DNS 会替换加载器，不能继续使用已释放的旧实例。
+    const loader = this.loaderProvider ? this.loaderProvider() : this.loader;
     const epoch = ++this.epoch;
     this.failed = false;
-    const result = await this.loader.load(this.url);
+    const result = await loader?.load(this.url);
     if (epoch !== this.epoch) return;
-    this.pixels = result;
-    this.failed = !result;
+    this.pixels = this.loaderProvider && loader !== this.loaderProvider() ? undefined : result;
+    this.failed = !this.pixels;
   }
 
   @Builder
@@ -75,7 +79,10 @@ export struct PublicPicture {
     .onVisibleAreaChange([0], (visible: boolean) => { this.setVisible(visible); })
     .onClick(() => {
       if (this.avatar && this.failed) this.load();
-      else if (!this.avatar && this.pixels) this.preview = true;
+      else if (!this.avatar && this.pixels) {
+        if (this.onPreview) this.onPreview();
+        else this.preview = true;
+      }
     })
     .bindContentCover($$this.preview, this.Preview())
   }

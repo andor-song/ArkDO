@@ -28,6 +28,7 @@ function fixture(selected = 'linux', persisted = new Map()) {
     Log: { i() {}, e(message) { errors.push(message); } },
     preferences: { getPreferencesSync: () => store },
     webview: { SecureDnsMode: { OFF: 0, AUTO: 1, SECURE_ONLY: 2 }, WebviewController: {
+      initializeWebEngine() {},
       setHttpDns(mode, url) {
         // Actual emulator rejects OFF with an empty config and leaves the previous mode in effect.
         if (!/^https:\/\/[^\s/]+\//.test(url)) throw { code: 401 };
@@ -212,11 +213,12 @@ test('Discourse root applies the selected resolver before initializing its child
   f.DohManager.setEnabled(f.device, false);
   f.persisted.set('doh_enabled', true);
   const rootSource = source('views/pages/RootTabPage.ets');
+  const prepareStart = rootSource.indexOf('  private prepareTransport(');
   const start = rootSource.indexOf('  aboutToAppear()');
   const end = rootSource.indexOf('    this.ensureIconSymbolsLoaded();', start);
-  const beginning = rootSource.slice(start, end) + '\n  }';
+  const beginning = rootSource.slice(prepareStart, end) + '\n  }';
   const Page = vm.runInContext(stripTypeScriptTypes(`class DiscourseRoot { ${beginning} }; DiscourseRoot`, { mode: 'transform' }), f.context);
-  const page = Object.assign(new Page(), { hostContext: () => f.device });
+  const page = Object.assign(new Page(), { hostContext: () => f.device, currentUser: {id: 1} });
   page.aboutToAppear();
   assert.equal(f.engine().mode, 2);
   assert.equal(page.activeRoot, true);

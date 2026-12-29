@@ -8,9 +8,11 @@
 
 ## 1. 收尾主入口访客（基线 256e2ec）
 
-- [ ] 跑 `native-main-reader`、`native-public-images`、`public-image-integration`、`doh-speed-tester` 和 `linux-reading-font-reactivity`。先复现编译回调缺少 ContentImageCache，再给 VM 加无公开图片的缓存替身，不跳过回调。
-- [ ] 复查 `entryability/EntryAbility`、`views/pages/RootTabPage`、`services/session/NativeGuestPolicy`、`services/network/{NativeForumClient,PublicJsonRequest,PublicForumPath}`：新访客 GET、旧身份检查、主动登录、取消、图片重试、严格 DoH 和失效回包。使用隔离包验证首页和网络错误态；样例图集重试与实站分开。
-- [ ] 编译 API 26 双模式，跑全量，检查暂存差异，提交访客迁移。
+- [x] 跑 `native-main-reader`、`native-public-images`、`public-image-integration`、`doh-speed-tester` 和 `linux-reading-font-reactivity`。先复现编译回调缺少 ContentImageCache，再给 VM 加无公开图片的缓存替身，不跳过回调。
+- [x] 复查 `entryability/EntryAbility`、`views/pages/RootTabPage`、`services/session/NativeGuestPolicy`、`services/network/{NativeForumClient,PublicJsonRequest,PublicForumPath}`：新访客 GET、旧身份检查、主动登录、取消、图片重试、严格 DoH 和失效回包。使用隔离包验证首页和网络错误态；样例图集重试与实站分开。
+- [x] 编译 API 26 双模式，跑全量，检查暂存差异，提交访客迁移。
+
+阶段记录：API 26 普通 Debug 及未签名 Release 编译成功，Node 1567/1567。API 26 模拟器离线图集验证滑动、加载失败重试、返回；普通包验证访客网络错误和设置。模拟器到实站 DNS 有响应，NetworkKit 在 HTTP 响应前超时（2300028），公开内容的实站验收待补。
 
 ## 2. 去掉通用内嵌浏览器，检查布局和单站边界
 

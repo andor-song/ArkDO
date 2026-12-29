@@ -21,6 +21,7 @@ import { buildImmersiveTitleBarStyle } from '../../common/ui/ImmersiveTitleBarSt
 export struct NetworkSettingsPage {
   @StorageProp(THEME_ACCENT_KEY) private accent: ThemeAccent = DEFAULT_ACCENT;
   siteReader: boolean = false;
+  @Prop nativeGuest: boolean = false;
   // 窗口常驻全屏布局:内容层自行避让状态栏(背景层已天然铺满整屏,含状态栏条)。
   @StorageProp(SYS_TOP_INSET_KEY) private sysTopInset: number = 0;
   onBack: () => void = () => {};
@@ -42,7 +43,7 @@ export struct NetworkSettingsPage {
 
   aboutToAppear(): void {
     this.refreshDohSummary();
-    this.loadChallengeShortcutEnabled();
+    if (!this.siteReader && !this.nativeGuest) this.loadChallengeShortcutEnabled();
   }
 
   // NavDestination 重新可见(从 DoH 配置页 pop 回)时由 dohTick 变更触发,重读最新 DoH 摘要。
@@ -86,6 +87,8 @@ export struct NetworkSettingsPage {
             this.SettingCell($r('sys.symbol.doc_text'), '公开阅读', '访客模式', () => {
               this.onOpenPublicReader();
             })
+          }
+          if (!this.siteReader && !this.nativeGuest) {
             this.HairlineInset()
             // 主动过盾:打开交互式 CF 验证页(https://linux.do/challenge)手动过 Cloudflare。
             this.SettingCell($r('sys.symbol.checkmark_shield'), '刷新 Cloudflare 通行证', '', () => {

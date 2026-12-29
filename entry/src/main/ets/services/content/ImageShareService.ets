@@ -85,6 +85,11 @@ export class ImageShareService {
    * 域名已判定原生走不通就直接走桥,否则先 http、失败再退到桥(桥能过 SNI 封锁、吃得到 DoH)。
    */
   private static async download(context: common.UIAbilityContext, url: string): Promise<string | undefined> {
+    const guest = ContentImageCache.getInstance().publicImages();
+    if (guest) {
+      const bytes = await guest.shareBytes(url);
+      return bytes ? ImageShareService.writeToShareDir(context, url, bytes) : undefined;
+    }
     if (!BlockedImageHosts.isBlocked(url)) {
       const viaHttp: string | undefined = await ImageShareService.downloadViaHttp(context, url);
       if (viaHttp !== undefined) {

@@ -48,6 +48,7 @@ function fixture() {
       load: async alias => secrets.get(alias), save: async (alias, value) => secrets.set(alias, value),
       remove: async alias => secrets.delete(alias)
     },
+    NativeGuestPolicy: { remember(_context, guest) { prefs.set('linux_do_launch_mode', guest ? 'guest' : 'account'); } },
     WebSessionManager: {
       readCookieValue: (_url, name) => jar.get(name), deleteCookie: (_url, name) => jar.delete(name),
       restoreCookie: (_url, name, value) => { jar.set(name, value); return true; },

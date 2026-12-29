@@ -2,6 +2,7 @@ import { Log } from '../logging/Log';
 import { image } from '@kit.ImageKit';
 import { util } from '@kit.ArkTS';
 import { ArkWebNetworkBridge, ImageFetchResult } from './ArkWebNetworkBridge';
+import { PublicImageLoader } from '../topic/PublicImageLoader';
 
 /** 图片缓存规模快照(存储设置页展示用)。 */
 export interface ImageCacheStats {
@@ -56,6 +57,10 @@ export class BridgeImageLoader {
     this.bridge = bridge;
   }
 
+  publicImages(): PublicImageLoader | undefined {
+    return this.bridge?.publicImages();
+  }
+
   /** 桥是否已就绪:没就绪时调用方不必白等一次注定 undefined 的 load。 */
   isReady(): boolean {
     return this.bridge !== undefined;
@@ -79,6 +84,7 @@ export class BridgeImageLoader {
 
   /** 同步命中已解码缓存(供首帧直接显示,避免闪烁)。 */
   getCached(url: string): image.PixelMap | undefined {
+    if (this.publicImages()) return undefined;
     return this.cache.get(url);
   }
 
@@ -118,6 +124,11 @@ export class BridgeImageLoader {
   async load(url: string): Promise<image.PixelMap | undefined> {
     if (url.length === 0) {
       return undefined;
+    }
+    const guest = this.publicImages();
+    if (guest) {
+      const pixels = await guest.load(url);
+      return guest === this.publicImages() ? pixels : undefined;
     }
     const cached: image.PixelMap | undefined = this.cache.get(url);
     if (cached) {

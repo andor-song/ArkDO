@@ -191,6 +191,7 @@ export struct UserAvatar {
   // 图片型 flair 是否交原生 Image 直载:允许播动图,且该域名原生还走得通。
   // 与 useNativeImage 同一套判据:默认原生,只有「关掉动图且该域名经桥取得到」才走桥。
   private useNativeFlair(): boolean {
+    if (AvatarImageCache.getInstance().publicImages()) return false;
     const url: string = this.flairImageUrl();
     if (BlockedImageHosts.isBlocked(url)) {
       return false;
@@ -398,6 +399,7 @@ export struct UserAvatar {
       return 'none';
     }
     const bridgeAvailable: boolean = !this.triedBridge;
+    if (AvatarImageCache.getInstance().publicImages()) return bridgeAvailable ? 'bridge' : 'none';
     const nativeAvailable: boolean = !this.triedNative && !BlockedImageHosts.isBlocked(url);
     // 关掉动图开关时也优先走桥:PixelMap 天然只有一帧,是唯一能冻住动图的办法。
     // 但仅限「经桥确实取得到」的域名,否则宁可让它动着也别显示不出来。

@@ -34,10 +34,12 @@ import { PushNotificationNavigationEventBus } from '../../services/push/PushNoti
 import { PushTokenUpdateEventBus } from '../../services/push/PushTokenUpdateEventBus';
 import { isPushRelayConfigured, PushRelayConfig, resolvePushRelayConfig } from '../../services/push/PushRelayConfig';
 import { ArkWebNetworkBridge } from '../../services/network/ArkWebNetworkBridge';
+import { NativeForumClient } from '../../services/network/NativeForumClient';
+import { NativeGuestPolicy } from '../../services/session/NativeGuestPolicy';
 import { AvatarImageCache } from '../../services/network/AvatarImageCache';
 import { ContentImageCache } from '../../services/network/ContentImageCache';
 import { DohManager } from '../../services/network/DohManager';
-import { DohResolveMode } from '../../services/network/DohProfiles';
+import { DohProfiles, DohResolveMode } from '../../services/network/DohProfiles';
 import { NetworkResult, NetworkErrorCode, ChallengeState } from '../../services/network/NetworkTypes';
 import { AppStateEventBus } from '../../services/session/AppStateEventBus';
 import { IdentitySnapshotData, identitySnapshotKey, parseIdentity, serializeIdentity } from '../../services/session/IdentitySnapshot';
@@ -210,6 +212,7 @@ export struct RootTabPage {
   @State @Watch('onMessageCenterHostChanged') private isCheckingSession: boolean = false;
   @State @Watch('onMessageCenterHostChanged') private hasCheckedSession: boolean = false;
   private bridge: ArkWebNetworkBridge = new ArkWebNetworkBridge();
+  @State private nativeGuest: boolean = false;
   private activeRoot: boolean = false;
   private notificationService: NotificationService = new NotificationService(this.bridge);
   // 推送协调器。三个依赖走闭包:this.bridge 是父注入 prop,字段初始化器里是空壳;
@@ -289,9 +292,31 @@ export struct RootTabPage {
     return this.getUIContext().getHostContext() as common.Context;
   }
 
+  private startGuestClient(): void {
+    const context = this.hostContext();
+    this.bridge.setPublicClient(new NativeForumClient(() => DohProfiles.publicReadDns(context)));
+    // 这里是旧页面共用的“可发请求”信号，并没有创建网页或登录会话。
+    this.isArkWebReady = true;
+    this.hasCheckedSession = true;
+    this.isHostConnecting = false;
+    this.hostLoadFailed = false;
+  }
+
+  private prepareTransport(): void {
+    if (this.currentUser === undefined) this.currentUser = this.loadIdentitySnapshot();
+    this.nativeGuest = CurrentSite.isLinuxDo && this.currentUser === undefined && !LoginGate.isLoggedIn() &&
+      NativeGuestPolicy.eligible(this.hostContext());
+    if (this.nativeGuest) {
+      this.startGuestClient();
+      EmojiCatalogService.ensureLoaded(this.hostContext(), this.bridge);
+    } else {
+      DohManager.ensureWebEngine(this.hostContext());
+    }
+  }
+
   aboutToAppear(): void {
     this.activeRoot = true;
-    DohManager.applyActive(this.hostContext());
+    this.prepareTransport();
     this.ensureIconSymbolsLoaded();
     this.installBottomTabInterception();
     // 冷启动即在宽屏(平板横屏)时,给空的右详情栏垫上占位(@Watch 只在切换时触发,首值需手动同步)。
@@ -403,10 +428,6 @@ export struct RootTabPage {
         this.handleAppForegroundChanged(isForeground);
       });
     }
-    // 冷启动先用「上次已知身份」占位:首个会话检查回来前也不闪匿名 CTA。
-    if (this.currentUser === undefined) {
-      this.currentUser = this.loadIdentitySnapshot();
-    }
     // 游客也需重试上次离线退出留下的清理，只向原登记中继发请求，不借用论坛 Cookie。
     this.pushCoordinator.retryPendingCleanup();
     this.updateSessionWatchdog();
@@ -419,6 +440,7 @@ export struct RootTabPage {
 
   aboutToDisappear(): void {
     this.activeRoot = false;
+    if (this.nativeGuest) this.bridge.setPublicClient(undefined);
     this.isArkWebReady = false;
     if (this.showImageViewer) this.closeImageViewer();
     AppStorage.setOrCreate(IMAGE_VIEWER_VISIBLE_KEY, false);
@@ -482,15 +504,17 @@ export struct RootTabPage {
 
   build() {
     Stack() {
-      ArkWebHost({
-        bridge: this.bridge,
-        onReady: () => {
-          this.handleArkWebReady();
-        },
-        onLoadFailed: () => {
-          this.handleArkWebLoadFailed();
-        }
-      })
+      if (!this.nativeGuest) {
+        ArkWebHost({
+          bridge: this.bridge,
+          onReady: () => {
+            this.handleArkWebReady();
+          },
+          onLoadFailed: () => {
+            this.handleArkWebLoadFailed();
+          }
+        })
+      }
       this.RootNavigation()
 
       // 搜索 Flow:根级覆盖层负责首页 -> 搜索的一镜到底;内部 Navigation 负责搜索结果 -> 详情 -> Web。
@@ -1081,6 +1105,7 @@ export struct RootTabPage {
     } else if (name === AppRouteName.NETWORK_SETTINGS) {
       NavDestination() {
         NetworkSettingsPage({
+          nativeGuest: this.nativeGuest,
           onBack: () => {
             this.popNavigation();
           },
@@ -1555,6 +1580,7 @@ export struct RootTabPage {
   private HomeRoot() {
     HomePage({
       homeTopRequest: this.homeTopRequest,
+      nativeGuest: this.nativeGuest,
       bridge: this.bridge,
       isArkWebReady: this.isArkWebReady,
       hostReadyEpoch: this.hostReadyEpoch,
@@ -1646,6 +1672,7 @@ export struct RootTabPage {
     if (this.isSheetVisible) {
       return;
     }
+    if (this.nativeGuest) DohManager.ensureWebEngine(this.hostContext());
     this.activeSheet = RootSheet.LOGIN;
     this.isSheetVisible = true;
   }
@@ -1798,6 +1825,10 @@ export struct RootTabPage {
 
   // 附件下载:交给 host webview 的原生下载委托(带会话 Cookie、跟随重定向)。结果经 DownloadEventBus 回调。
   private startDownload(url: string): void {
+    if (this.nativeGuest) {
+      this.openLoginPage();
+      return;
+    }
     const started: boolean = this.bridge.startDownload(url);
     if (started) {
       this.showToast('开始下载…');
@@ -1839,6 +1870,7 @@ export struct RootTabPage {
     if (!url || url.length === 0) {
       return;
     }
+    if (this.nativeGuest) DohManager.ensureWebEngine(this.hostContext());
     Log.i(`${LOG_TAG} open web page host=${url.replace(/^https?:\/\/([^\/?#]+).*$/i, '$1')}`);
     this.navPathStack.pushPath(new NavPathInfo(AppRouteName.WEB, buildWebRouteParam(url, title)));
   }
@@ -2260,7 +2292,7 @@ export struct RootTabPage {
   }
 
   private async handleArkWebReady(): Promise<void> {
-    if (!this.activeRoot || !CurrentSite.isLinuxDo) return;
+    if (this.nativeGuest || !this.activeRoot || !CurrentSite.isLinuxDo) return;
     const epoch: number = CurrentSite.epoch;
     const readySequence: number = ++this.hostReadySequence;
     this.isArkWebReady = true;
@@ -2296,7 +2328,7 @@ export struct RootTabPage {
   // 不必干等 DNS/连接超时(可长达 30s+)。开启 DoH 后 SessionEventBus 触发宿主重载,成功即走 onReady
   // 正常刷新列表与登录态(reloadBaseUrl 已改判 isControllerAttached,首屏失败后仍能重载)。
   private handleArkWebLoadFailed(): void {
-    if (!this.activeRoot || !CurrentSite.isLinuxDo) {
+    if (this.nativeGuest || !this.activeRoot || !CurrentSite.isLinuxDo) {
       return;
     }
     this.hostReadySequence++;
@@ -2321,6 +2353,19 @@ export struct RootTabPage {
   }
 
   private handleLoginSuccess(): void {
+    NativeGuestPolicy.remember(this.hostContext(), false);
+    if (this.nativeGuest) {
+      // 新登录已经完成，不能在首次挂载账号宿主时再进行冷启动恢复。
+      this.authRestoreSiteEpoch = CurrentSite.epoch;
+      this.authRestoreTask = Promise.resolve();
+      this.bridge.setPublicClient(undefined);
+      this.isArkWebReady = false;
+      this.hasCheckedSession = false;
+      this.nativeGuest = false;
+      SessionEventBus.notifySessionChanged();
+      this.closeLoginPage();
+      return;
+    }
     // 会话变化会触发 host webview 重载,先关闭就绪门闩,确保随后并发的 fetch 排队到重载完成后。
     this.bridge.markHostReloading();
     // RootTabPage 自身订阅了 SessionEventBus,通知后会统一排队检查当前会话。
@@ -2338,6 +2383,12 @@ export struct RootTabPage {
 
   // DoH 变更或连接重试复用会话总线:先关闭请求闸,再等待本次成功/失败回调。
   private reloadHostForDoh(): void {
+    if (this.nativeGuest) {
+      this.startGuestClient();
+      SessionEventBus.notifySessionChanged();
+      EmojiCatalogService.ensureLoaded(this.hostContext(), this.bridge);
+      return;
+    }
     this.hostReadySequence++;
     this.isHostConnecting = true;
     this.hostLoadFailed = false;
@@ -2556,7 +2607,7 @@ export struct RootTabPage {
   }
 
   private async checkCurrentUser(): Promise<void> {
-    if (!this.activeRoot || !this.isArkWebReady || !CurrentSite.isLinuxDo) {
+    if (this.nativeGuest || !this.activeRoot || !this.isArkWebReady || !CurrentSite.isLinuxDo) {
       return;
     }
 
@@ -2740,6 +2791,7 @@ export struct RootTabPage {
 
   // 切网后的延迟复查排程:记下站点代次,到点时若已切站则丢弃(别拿新站的桥查旧站的会话)。
   private scheduleNetworkSessionRecheck(source: string): void {
+    if (this.nativeGuest) return;
     if (this.netSessionRecheckTimer !== -1) {
       clearTimeout(this.netSessionRecheckTimer);
     }
@@ -2843,7 +2895,7 @@ export struct RootTabPage {
   // 看门狗运行条件:轮询没在跑,且(上次检查失败 或 UI 匿名但 `_t` 可能还在)。
   // 后者正是「误判成匿名」的形态——此时没有任何其它链路会去补查,不补就一直错到重启。
   private shouldRunSessionWatchdog(): boolean {
-    if (this.notificationServiceStarted) {
+    if (this.nativeGuest || this.notificationServiceStarted) {
       return false;
     }
     if (this.lastSessionCheckFailed) {
@@ -2904,6 +2956,7 @@ export struct RootTabPage {
     if (context === undefined) {
       return;
     }
+    NativeGuestPolicy.remember(context, false);
     AppSettingsStore.putString(context, identitySnapshotKey(CurrentSite.host), serializeIdentity({
       id: user.id,
       username: user.username,
@@ -2917,6 +2970,7 @@ export struct RootTabPage {
     if (context === undefined) {
       return;
     }
+    NativeGuestPolicy.remember(context, true);
     AppSettingsStore.remove(context, identitySnapshotKey(CurrentSite.host));
   }
 
@@ -3051,6 +3105,7 @@ export struct RootTabPage {
     }
 
     this.handledSessionVersion = version;
+    if (this.nativeGuest) return;
     this.checkCurrentUser();
   }
 
@@ -3065,7 +3120,7 @@ export struct RootTabPage {
   }
 
   private handleChallengeRequired(event: ChallengeRequiredEvent): void {
-    if (event.version <= this.handledChallengeVersion) {
+    if (this.nativeGuest || event.version <= this.handledChallengeVersion) {
       return;
     }
 
@@ -3081,6 +3136,10 @@ export struct RootTabPage {
 
   // 协调器升级:静默两次失败后才打开交互式挑战弹窗兜底。
   private openChallengeSheet(manual: boolean = false): void {
+    if (this.nativeGuest) {
+      if (manual) this.openLoginPage();
+      return;
+    }
     if (this.isSheetVisible) {
       return;
     }

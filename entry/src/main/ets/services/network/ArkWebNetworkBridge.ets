@@ -19,6 +19,8 @@ import { RedEnvelopeNetworkClient } from '../credit/RedEnvelopeService';
 import { CreditHistoryTab, isCreditHistoryRequest } from '../../models/CreditHistory';
 import { CreditHistoryClient } from '../credit/CreditHistoryService';
 import { unexpectedResponse } from './NetworkResults';
+import { NativeForumClient } from './NativeForumClient';
+import { PublicImageLoader } from '../topic/PublicImageLoader';
 import { extractMessageBusClientId, MessageBusEventBus, parseMessageBusEvent } from '../message/MessageBusEventBus';
 import { classifyCsrfFailure } from './CsrfFailurePolicy';
 
@@ -275,6 +277,18 @@ export interface ImageFetchResult {
 }
 
 export class ArkWebNetworkBridge implements JsonNetworkClient, RedEnvelopeNetworkClient, CreditHistoryClient {
+  private publicClient?: NativeForumClient;
+
+  setPublicClient(client?: NativeForumClient): void {
+    if (this.publicClient === client) return;
+    this.publicClient?.dispose();
+    this.publicClient = client;
+  }
+
+  publicImages(): PublicImageLoader | undefined {
+    return this.publicClient?.images;
+  }
+
   private executor?: ArkWebJsonExecutor;
   private webviewExecutor?: WebviewJsonExecutor;
   // host webview 是否正在被 loadUrl 重载。重载期间注入的 fetch 会落在正被销毁的文档上,
@@ -584,7 +598,7 @@ export class ArkWebNetworkBridge implements JsonNetworkClient, RedEnvelopeNetwor
   // 首页用它区分「桥能真发请求」与「UI 已解锁」，避免在冷启动空窗里硬闪「加载失败」。
   // Discourse 导航开始即撤销 executor;等待者在文档校验成功后才重新取得它。
   canFetch(): boolean {
-    return this.executor !== undefined;
+    return this.publicClient !== undefined || this.executor !== undefined;
   }
 
   // host webview 一次重载落地(onPageEnd),或那次 loadUrl 抛异常需要销账时调用:
@@ -830,6 +844,10 @@ export class ArkWebNetworkBridge implements JsonNetworkClient, RedEnvelopeNetwor
   private async execute(verb: string, requestPath: string, method: string,
     buildScript: () => string, options?: JsonRequestOptions,
     requireActiveSite: boolean = true): Promise<NetworkResult<string>> {
+    if (this.publicClient) {
+      return unexpectedResponse<string>(0, ChallengeState.NONE, 'Guest request not allowed', '此功能需要登录。',
+        NetworkFailureKind.LOCAL_ABORT);
+    }
     if (requireActiveSite && !AppConstants.HAS_ACTIVE_SITE) {
       return this.noActiveSiteFailure(verb, requestPath);
     }
@@ -881,6 +899,17 @@ export class ArkWebNetworkBridge implements JsonNetworkClient, RedEnvelopeNetwor
   }
 
   async getJson(path: string, options?: JsonRequestOptions): Promise<NetworkResult<string>> {
+    const client = this.publicClient;
+    if (client) {
+      const epoch = CurrentSite.epoch;
+      const session = SessionEventBus.getCurrentVersion();
+      if (!CurrentSite.isLinuxDo) return this.staleRequestFailure();
+      const result = await client.getJson(path, epoch, session);
+      if (this.publicClient !== client || epoch !== CurrentSite.epoch || session !== SessionEventBus.getCurrentVersion()) {
+        return this.staleRequestFailure();
+      }
+      return result;
+    }
     const requestPath: string = this.normalizePath(path);
     return this.execute('GET', requestPath, 'GET', (): string => createFetchScript(requestPath), options);
   }
@@ -933,6 +962,7 @@ export class ArkWebNetworkBridge implements JsonNetworkClient, RedEnvelopeNetwor
    * 在 host 文档内 fetch → arrayBuffer → base64,复用 onJsonResult 回调通道。失败返回 ok=false。
    */
   async getImageBase64(target: string): Promise<ImageFetchResult> {
+    if (this.publicClient) return { ok: false, base64: '', contentType: '' };
     const siteEpoch: number = CurrentSite.epoch;
     await this.whenHostReady();
     const executor: ArkWebJsonExecutor | undefined = this.executor;

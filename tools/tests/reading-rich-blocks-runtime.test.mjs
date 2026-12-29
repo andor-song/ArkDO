@@ -6,7 +6,8 @@ function content(html) {
   const requests = [], viewer = [];
   const math = { retainCount: 0, retain() { this.retainCount++; }, release() { this.retainCount--; },
     render: (latex, display) => new Promise(resolve => requests.push({ latex, display, resolve })) };
-  const f = uiFixture({ AppConstants: { BASE_URL: 'https://linux.do' }, TextAlign: {}, Curve: {},
+  const f = uiFixture({ AppConstants: { BASE_URL: 'https://linux.do' }, TextAlign: {}, Curve: {}, LINUX_DO_HOST: 'linux.do',
+    ContentImageCache: {getInstance: () => ({publicImages: () => undefined})},
     MathRenderService: { getInstance: () => math }, BlockedImageHosts: { hasAny: () => false } });
   for (const file of ['html/HtmlLexer', 'html/HtmlAttrs', 'RichContentTypes', 'HtmlContentUtils', 'InlineHtmlParser', 'CookedHtmlParser']) {
     f.load(`services/content/${file}`);
@@ -43,6 +44,17 @@ test('opening a parent disclosure does not expand its first child with the same 
 const quote = body => `<aside class="quote" data-topic="7" data-post="3" data-username="author"><blockquote>${body}</blockquote></aside>`;
 const picture = name => `<p><img src="/${name}.png" width="640"></p>`;
 const settle = () => new Promise(resolve => setImmediate(resolve));
+
+test('guest gallery skips hidden external images and ignores an unapproved lightbox target', () => {
+  const src = 'https://linux.do/uploads/default/optimized/1X/demo.png';
+  const {card, viewer, f} = content(picture('hidden') + picture('uploads/default/optimized/1X/demo'));
+  f.context.ContentImageCache = {getInstance: () => ({publicImages: () => ({})})};
+  f.load('services/topic/PublicMedia');
+  const blocks = card.getRenderableBlocks();
+  blocks[0].href = src; blocks[1].href = 'https://other.example/a.png';
+  assert.deepEqual(Array.from(card.collectImages(), im => [im.url,im.fallbackUrl]), [[src,'']]);
+  card.openImageLink(blocks[0]); card.openImageLink(blocks[1]); assert.deepEqual(viewer, [src]);
+});
 
 test('gallery follows the displayed quote preview/full body without revealing unrevealed spoilers', async () => {
   const { card, viewer } = content(picture('first') + quote(picture('preview')) + picture('last'));

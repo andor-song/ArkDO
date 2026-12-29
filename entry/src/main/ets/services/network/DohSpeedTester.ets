@@ -3,6 +3,7 @@ import { Log } from '../logging/Log';
 import { http } from '@kit.NetworkKit';
 import { util } from '@kit.ArkTS';
 import { BusinessError } from '@kit.BasicServicesKit';
+import { headerValue } from '../topic/PublicPageValidator';
 
 const LOG_TAG: string = '[ArkDO][DohTest]';
 // 测速探针域名:解析当前论坛的域名本身,既测延迟又验证「能否正确解析目标站」——
@@ -34,43 +35,39 @@ export class DohSpeedTester {
     if (!url.startsWith('https://')) {
       return { ok: false, latencyMs: -1, message: '地址无效' };
     }
-    const query: string = DohSpeedTester.buildQueryParam(probeDomain());
+    const packet = DohSpeedTester.buildQuery(probeDomain());
+    const query: string = DohSpeedTester.buildQueryParam(packet);
     const requestUrl: string = url.indexOf('?') >= 0 ? `${url}&dns=${query}` : `${url}?dns=${query}`;
 
-    const latencies: number[] = [];
+    let cold: number = -1;
+    let best: number = -1;
     let lastMessage: string = '请求失败';
     for (let i = 0; i < SAMPLE_COUNT; i++) {
-      const sample: DohTestResult = await DohSpeedTester.probeOnce(requestUrl);
+      const sample: DohTestResult = await DohSpeedTester.probeOnce(requestUrl, packet);
       if (sample.ok) {
-        // 丢弃第一次(冷连接/TLS 握手偏高),只用后续样本;若仅第一次成功则退而用之。
-        if (i > 0 || latencies.length === 0) {
-          latencies.push(sample.latencyMs);
-        }
+        if (i === 0) cold = sample.latencyMs;
+        else if (best < 0 || sample.latencyMs < best) best = sample.latencyMs;
       } else {
         lastMessage = sample.message;
       }
     }
 
-    if (latencies.length === 0) {
+    if (best < 0) best = cold;
+    if (best < 0) {
       return { ok: false, latencyMs: -1, message: lastMessage };
-    }
-    let best: number = latencies[0];
-    for (const v of latencies) {
-      if (v < best) {
-        best = v;
-      }
     }
     return { ok: true, latencyMs: best, message: '解析正常' };
   }
 
-  // 单次探测:发 wireformat GET,校验 200 + 应答区 ANCOUNT>0(确有解析结果)。
-  private static async probeOnce(requestUrl: string): Promise<DohTestResult> {
+  private static async probeOnce(requestUrl: string, packet: Uint8Array): Promise<DohTestResult> {
     const request: http.HttpRequest = http.createHttp();
     const start: number = Date.now();
     try {
+      request.enableAutoCookie(false);
       const response: http.HttpResponse = await request.request(requestUrl, {
         method: http.RequestMethod.GET,
         header: { 'Accept': 'application/dns-message' },
+        usingCache: false, maxRedirects: 0, maxLimit: 65535,
         connectTimeout: PER_REQUEST_TIMEOUT_MS,
         readTimeout: PER_REQUEST_TIMEOUT_MS,
         expectDataType: http.HttpDataType.ARRAY_BUFFER
@@ -79,8 +76,8 @@ export class DohSpeedTester {
       if (response.responseCode !== 200) {
         return { ok: false, latencyMs: -1, message: `HTTP ${response.responseCode}` };
       }
-      const answers: number = DohSpeedTester.readAnswerCount(response.result);
-      if (answers <= 0) {
+      const type = headerValue(response.header, 'content-type').split(';')[0].trim().toLowerCase();
+      if (type !== 'application/dns-message' || !DohSpeedTester.hasAddress(response.result, packet)) {
         return { ok: false, latencyMs: -1, message: '无解析结果' };
       }
       return { ok: true, latencyMs: elapsed, message: '解析正常' };
@@ -94,21 +91,48 @@ export class DohSpeedTester {
     }
   }
 
-  // 读 DNS 应答报文头部第 6~7 字节(ANCOUNT),>0 即表示服务器返回了解析记录。
-  private static readAnswerCount(result: string | Object | ArrayBuffer): number {
-    if (!(result instanceof ArrayBuffer)) {
-      return 0;
-    }
+  // 仅作测速，不把响应地址用于连接。校验事务、问题、完整的应答区及 IN A 记录。
+  private static hasAddress(result: string | Object | ArrayBuffer, query: Uint8Array): boolean {
+    if (!(result instanceof ArrayBuffer) || result.byteLength < query.length) return false;
     const bytes: Uint8Array = new Uint8Array(result);
-    if (bytes.length < 12) {
-      return 0;
+    if (bytes[0] !== query[0] || bytes[1] !== query[1] || (bytes[2] & 0xfa) !== 0x80 ||
+      (bytes[3] & 15) !== 0 || bytes[4] !== 0 || bytes[5] !== 1) return false;
+    for (let i = 12; i < query.length; i++) {
+      if (bytes[i] !== query[i]) return false;
     }
-    return (bytes[6] << 8) | bytes[7];
+    const count = (bytes[6] << 8) | bytes[7];
+    let offset = query.length;
+    let found = false;
+    for (let i = 0; i < count; i++) {
+      offset = DohSpeedTester.afterName(bytes, offset);
+      if (offset < 0 || offset + 10 > bytes.length) return false;
+      const length = (bytes[offset + 8] << 8) | bytes[offset + 9];
+      if (length === 4 && bytes[offset] === 0 && bytes[offset + 1] === 1 &&
+        bytes[offset + 2] === 0 && bytes[offset + 3] === 1) found = true;
+      offset += 10 + length;
+      if (offset > bytes.length) return false;
+    }
+    return found;
+  }
+
+  private static afterName(bytes: Uint8Array, start: number): number {
+    let cursor = start;
+    while (cursor < bytes.length && cursor - start < 255) {
+      const size = bytes[cursor++];
+      if (size === 0) return cursor;
+      if ((size & 0xc0) === 0xc0 && cursor < bytes.length) {
+        // 压缩指针只能引用先前的名称。无需展开或递归追踪。
+        const target = ((size & 63) << 8) | bytes[cursor];
+        return target >= 12 && target < start ? cursor + 1 : -1;
+      }
+      if (size > 63) return -1;
+      cursor += size;
+    }
+    return -1;
   }
 
   // 构造 A 记录查询报文并转 base64url(无 padding),供 GET ?dns= 使用。
-  private static buildQueryParam(domain: string): string {
-    const packet: Uint8Array = DohSpeedTester.buildQuery(domain);
+  private static buildQueryParam(packet: Uint8Array): string {
     const helper: util.Base64Helper = new util.Base64Helper();
     const base64: string = helper.encodeToStringSync(packet, util.Type.BASIC);
     return base64.replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');

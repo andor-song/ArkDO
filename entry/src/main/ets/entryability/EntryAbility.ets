@@ -4,7 +4,7 @@ import { AbilityConstant, Configuration, errorManager, UIAbility, Want } from '@
 import { BusinessError } from '@kit.BasicServicesKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { window } from '@kit.ArkUI';
-import { webview } from '@kit.ArkWeb';
+import { NativeGuestPolicy } from '../services/session/NativeGuestPolicy';
 import { ThemeManager } from '../common/theme/ThemeManager';
 import { BreakpointManager } from '../common/utils/BreakpointManager';
 import { ImmersiveWindow } from '../common/utils/ImmersiveWindow';
@@ -90,15 +90,8 @@ export default class EntryAbility extends UIAbility {
     AnimatedAvatarPrefs.load(this.context);
     // 领取意图必须在首次页面出现前具备持久化能力；初始化失败时领取流程保持只读。
     RedEnvelopeAttemptStore.init(this.context);
-    // setHttpDns 只有在 Web 引擎初始化之后才生效(引擎网络服务需先就绪),故须先显式
-    // initializeWebEngine 再下发 DoH;且早于任何页面,确保宿主 webview 首次解析
-    // linux.do 就走 DoH,规避被污染的系统 DNS。否则请求会以 useHttpDns:0 走系统 DNS 超时。
-    try {
-      webview.WebviewController.initializeWebEngine();
-    } catch (err) {
-      Log.e(`[ArkDO][EntryAbility] initializeWebEngine failed: ${JSON.stringify(err)}`);
-    }
-    DohManager.init(this.context);
+    NativeGuestPolicy.initialize(this.context);
+    DohManager.init(this.context, true);
     this.loadIconAssets();
     // 冷启动清空音视频缓存目录,避免下载文件无限堆积占存储。
     ArkWebNetworkBridge.clearMediaCacheDir(this.context);
@@ -177,7 +170,7 @@ export default class EntryAbility extends UIAbility {
     // Discourse 的 `_t` 认证 cookie 每活跃约 10 分钟就被服务端轮换一次,新值先落在 Chromium
     // 内存 cookie 仓;若进程在后台被回收前未落盘,冷启动会从磁盘恢复过期旧 `_t` → 掉登录。
     // 退后台是被回收前最后可确定执行代码的时机,在此 flush 一次,保证磁盘快照=最新 `_t`。
-    WebSessionManager.saveCookies('onBackground');
+    if (DohManager.isWebEngineReady()) WebSessionManager.saveCookies('onBackground');
   }
 
   // 异常只记录发生时间和类别，避免把原始堆栈里的用户数据带入导出文件。

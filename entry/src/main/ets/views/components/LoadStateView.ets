@@ -27,6 +27,8 @@ export struct LoadStateView {
   @Prop emptyTitle: string = '';
   @Prop emptySubtitle: string = '';
   onRetry: () => void = () => {};
+  @Prop secondaryLabel: string = '';
+  onSecondary: () => void = () => {};
 
   // 挑战恢复状态:驱动挑战占位在"后台静默过验中 / 终态未完成"两态间切换。
   @State private recoveryState: ChallengeRecoveryState = ChallengeRecoveryEventBus.getCurrentState();
@@ -186,17 +188,30 @@ export struct LoadStateView {
           .fontColor($r('app.color.text_secondary'))
           .textAlign(TextAlign.Center)
 
-        Button('重试')
-          .fontSize(15)
-          .fontColor(this.accent.color)
-          .backgroundColor($r('app.color.fill_subtle'))
-          .height(44)
-          .padding({ left: 18, right: 18 })
-          .borderRadius(22)
-          .margin({ top: 16 })
-          .onClick(() => {
-            this.onRetry();
-          })
+        Row({ space: 12 }) {
+          Button('重试')
+            .fontSize(15)
+            .fontColor(this.accent.color)
+            .backgroundColor($r('app.color.fill_subtle'))
+            .height(44)
+            .padding({ left: 18, right: 18 })
+            .borderRadius(22)
+            .onClick(() => {
+              this.onRetry();
+            })
+          if (this.secondaryLabel) {
+            Button(this.secondaryLabel)
+              .fontSize(15)
+              .fontColor(this.accent.color)
+              .backgroundColor(Color.Transparent)
+              .height(44)
+              .padding({ left: 12, right: 12 })
+              .onClick(() => {
+                this.onSecondary();
+              })
+          }
+        }
+        .margin({ top: 16 })
       } else {
         this.EmptyContent()
       }

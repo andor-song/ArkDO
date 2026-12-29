@@ -1,12 +1,9 @@
-import { BusinessError } from '@kit.BasicServicesKit';
-import { http } from '@kit.NetworkKit';
-import { AppConstants } from '../../common/constants/AppConstants';
-import { PUBLIC_ORIGIN, publicAvatar, validPublicDns } from './PublicMedia';
+import { PublicJsonRequest, stopped } from '../network/PublicJsonRequest';
+import { publicAvatar } from './PublicMedia';
 import { decodeHtmlEntities, htmlToPlainText } from '../content/HtmlContentUtils';
-import { ChallengeState, NetworkErrorCode, NetworkFailureKind, NetworkResult } from '../network/NetworkTypes';
+import { NetworkResult } from '../network/NetworkTypes';
 import { publicPostText, PublicRun } from './PublicPostText';
-import { headerValue, PublicPageValidator } from './PublicPageValidator';
-import { unexpectedResponse } from '../network/NetworkResults';
+import { PublicPageValidator } from './PublicPageValidator';
 import {
   DiscourseLatestResponse, DiscoursePost, DiscourseSearchPost, DiscourseSearchResponse, DiscourseTopic,
   DiscourseTopicDetail
@@ -45,41 +42,6 @@ export const PUBLIC_POST_BATCH: number = 20;
 
 function validId(id: number | undefined): boolean {
   return id !== undefined && Number.isSafeInteger(id) && id > 0;
-}
-
-function stopped<T>(reason: string): NetworkResult<T> {
-  return unexpectedResponse<T>(0, ChallengeState.NONE, reason, reason, NetworkFailureKind.LOCAL_ABORT);
-}
-
-function connectionReason(code: number): string {
-  switch (code) {
-    case 2300005:
-    case 2300006: return '域名解析失败，请检查网络与 DNS 设置。';
-    case 2300007: return '无法连接 Linux.DO，请检查网络。';
-    case 2300028: return '连接 Linux.DO 超时，请稍后重试。';
-    case 2300047: return '站点要求跳转，访客阅读已停止请求。';
-    case 2300060: return '站点证书验证失败，已停止连接。';
-    case 2300063: return '内容过大，无法在访客模式下显示。';
-    default: return '暂时无法连接 Linux.DO，请稍后重试。';
-  }
-}
-
-function denied<T>(code: number): NetworkResult<T> {
-  let reason: string = '站点未返回可读的公开内容。';
-  if (code === 401 || code === 403) {
-    reason = '站点未允许访客访问此内容。';
-  } else if (code === 429) {
-    reason = '访问过于频繁，请稍后再试。';
-  } else if (code === 404) {
-    reason = '话题不存在或未公开。';
-  } else if (code >= 500) {
-    reason = '站点暂时无法提供服务，请稍后再试。';
-  }
-  return unexpectedResponse<T>(code, ChallengeState.NONE, reason, reason);
-}
-
-function isJson(headers: Object): boolean {
-  return headerValue(headers, 'content-type').split(';')[0].trim().toLowerCase() === 'application/json';
 }
 
 function mapTopics(source?: DiscourseTopic[]): PublicTopic[] | undefined {
@@ -161,19 +123,16 @@ function mapPosts(topicId: number, source?: DiscoursePost[], requested?: number[
 
 // 每个页面独立持有一个实例，不实现可写的 JsonNetworkClient，也不接受外部 URL。
 export class PublicTopicReader {
-  private active?: http.HttpRequest;
   private listHead = new PublicPageValidator<PublicList>();
   private detailHead = new PublicPageValidator<PublicDetail>();
-  private dns: () => string | undefined;
+  private request: PublicJsonRequest;
 
   constructor(dns: () => string | undefined) {
-    this.dns = dns;
+    this.request = new PublicJsonRequest(dns);
   }
 
   cancel(): void {
-    const request: http.HttpRequest | undefined = this.active;
-    this.active = undefined;
-    request?.destroy();
+    this.request.cancel();
   }
 
   async latest(page: number): Promise<NetworkResult<PublicList>> {
@@ -181,7 +140,7 @@ export class PublicTopicReader {
       return stopped<PublicList>('无效的页码。');
     }
     const path: string = page === 0 ? '/latest.json' : `/latest.json?page=${page}`;
-    return this.read<PublicList>(path, (raw: string): PublicList | undefined => {
+    return this.request.read<PublicList>(path, (raw: string): PublicList | undefined => {
       const list = (JSON.parse(raw) as DiscourseLatestResponse).topic_list;
       const topics = mapTopics(list?.topics);
       if (!list || !topics) {
@@ -205,7 +164,7 @@ export class PublicTopicReader {
       return stopped<PublicList>('搜索词包含无效字符。');
     }
     const suffix: string = page === 1 ? '' : `&page=${page}`;
-    return this.read<PublicList>(`/search.json?q=${encoded}${suffix}`, (raw: string): PublicList | undefined => {
+    return this.request.read<PublicList>(`/search.json?q=${encoded}${suffix}`, (raw: string): PublicList | undefined => {
       return searchTopics(JSON.parse(raw) as DiscourseSearchResponse, page);
     });
   }
@@ -214,7 +173,7 @@ export class PublicTopicReader {
     if (!validId(topicId)) {
       return stopped<PublicDetail>('无效的话题。');
     }
-    return this.read<PublicDetail>(`/t/${topicId}.json`, (raw: string): PublicDetail | undefined => {
+    return this.request.read<PublicDetail>(`/t/${topicId}.json`, (raw: string): PublicDetail | undefined => {
       const topic: DiscourseTopicDetail = JSON.parse(raw) as DiscourseTopicDetail;
       const posts: PublicPost[] | undefined = mapPosts(topicId, topic.post_stream?.posts);
       const stream: number[] = topic.post_stream?.stream ?? [];
@@ -240,7 +199,7 @@ export class PublicTopicReader {
     }
     const batch: number[] = ids.slice();
     const params: string = batch.map((id: number): string => `post_ids%5B%5D=${id}`).join('&');
-    return this.read<PublicPost[]>(`/t/${topicId}/posts.json?${params}&include_suggested=false`,
+    return this.request.read<PublicPost[]>(`/t/${topicId}/posts.json?${params}&include_suggested=false`,
       (raw: string): PublicPost[] | undefined => {
         const page: DiscourseTopicDetail = JSON.parse(raw) as DiscourseTopicDetail;
         if (page.id !== undefined && page.id !== topicId) {
@@ -248,65 +207,5 @@ export class PublicTopicReader {
         }
         return mapPosts(topicId, page.post_stream?.posts, batch);
       });
-  }
-
-  private async read<T>(path: string, parse: (raw: string) => T | undefined,
-    validator?: PublicPageValidator<T>): Promise<NetworkResult<T>> {
-    const dns: string | undefined = this.dns();
-    if (dns === undefined || !validPublicDns(dns)) {
-      return stopped<T>('当前 DNS 配置不支持公开阅读。为避免降级，未发起请求。');
-    }
-    if (AppConstants.BASE_URL !== PUBLIC_ORIGIN || this.active) {
-      return stopped<T>('公开阅读暂不可用。');
-    }
-    let request: http.HttpRequest | undefined = undefined;
-    try {
-      request = http.createHttp();
-      this.active = request;
-      request.enableAutoCookie(false);
-      const header: Record<string, string> = { 'Accept': 'application/json' };
-      const previous = validator?.take(path, dns);
-      if (previous) {
-        header['If-None-Match'] = previous.etag;
-      }
-      const options: http.HttpRequestOptions = {
-        method: http.RequestMethod.GET, header,
-        connectTimeout: 8000, readTimeout: 15000, usingCache: false, reuseConnections: true,
-        maxRedirects: 0, maxLimit: 5 * 1024 * 1024, expectDataType: http.HttpDataType.STRING
-      };
-      if (dns.length > 0) {
-        options.dnsOverHttps = dns;
-      }
-      const response: http.HttpResponse = await request.request(`${PUBLIC_ORIGIN}${path}`, options);
-      if (this.active !== request || AppConstants.BASE_URL !== PUBLIC_ORIGIN || this.dns() !== dns) {
-        return stopped<T>('连接配置已变更，请重新加载。');
-      }
-      if (response.responseCode === 304 && previous && validator && validator.confirm(previous, response.header)) {
-        return { success: true, statusCode: 304, challengeState: ChallengeState.NONE, data: previous.data };
-      }
-      if (response.responseCode !== 200 || typeof response.result !== 'string' || !isJson(response.header)) {
-        return denied<T>(response.responseCode);
-      }
-      try {
-        const data: T | undefined = parse(response.result);
-        if (data === undefined) {
-          return denied<T>(200);
-        }
-        validator?.remember(path, dns, response.header, response.result.length, data);
-        return { success: true, statusCode: 200, challengeState: ChallengeState.NONE, data };
-      } catch (_) {
-        return denied<T>(200);
-      }
-    } catch (err) {
-      const code: number = (err as BusinessError)?.code ?? 0;
-      return { success: false, statusCode: 0, challengeState: ChallengeState.NONE,
-        error: { code: NetworkErrorCode.NETWORK_FAILURE,
-          failureKind: code === 2300028 ? NetworkFailureKind.TIMEOUT : NetworkFailureKind.TRANSPORT,
-          requiresChallenge: false, message: '公开阅读请求失败', userReason: connectionReason(code) } };
-    } finally {
-      if (request && this.active === request) {
-        this.cancel();
-      }
-    }
   }
 }

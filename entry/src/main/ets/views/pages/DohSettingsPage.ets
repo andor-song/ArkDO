@@ -3,8 +3,9 @@ import { Log } from '../../services/logging/Log';
 import { common } from '@kit.AbilityKit';
 import { HdsNavigation, HdsNavigationTitleMode } from '@kit.UIDesignKit';
 import { DohManager } from '../../services/network/DohManager';
-import { DohResolveMode, DohServer } from '../../services/network/DohProfiles';
+import { DohProfiles, DohResolveMode, DohServer } from '../../services/network/DohProfiles';
 import { DohSpeedTester, DohTestResult } from '../../services/network/DohSpeedTester';
+import { PublicTopicReader } from '../../services/topic/PublicTopicReader';
 import { SYS_TOP_INSET_KEY } from '../../common/utils/ImmersiveWindow';
 import { showToast as promptToast } from '../../common/utils/Toast';
 import { CARD_GAP, CARD_PADDING, CARD_RADIUS, PAGE_MARGIN } from '../../common/theme/Metrics';
@@ -139,7 +140,7 @@ struct AddDohDialog {
 
 /**
  * DoH 配置页:总开关、服务器列表(单选生效 + 逐条/一键测速 + 删除)、解析模式。
- * 右上角「＋」添加自定义 DoH。任何生效变更后经 onDohApplied 通知宿主 webview 重载。
+ * 右上角「＋」添加自定义 DoH。生效变更经 onDohApplied 通知当前网络客户端重载。
  */
 @Component
 export struct DohSettingsPage {
@@ -147,7 +148,7 @@ export struct DohSettingsPage {
   // 窗口常驻全屏布局:内容层自行避让状态栏(背景层已天然铺满整屏,含状态栏条)。
   @StorageProp(SYS_TOP_INSET_KEY) private sysTopInset: number = 0;
   onBack: () => void = () => {};
-  // 切换/开关/删除导致生效变更后回调:由上层重载宿主 webview,让新 DNS 立即用于解析。
+  // 切换/开关/删除导致生效变更后回调。
   onDohApplied: () => void = () => {};
 
   @State private rows: DohRow[] = [];
@@ -156,6 +157,9 @@ export struct DohSettingsPage {
   @State private mode: DohResolveMode = DohResolveMode.AUTO;
   @State private siteScoped: boolean = false;
   @State private activeServerName: string = '';
+  @State private forumChecking: boolean = false;
+  @State private forumResult: string = '';
+  private forumReader?: PublicTopicReader;
   private scroller: Scroller = new Scroller();
 
   private addDialog: CustomDialogController = new CustomDialogController({
@@ -174,6 +178,10 @@ export struct DohSettingsPage {
 
   aboutToAppear(): void {
     this.reload();
+  }
+
+  aboutToDisappear(): void {
+    this.resetForumCheck();
   }
 
   build() {
@@ -197,6 +205,7 @@ export struct DohSettingsPage {
           .height(immersiveTitleBarContentTopSpacer(this.sysTopInset))
 
         this.EnableCard()
+        this.ForumCheck()
         this.ServerListCard()
 
         Button('一键测速全部')
@@ -212,7 +221,7 @@ export struct DohSettingsPage {
 
         this.ModeCard()
 
-        Text('DoH 只影响应用内的网页引擎。开启后，所选解析服务可接收查询的域名和网络地址。')
+        Text('DoH 设置用于访客阅读和登录网页。开启后，所选解析服务可接收查询的域名和网络地址。')
           .fontSize(12)
           .fontColor($r('app.color.text_faint'))
           .width('100%')
@@ -322,6 +331,21 @@ export struct DohSettingsPage {
       }
     }
     .cardStyle()
+  }
+
+  @Builder
+  private ForumCheck() {
+    Column() {
+      Button(this.forumChecking ? '正在检测…' : '检测论坛连接')
+        .width('100%').height(44).fontSize(15)
+        .fontColor(this.accent.color).backgroundColor($r('app.color.surface_card'))
+        .enabled(!this.forumChecking)
+        .onClick(() => { this.checkForum(); })
+      Text(this.forumResult || '用当前设置匿名读取公开话题。下方测速只测域名解析，不代表论坛可访问。')
+        .fontSize(12).fontColor($r('app.color.text_secondary')).width('100%')
+        .padding({ left: CARD_PADDING, right: CARD_PADDING, top: 8 })
+    }
+    .width('100%').margin({ top: CARD_GAP })
   }
 
   @Builder
@@ -551,6 +575,7 @@ export struct DohSettingsPage {
   }
 
   private toggleEnabled(isOn: boolean): void {
+    this.resetForumCheck();
     this.dohEnabled = isOn;
     DohManager.setEnabled(this.hostContext(), isOn);
     this.refreshSiteScope();
@@ -562,6 +587,7 @@ export struct DohSettingsPage {
     if (this.activeId === id) {
       return;
     }
+    this.resetForumCheck();
     this.activeId = id;
     // 换新数组引用,促使 ForEach 按新 key(含选中位)重新比对,选中圆点才会更新。
     this.rows = this.rows.slice();
@@ -577,6 +603,8 @@ export struct DohSettingsPage {
   }
 
   private setMode(mode: DohResolveMode): void {
+    if (this.mode === mode) return;
+    this.resetForumCheck();
     this.mode = mode;
     DohManager.setMode(this.hostContext(), mode);
     // 同上:关闭态改模式不生效,不触发重载。
@@ -611,6 +639,7 @@ export struct DohSettingsPage {
         fontColor: $r('app.color.ld_danger'),
         action: () => {
           const wasActive: boolean = this.activeId === server.id;
+          if (wasActive) this.resetForumCheck();
           DohManager.removeServer(this.hostContext(), server.id);
           this.reload();
           if (wasActive && this.dohEnabled) {
@@ -621,6 +650,36 @@ export struct DohSettingsPage {
         }
       }
     });
+  }
+
+  private resetForumCheck(): void {
+    const reader = this.forumReader;
+    this.forumReader = undefined;
+    this.forumChecking = false;
+    this.forumResult = '';
+    reader?.cancel();
+  }
+
+  private async checkForum(): Promise<void> {
+    if (this.forumChecking) return;
+    const context = this.hostContext();
+    const reader = new PublicTopicReader(() => DohProfiles.publicReadDns(context));
+    this.forumReader = reader;
+    this.forumChecking = true;
+    this.forumResult = '';
+    let message: string = '未能读取公开话题，请稍后再试。';
+    try {
+      const result = await reader.latest(0);
+      message = result.success ? 'Linux.DO 公开话题可访问。' : (result.error?.userReason ?? message);
+    } catch (_) {
+      // 不展示底层错误中的地址或响应内容。
+    } finally {
+      if (this.forumReader === reader) {
+        this.forumReader = undefined;
+        this.forumChecking = false;
+        this.forumResult = message;
+      }
+    }
   }
 
   private testOne(id: string): void {
@@ -690,8 +749,8 @@ export struct DohSettingsPage {
     if (!this.dohEnabled) return '启用 DoH 后应用此模式';
     if (this.siteScoped) return '此模式用于 Linux.DO，当前站点使用系统 DNS';
     return this.mode === DohResolveMode.SECURE_ONLY
-      ? '只用 DoH,解析失败即加载失败'
-      : 'DoH 失败时回退系统 DNS';
+      ? '登录网页只用 DoH。访客阅读不支持此模式，将停止请求。'
+      : '优先使用 DoH，失败时可能使用系统 DNS';
   }
 
   private showToast(message: string): void {

@@ -186,6 +186,8 @@ export struct HomePage {
   @State private footerMessage: string = '上拉加载更多';
   @State private requiresChallenge: boolean = false;
   @State private loadFailed: boolean = false;
+  @State private offerNetworkSettings: boolean = false;
+  @State private offerLogin: boolean = false;
   @State private categories: TopicCategory[] = [];
   @State private categoryState: string = 'waiting';
   private categoryEpoch: number = 0;
@@ -271,6 +273,7 @@ export struct HomePage {
   // 接住此信号在真就绪时补拉一次,把「卡死+手点重试」变成自动自愈。
   @Prop @Watch('handleHostReadyEpoch') hostReadyEpoch: number = 0;
   @Prop hostLoadFailed: boolean = false;
+  @Prop nativeGuest: boolean = false;
   @Prop isHostConnecting: boolean = false;
   onRetryConnection: () => void = () => {};
   onOpenPublicReader: () => void = () => {};
@@ -927,6 +930,11 @@ export struct HomePage {
               message: this.listMessage,
               requiresChallenge: this.requiresChallenge,
               showRetry: this.loadFailed && !this.isInitialLoading,
+              secondaryLabel: !this.nativeGuest ? '' : this.offerNetworkSettings ? '网络设置' : this.offerLogin ? '去登录' : '',
+              onSecondary: () => {
+                if (this.offerNetworkSettings) this.onOpenNetworkSettings();
+                else if (this.offerLogin) LoginGate.ensureLoggedIn();
+              },
               // 空态标题与副标题:副标题只在「列表为空且不是加载/失败/挑战」时才有意义 ——
               // 那三态下 LoadStateView 走的是各自的分支,不读这两个字段。
               emptyTitle: this.listMessage,
@@ -1949,6 +1957,8 @@ export struct HomePage {
     this.isRefreshing = !isFirstLoad;
     this.requiresChallenge = false;
     this.loadFailed = false;
+    this.offerNetworkSettings = false;
+    this.offerLogin = false;
     this.listMessage = `正在加载${this.currentFeedTitle()}`;
     this.footerMessage = '上拉加载更多';
 
@@ -1981,6 +1991,8 @@ export struct HomePage {
       const friendlyMessage: string = friendlyFailure(result, { subject: '内容', action: '加载' });
       if (this.topics.length === 0) {
         this.loadFailed = true;
+        this.offerNetworkSettings = result.error?.suggestNetworkSettings === true;
+        this.offerLogin = result.statusCode === 401 || result.statusCode === 403;
         this.listMessage = friendlyMessage;
         // 诊断:这块全屏"访问验证/加载失败"提示在什么情形下弹出。它只在列表为空时出现,
         // 关键要靠时间戳配合前后的既有日志(冷启动标志/前后台切换/上一笔 latest.json 是否返回空列表)还原

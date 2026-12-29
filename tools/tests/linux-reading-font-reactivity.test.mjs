@@ -18,7 +18,12 @@ const text = (value, extra = {}) => ({ type: 'text', text: value, ...extra });
 function fixture(size = 15) {
   const observers = new Map(), nodes = new Map(), dependencies = new Map(), events = [];
   let nextId = 1, active;
-  const context = vm.createContext({ ViewPU: class {}, Log: { i() {} }, $rawfile: value => value });
+  const context = vm.createContext({
+    ViewPU: class {},
+    Log: { i() {} },
+    ContentImageCache: { getInstance: () => ({ publicImages: () => undefined }) },
+    $rawfile: value => value
+  });
   for (const name of ['FontWeight', 'FontStyle', 'CopyOptions', 'TextAlign', 'HorizontalAlign', 'VerticalAlign',
     'ImageSpanAlignment', 'ImageFit', 'ScrollDirection', 'BarState', 'Alignment', 'FlexDirection', 'ItemAlign', 'FlexAlign', 'Color', 'Curve'])
     context[name] = new Proxy({}, { get: (_, key) => key });

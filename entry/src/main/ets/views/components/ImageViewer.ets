@@ -92,6 +92,8 @@ export struct ImageViewer {
   // 已向桥发起过取图的 URL(无论成败),避免重复排队与失败后无限重试。
   private bridgeRequested: Set<string> = new Set();
   @Local failedIndexes: number[] = [];
+  // 访客原图和优化图并行加载，完成顺序不固定。两条路径都失败才显示重试。
+  @Local unavailableUrls: string[] = [];
   // 高清原图已加载完成的页下标（隐藏该页 loading 指示）
   @Local loadedIndexes: number[] = [];
   // 顶部状态栏高度，用于让关闭按钮避让状态栏
@@ -192,6 +194,7 @@ export struct ImageViewer {
                   this.markLoaded(ri.index);
                 })
                 .onError(() => {
+                  if (ContentImageCache.getInstance().publicImages()) return;
                   this.markFailed(ri.index);
                   // 回退到优化图后也算「已就绪」，隐藏 loading
                   this.markLoaded(ri.index);
@@ -223,8 +226,14 @@ export struct ImageViewer {
         this.dragOffsetY = 0;
       })
 
-      // 高清原图加载中的转圈（当前页未就绪且未失败时显示；优化图已垫底，仅提示高清在路上）
-      if (!this.isLoaded(this.currentIndex) && this.failedIndexes.indexOf(this.currentIndex) < 0) {
+      if (this.canRetryImage(this.currentIndex)) {
+        Column() {
+          Button('图片加载失败，点此重试').height(44).fontSize(15)
+            .onClick(() => { this.retryImage(this.currentIndex); })
+        }
+        .width('100%').height('100%').justifyContent(FlexAlign.Center)
+        .opacity(this.contentOpacity).hitTestBehavior(HitTestMode.Transparent)
+      } else if (!this.isLoaded(this.currentIndex)) {
         Column() {
           LoadingProgress()
             .width(44)
@@ -629,7 +638,7 @@ export struct ImageViewer {
     if (bridged) {
       return bridged;
     }
-    if (BlockedImageHosts.isBlocked(url)) {
+    if (ContentImageCache.getInstance().publicImages() || BlockedImageHosts.isBlocked(url)) {
       // 帖子里刚兜底过的图多半还在共享缓存里,同步命中即可秒出(只读,不在 build 期写状态)。
       const shared: image.PixelMap | undefined = ContentImageCache.getInstance().getCached(url);
       if (shared) {
@@ -642,7 +651,7 @@ export struct ImageViewer {
   }
 
   /**
-   * 经 host webview 取图字节解码成 PixelMap。每个 URL 只发起一次;桥未就绪时不记账,留给下次重试。
+   * 访客用 NetworkKit，账号用 host 兜底。每个 URL 只发起一次，手动重试时解除去重。
    * 注意这里只消费 BlockedImageHosts 的判定、不往里记失败:预览的原图 href 加载失败本就是常态
    * (设计上就要回退优化图),拿它当"域名走不通"的证据会误伤。判定统一由正文那边攒。
    */
@@ -670,6 +679,9 @@ export struct ImageViewer {
   }
 
   private applyBridgeImage(url: string, pixelMap: image.PixelMap): void {
+    if (this.unavailableUrls.includes(url)) {
+      this.unavailableUrls = this.unavailableUrls.filter((value: string) => value !== url);
+    }
     const next: Map<string, image.PixelMap> = new Map(this.bridgeImages);
     next.set(url, pixelMap);
     this.bridgeImages = next;
@@ -678,8 +690,34 @@ export struct ImageViewer {
   // 桥也取不到(多半是跨源图床不回 ACAO):撤销该域名标记并原样重赋状态触发重渲染,
   // 把占位的空串换回 URL 让原生再试一次。URL 已在 bridgeRequested 里,不会来回抖。
   private onBridgeImageFailed(url: string): void {
+    if (ContentImageCache.getInstance().publicImages()) {
+      if (this.unavailableUrls.includes(url)) return;
+      this.unavailableUrls = this.unavailableUrls.concat([url]);
+      for (let index = 0; index < this.images.length; index++) {
+        if (this.images[index].url === url) this.markFailed(index);
+      }
+      return;
+    }
     BlockedImageHosts.clearBlocked(url);
     this.bridgeImages = new Map(this.bridgeImages);
+  }
+
+  private canRetryImage(index: number): boolean {
+    const item = this.images[index];
+    return !!item && this.unavailableUrls.includes(item.url || item.fallbackUrl) &&
+      this.unavailableUrls.includes(this.placeholderUrl(index));
+  }
+
+  private retryImage(index: number): void {
+    if (this.closing || !this.canRetryImage(index) || !ContentImageCache.getInstance().publicImages()) return;
+    const fallback = this.placeholderUrl(index);
+    const original = this.images[index].url || fallback;
+    this.bridgeRequested.delete(original);
+    this.bridgeRequested.delete(fallback);
+    this.unavailableUrls = this.unavailableUrls.filter((url: string) => url !== original && url !== fallback);
+    this.failedIndexes = this.failedIndexes.filter((i: number) => this.images[i].url !== original);
+    this.requestBridgeImage(fallback);
+    this.requestBridgeImage(original);
   }
 
   private isLoaded(index: number): boolean {

@@ -12,12 +12,29 @@ const PREF_KEY_ID_SEQ: string = 'doh_id_seq';
  * 集中管理 DoH 配置:preferences 持久化服务器列表/当前选择/开关/模式,并把当前选择
  * 通过 webview.WebviewController.setHttpDns 下发到 ArkWeb 引擎(全 app 所有 Web 组件生效)。
  *
- * setHttpDns 是全局静态方法。EntryAbility 在当前站点与引擎初始化后调用 init,
- * 根页挂载与切站时重新下发,避免 L 站专用解析器影响其他论坛。
+ * 入口可只初始化预设，访客由 NetworkKit 按请求读取；需要账号或显式网页时才初始化引擎。
  */
 export class DohManager {
-  /** 应用启动时调用:首次无记录则写入内置默认并选中;随后把当前选择下发引擎。 */
-  static init(context: common.Context): void {
+  private static engineReady: boolean = false;
+
+  static isWebEngineReady(): boolean {
+    return DohManager.engineReady;
+  }
+
+  static ensureWebEngine(context: common.Context): void {
+    if (!DohManager.engineReady) {
+      try {
+        webview.WebviewController.initializeWebEngine();
+        DohManager.engineReady = true;
+      } catch (_) {
+        Log.e(`${LOG_TAG} initializeWebEngine failed`);
+        return;
+      }
+    }
+    DohManager.applyActive(context);
+  }
+
+  static init(context: common.Context, deferEngine: boolean = false): void {
     try {
       const store: preferences.Preferences = DohProfiles.getStore(context);
       const rawServers: string = store.getSync(PREF_KEY_SERVERS, '') as string;
@@ -35,7 +52,7 @@ export class DohManager {
     } catch (err) {
       Log.e(`${LOG_TAG} init store failed: ${JSON.stringify(err)}`);
     }
-    DohManager.applyActive(context);
+    if (!deferEngine) DohManager.ensureWebEngine(context);
   }
 
   /** 读取全部服务器预设(内置项恒在列表首位)。 */
@@ -170,6 +187,7 @@ export class DohManager {
   }
 
   private static applyMode(context: common.Context, mode: DohResolveMode, transient: boolean): void {
+    if (!DohManager.engineReady) return;
     const enabled: boolean = DohManager.isEnabled(context);
     const active: DohServer = DohManager.getActiveServer(context);
     const siteScoped: boolean = !DohManager.serverMatchesCurrentSite(active);

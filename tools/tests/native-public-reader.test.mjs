@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { method, readEts, uiFixture } from './helpers/arkui-vm.mjs';
+import { lower, method, readEts, uiFixture } from './helpers/arkui-vm.mjs';
 
 function fixture() {
   const requests = [], queue = [];
@@ -16,7 +16,8 @@ function fixture() {
   const f = uiFixture({ http, LINUX_DO_HOST: 'linux.do', AppConstants: { BASE_URL: 'https://linux.do' } });
   for (const path of ['network/NetworkTypes', 'network/NetworkResults', 'content/HtmlContentUtils',
     'content/html/HtmlLexer', 'content/html/HtmlAttrs', 'content/RichContentTypes', 'content/InlineHtmlParser',
-    'credit/RedEnvelopeLink', 'content/LinkRouter', 'topic/PublicMedia', 'topic/PublicPostText', 'topic/PublicPageValidator', 'topic/PublicTopicReader']) {
+    'credit/RedEnvelopeLink', 'content/LinkRouter', 'topic/PublicMedia', 'topic/PublicPostText', 'topic/PublicPageValidator',
+    'network/PublicForumPath', 'network/PublicJsonRequest', 'topic/PublicTopicReader']) {
     f.load(`services/${path}`);
   }
   const Reader = f.run('PublicTopicReader');
@@ -31,6 +32,47 @@ function fixture() {
 const topic = { id: 42, title: '你好 &amp; 鸿蒙', posts_count: 3 };
 const post = { id: 88, topic_id: 42, post_number: 1, username: 'alice', cooked: '<p>Hello &amp; 你好</p><p>第二段</p>' };
 const latest = { topic_list: { topics: [topic, topic], more_topics_url: 'https://other.test/never-fetch' } };
+
+function checkFixture() {
+  const s = fixture();
+  const source = readEts('views/pages/DohSettingsPage');
+  Object.assign(s.f.context, { DohProfiles: { publicReadDns: () => s.settings.dns }, CARD_GAP: 8, CARD_PADDING: 12,
+    DohManager: { setMode() {}, setEnabled() {}, setActive() {} } });
+  const page = s.f.run(`new class Page { ${['ForumCheck', 'checkForum', 'resetForumCheck', 'aboutToDisappear',
+    'setMode', 'toggleEnabled', 'selectServer'].map(name => lower(method(source, name))).join('\n')} }()`);
+  Object.assign(page, { accent: {}, rows: [], forumChecking: false, forumResult: '', hostContext: () => ({}),
+    onDohApplied() {}, refreshSiteScope() {}, showToast() {} });
+  const render = () => { s.f.nodes.length = 0; page.ForumCheck(); return s.f.nodes; };
+  return { ...s, page, render };
+}
+
+test('settings forum check requires an actual anonymous Linux.DO topic list, not a DNS result or HTML', async () => {
+  const { page, requests, settings, respond, queue, render } = checkFixture();
+  assert.equal(render().find(n => n.name === 'Button').args[0], '检测论坛连接');
+  assert.equal(requests.length, 0);
+  settings.dns = 'https://dns.test/dns-query'; respond(latest); await page.checkForum();
+  assert.match(page.forumResult, /公开话题.*可访问/);
+  assert.ok(render().some(n => n.args[0] === page.forumResult));
+  assert.equal(requests.length, 1); assert.equal(requests[0].cookie, false);
+  assert.equal(requests[0].url, 'https://linux.do/latest.json'); assert.equal(requests[0].options.dnsOverHttps, settings.dns);
+  for (const args of [[{}, 200], [latest, 200, 'text/html'], ['private', 403], ['private', 503]]) {
+    respond(...args); await page.checkForum(); assert.ok(page.forumResult); assert.doesNotMatch(page.forumResult, /可访问|private/);
+  }
+  queue.push(() => { throw { code: 2300006 }; }); await page.checkForum(); assert.match(page.forumResult, /域名解析失败/);
+  settings.dns = undefined; await page.checkForum(); assert.match(page.forumResult, /DNS/); assert.equal(requests.length, 6);
+});
+
+test('settings does not duplicate or republish a cancelled forum check after DNS changes or navigation', async () => {
+  for (const reset of [p => p.setMode('secure_only'), p => p.selectServer('next'), p => p.toggleEnabled(true), p => p.aboutToDisappear()]) {
+    const { page, requests, queue, render, respond } = checkFixture(); let release;
+    queue.push(() => new Promise(resolve => { release = resolve; }));
+    const pending = page.checkForum(); page.checkForum(); assert.equal(requests.length, 1);
+    assert.equal(render().find(n => n.name === 'Button').props.enabled, false);
+    reset(page); assert.equal(requests[0].destroyed, 1); assert.equal(page.forumResult, ''); assert.equal(page.forumChecking, false);
+    respond(latest); await page.checkForum(); release({ responseCode: 403, header: {}, result: '' }); await pending;
+    assert.match(page.forumResult, /可访问/); assert.equal(requests[0].destroyed, 1);
+  }
+});
 
 test('public list, topic and subsequent posts use only local GETs with no shared login state', async () => {
   const { reader, requests, respond } = fixture();
@@ -64,6 +106,7 @@ test('public reader never retries access denials, HTML, throttling, transport or
   }
   queue.push(() => { throw new Error('private'); });
   const failed = await reader.latest(0);
+  assert.equal(failed.error.suggestNetworkSettings, true);
   assert.equal(failed.error.failureKind, 'transport'); assert.doesNotMatch(JSON.stringify(failed), /private/);
   assert.equal(requests.length, cases.length + 1); assert.ok(requests.every(r => r.destroyed === 1));
 });
@@ -85,7 +128,8 @@ test('only positive, scoped topic/post IDs and short request batches are accepte
 test('strict or unavailable resolver blocks before send, auto uses NetworkKit DoH, stale replies are discarded', async () => {
   const { reader, settings, requests, respond, queue } = fixture();
   for (const dns of [undefined, 'http://dns.test']) {
-    settings.dns = dns; assert.equal((await reader.latest(0)).error.failureKind, 'local_abort');
+    settings.dns = dns; const denied = await reader.latest(0);
+    assert.equal(denied.error.failureKind, 'local_abort'); assert.equal(denied.error.suggestNetworkSettings, true);
   }
   assert.equal(requests.length, 0);
   settings.dns = 'https://dns.test/dns-query'; respond(latest);
