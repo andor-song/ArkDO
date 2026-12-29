@@ -1,6 +1,7 @@
 import { Configuration, UIAbility } from '@kit.AbilityKit';
 import { window } from '@kit.ArkUI';
 import { hilog } from '@kit.PerformanceAnalysisKit';
+import { TopicListStylePrefs } from '../common/theme/TopicListStylePrefs';
 import { ReadingFontSizePrefs } from '../common/theme/ReadingFontSizePrefs';
 import { APP_IS_DARK_STORAGE_KEY, ThemeManager } from '../common/theme/ThemeManager';
 import { CurrentSite } from '../services/site/CurrentSite';
@@ -12,6 +13,7 @@ export default class PublicReaderAbility extends UIAbility {
   onCreate(): void {
     CurrentSite.init(this.context);
     ThemeManager.init(this.context);
+    TopicListStylePrefs.load(this.context);
     ReadingFontSizePrefs.load(this.context);
   }
 

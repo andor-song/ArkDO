@@ -15,7 +15,8 @@ function fixture() {
   } };
   const f = uiFixture({ http, LINUX_DO_HOST: 'linux.do', AppConstants: { BASE_URL: 'https://linux.do' } });
   for (const path of ['network/NetworkTypes', 'network/NetworkResults', 'content/HtmlContentUtils',
-    'topic/PublicPageValidator', 'topic/PublicTopicReader']) {
+    'content/html/HtmlLexer', 'content/html/HtmlAttrs', 'content/RichContentTypes', 'content/InlineHtmlParser',
+    'credit/RedEnvelopeLink', 'content/LinkRouter', 'topic/PublicPostText', 'topic/PublicPageValidator', 'topic/PublicTopicReader']) {
     f.load(`services/${path}`);
   }
   const Reader = f.run('PublicTopicReader');
@@ -281,4 +282,31 @@ test('conditional responses that arrive after expiry or change cache eligibility
   respond(latest, 200, undefined, validator); await reader.latest(0);
   queue.push(() => { now += 300000; return { responseCode: 304, header: {} }; });
   assert.equal((await reader.latest(0)).success, false);
+});
+
+test('guest posts retain readable styled runs and only safe cross-topic IDs, not media or external destinations', async () => {
+  const { reader, respond, requests } = fixture();
+  const cooked = '<p>看<strong>这里</strong> <em>提示</em></p><p><code>  a &lt; b</code> ' +
+    '<a href="/t/sample/73?ref=reader">相关话题</a> <img alt=":smile:" src="https://images.test/private"></p>' +
+    '<a href="https://other.test/t/78">外链</a> <a href="/t/42">本帖</a> <a href="/t/99/33">指定楼层</a>' +
+    '<a href="http://linux.do/t/123">明文链接</a> <a href="/uploads/private">附件</a>';
+  respond({ ...topic, post_stream: { posts: [{ ...post, cooked }] } });
+  const row = (await reader.detail(42)).data.posts[0];
+  assert.match(row.text, /看这里 提示\n  a < b 相关话题 :smile:/);
+  assert.equal(row.runs.find(r => r.bold).text, '这里'); assert.equal(row.runs.find(r => r.italic).text, '提示');
+  assert.equal(row.runs.find(r => r.code).text, '  a < b');
+  assert.deepEqual([...row.runs.filter(r => r.topicId).map(r => r.topicId)], [73]);
+  assert.doesNotMatch(JSON.stringify(row), /private|ref=reader|other\.test|src=|href=/);
+  assert.equal(requests.length, 1);
+});
+
+test('guest reading never turns code or spoilers into clickable destinations and bounds rich layout cost', async () => {
+  const { reader, respond } = fixture();
+  for (const cooked of ['<code><a href="/t/51">代码链接</a></code>',
+    '<p><span class="spoiler"><a href="/t/89">剧透链接</a></span></p>',
+    '<p><a href="/t/100">重复</a></p>'.repeat(600)]) {
+    respond({ post_stream: { posts: [{ ...post, cooked }] } });
+    const row = (await reader.replies(42, [88])).data[0];
+    assert.ok(row.text.length); assert.ok(row.runs.length <= 160); assert.ok(!row.runs.some(r => r.topicId));
+  }
 });

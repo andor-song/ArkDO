@@ -3,12 +3,19 @@ import { CARD_GAP, CARD_PADDING, CARD_RADIUS, PAGE_MARGIN } from '../../common/t
 import { DEFAULT_ACCENT, THEME_ACCENT_KEY, ThemeAccent } from '../../common/theme/ThemeAccent';
 import {
   READING_BODY_FONT_SIZE_KEY, READING_FONT_SIZE_DEFAULT, READING_LINE_HEIGHT_RATIO_DEFAULT,
-  READING_LINE_HEIGHT_RATIO_KEY, readingBodyLineHeight, readingHeadingFontSize
+  READING_LINE_HEIGHT_RATIO_KEY, readingBodyLineHeight, readingHeadingFontSize, readingInlineCodeFontSize
 } from '../../common/theme/ReadingFontSizePrefs';
 import {
   ImmersiveLightArea, requiresHdsComponentSafeArea, requiresHdsLayoutSafeAreaAvoidance
 } from '../../common/ui/ImmersiveLightMaterial';
 import { buildImmersiveTitleBarStyle } from '../../common/ui/ImmersiveTitleBarStyle';
+import {
+  blurbGap, clampRowPadding, clampTitleFontSize, LINE_HEIGHT_RATIO_DEFAULT, normalizeTitleFontWeight,
+  ROW_PADDING_DEFAULT, secondaryFontSize, TITLE_FONT_SIZE_DEFAULT, TITLE_FONT_WEIGHT_DEFAULT, titleLineHeight,
+  TOPIC_LIST_LINE_HEIGHT_RATIO_KEY, TOPIC_LIST_ROW_PADDING_KEY, TOPIC_LIST_TITLE_FONT_SIZE_KEY,
+  TOPIC_LIST_TITLE_FONT_WEIGHT_KEY, unreadBadgeFontSize
+} from '../../common/theme/TopicListStylePrefs';
+import { PublicRun } from '../../services/topic/PublicPostText';
 import { DohProfiles } from '../../services/network/DohProfiles';
 import { NetworkResult } from '../../services/network/NetworkTypes';
 import {
@@ -27,6 +34,10 @@ export struct PublicReaderPage {
   @StorageProp(THEME_ACCENT_KEY) private accent: ThemeAccent = DEFAULT_ACCENT;
   @StorageProp(READING_BODY_FONT_SIZE_KEY) private fontSize: number = READING_FONT_SIZE_DEFAULT;
   @StorageProp(READING_LINE_HEIGHT_RATIO_KEY) private lineRatio: number = READING_LINE_HEIGHT_RATIO_DEFAULT;
+  @StorageProp(TOPIC_LIST_TITLE_FONT_SIZE_KEY) private titleSize: number = TITLE_FONT_SIZE_DEFAULT;
+  @StorageProp(TOPIC_LIST_TITLE_FONT_WEIGHT_KEY) private titleWeight: number = TITLE_FONT_WEIGHT_DEFAULT;
+  @StorageProp(TOPIC_LIST_LINE_HEIGHT_RATIO_KEY) private titleRatio: number = LINE_HEIGHT_RATIO_DEFAULT;
+  @StorageProp(TOPIC_LIST_ROW_PADDING_KEY) private rowPadding: number = ROW_PADDING_DEFAULT;
   @State private topics: PublicTopic[] = [];
   @State private posts: PublicPost[] = [];
   @State private title: string = '';
@@ -184,18 +195,7 @@ export struct PublicReaderPage {
         }
         ForEach(this.topics, (topic: PublicTopic) => {
           ListItem() {
-            Row({ space: 12 }) {
-              Column({ space: 6 }) {
-                Text(topic.title).fontSize(this.fontSize).fontWeight(FontWeight.Medium)
-                  .lineHeight(readingBodyLineHeight(this.fontSize, this.lineRatio))
-                  .fontColor($r('app.color.text_primary')).width('100%')
-                if (topic.blurb) {
-                  Text(topic.blurb).fontSize(14).fontColor($r('app.color.text_secondary')).width('100%')
-                    .maxLines(3).textOverflow({ overflow: TextOverflow.Ellipsis })
-                }
-              }.layoutWeight(1)
-              Text(`${Math.max(0, topic.count - 1)} 回复`).fontSize(12).fontColor($r('app.color.text_secondary'))
-            }.width('100%').padding(CARD_PADDING).onClick(() => { this.onTopic(topic.id); })
+            this.TopicRow(topic)
           }.borderRadius(CARD_RADIUS).backgroundColor($r('app.color.surface_card'))
         }, (topic: PublicTopic) => `topic:${this.revision}:${topic.id}`)
         ForEach(this.posts, (post: PublicPost) => {
@@ -205,9 +205,16 @@ export struct PublicReaderPage {
                 Text(post.username || '匿名').fontSize(14).fontColor(this.accent.color).layoutWeight(1)
                 Text(`#${post.floor}`).fontSize(13).fontColor($r('app.color.text_secondary'))
               }.width('100%')
-              Text(post.text || '此楼层没有可显示的文字。').fontSize(this.fontSize)
-                .lineHeight(readingBodyLineHeight(this.fontSize, this.lineRatio))
-                .fontColor($r('app.color.text_primary')).copyOption(CopyOptions.InApp).width('100%')
+              Text() {
+                if (post.runs.length > 0) {
+                  ForEach(post.runs, (run: PublicRun) => {
+                    this.InlineRun(run)
+                  }, (_run: PublicRun, index: number) => `${index}`)
+                } else {
+                  Span(post.text || '此楼层没有可显示的文字。')
+                }
+              }.fontSize(this.fontSize).lineHeight(readingBodyLineHeight(this.fontSize, this.lineRatio))
+              .fontColor($r('app.color.text_primary')).copyOption(CopyOptions.InApp).width('100%')
             }.width('100%').padding(CARD_PADDING)
           }.borderRadius(CARD_RADIUS).backgroundColor($r('app.color.surface_card'))
         }, (post: PublicPost) => `post:${this.revision}:${post.id}`)
@@ -232,6 +239,41 @@ export struct PublicReaderPage {
     .titleMode(HdsNavigationTitleMode.MINI).mode(NavigationMode.Stack)
     .ignoreLayoutSafeArea([LayoutSafeAreaType.SYSTEM], [LayoutSafeAreaEdge.TOP, LayoutSafeAreaEdge.BOTTOM])
     .width('100%').height('100%').backgroundColor($r('app.color.page_bg_gray'))
+  }
+
+  @Builder
+  private TopicRow(topic: PublicTopic) {
+    Row({ space: 12 }) {
+      Column({ space: blurbGap(this.rowPadding) }) {
+        Text(topic.title).fontSize(clampTitleFontSize(this.titleSize)).fontWeight(normalizeTitleFontWeight(this.titleWeight))
+          .lineHeight(titleLineHeight(this.titleSize, this.titleRatio))
+          .fontColor($r('app.color.text_primary')).width('100%')
+        if (topic.blurb) {
+          Text(topic.blurb).fontSize(secondaryFontSize(this.titleSize)).fontColor($r('app.color.text_secondary'))
+            .width('100%').maxLines(3).textOverflow({ overflow: TextOverflow.Ellipsis })
+        }
+      }.layoutWeight(1)
+      Text(`${Math.max(0, topic.count - 1)} 回复`).fontSize(unreadBadgeFontSize(this.titleSize))
+        .fontColor($r('app.color.text_secondary'))
+    }.width('100%').padding({ top: clampRowPadding(this.rowPadding) + 7, bottom: clampRowPadding(this.rowPadding) + 7,
+      left: CARD_PADDING, right: CARD_PADDING }).onClick(() => { this.onTopic(topic.id); })
+  }
+
+  @Builder
+  private InlineRun(run: PublicRun) {
+    if (run.topicId) {
+      Span(run.text).fontColor(this.accent.color)
+        .fontWeight(run.bold ? FontWeight.Bold : FontWeight.Normal)
+        .fontStyle(run.italic ? FontStyle.Italic : FontStyle.Normal)
+        .decoration({ type: TextDecorationType.Underline })
+        .onClick(() => { this.onTopic(run.topicId!); })
+    } else if (run.code) {
+      Span(run.text).fontFamily('monospace').fontSize(readingInlineCodeFontSize(this.fontSize))
+        .backgroundColor($r('app.color.page_bg_gray'))
+    } else {
+      Span(run.text).fontWeight(run.bold ? FontWeight.Bold : FontWeight.Normal)
+        .fontStyle(run.italic ? FontStyle.Italic : FontStyle.Normal)
+    }
   }
 
   @Builder

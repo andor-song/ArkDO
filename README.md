@@ -6,7 +6,7 @@
 
 **[LINUX DO](https://linux.do) 社区的第三方 HarmonyOS 原生客户端**
 
-用 ArkTS 从零编写，不是网页套壳。
+界面以 ArkTS / ArkUI 构建。公开阅读可独立启动；主客户端的登录、会话网络和部分内容渲染仍依赖 ArkWeb。
 
 [![Platform](https://img.shields.io/badge/platform-HarmonyOS%207%2B-black)](https://developer.huawei.com/consumer/cn/)
 [![Language](https://img.shields.io/badge/language-ArkTS-blue)](https://developer.huawei.com/consumer/cn/arkts/)
@@ -104,15 +104,24 @@
 - 三态深色模式：跟随系统 / 强制浅色 / 强制深色
 - 平板横屏与折叠屏展开态双栏，竖屏 / 折叠态单栏自适应
 - DoH 自定义 DNS（内置优选服务器可切换与逐条测速，自定义服务器可增删；内置项不可删）
-- 长按应用图标的快捷入口：发帖 / 搜索 / 消息
+- 长按应用图标的快捷入口：发帖 / 搜索 / 消息 / 公开阅读
 - 「设置 → 诊断日志」网络快照：DoH 与直连实测 + 登录态 + 最近关键日志，一键给排查材料
 
 ## 技术实现
 
-几个值得一提的地方：
+### 公开阅读（开发中）
 
-### ArkWeb 网络桥
-LINUX DO 有 Cloudflare 防护，原生 HTTP 栈发的请求会被拦。邻度的做法是：常驻一个隐藏的宿主 WebView 承载会话，所有接口请求都注入 JS 用浏览器侧的 `fetch` 发出，Cookie（`_t` / `cf_clearance`）由 Chromium 自己管，JSON 回传给 ArkTS 渲染成原生界面。
+长按桌面图标选择「公开阅读」，可直接启动 `PublicReaderAbility`，无需启动主客户端或加载 ArkWeb。在主客户端内，也可从「设置 → 网络与连接 → 公开阅读」或首页连接错误提示进入同一阅读界面；这两种入口不会卸载主客户端已启动的网络桥。
+
+- NetworkKit 只请求 LINUX DO 的公开话题、搜索和楼层。访客请求不使用登录会话，不同步阅读进度，不发帖、不领取红包。站点拒绝访问、要求验证或连接超时会显示错误，不会自动切换通道。
+- 列表和正文分别沿用已有字号与行距。普通段落支持粗体、斜体、代码和部分站内话题跳转；复杂内容以文字展示，不自动下载图片和附件。
+- 刷新始终向站点确认。若服务端允许，页面可在内存中保留最多 5 分钟的首屏数据用于条件请求；收到有效 `304` 时保留已翻页的内容。搜索词和结果不写入持久缓存。
+- 关闭 DoH 时使用系统 DNS，自动模式沿用选中的 DoH 服务。由于 NetworkKit 的 `dnsOverHttps` 没有与 ArkWeb 严格模式等价的开关，严格模式下不发起访客请求。
+
+> 核心文件：`entryability/PublicReaderAbility.ets`、`services/topic/PublicTopicReader.ets`、`views/pages/PublicReaderPage.ets`
+
+### 主客户端的 ArkWeb 网络桥
+主客户端保留承载登录会话的 WebView，依赖该会话的请求由浏览器侧发出，JSON 回传给 ArkTS 并由 ArkUI 渲染。独立公开阅读不经过此桥。
 
 > 核心文件：`services/network/ArkWebNetworkBridge.ets`
 

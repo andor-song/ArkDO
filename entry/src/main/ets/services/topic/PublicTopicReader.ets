@@ -3,6 +3,7 @@ import { http } from '@kit.NetworkKit';
 import { AppConstants, LINUX_DO_HOST } from '../../common/constants/AppConstants';
 import { decodeHtmlEntities, htmlToPlainText } from '../content/HtmlContentUtils';
 import { ChallengeState, NetworkErrorCode, NetworkFailureKind, NetworkResult } from '../network/NetworkTypes';
+import { publicPostText, PublicRun } from './PublicPostText';
 import { headerValue, PublicPageValidator } from './PublicPageValidator';
 import { unexpectedResponse } from '../network/NetworkResults';
 import {
@@ -27,6 +28,7 @@ export interface PublicPost {
   floor: number;
   username: string;
   text: string;
+  runs: PublicRun[];
 }
 
 export interface PublicDetail {
@@ -132,7 +134,7 @@ function searchTopics(data: DiscourseSearchResponse, page: number): PublicList |
     data.grouped_search_result?.more_full_page_results === true };
 }
 
-// 访客模型只保留阅读所需字段。纯文本不加载远程图片、嵌入页或有登录态的资源。
+// 访客模型只保留阅读所需字段。只保留文字和站内话题 ID，不加载远程图片、嵌入页或有登录态的资源。
 function mapPosts(topicId: number, source?: DiscoursePost[], requested?: number[]): PublicPost[] | undefined {
   if (!Array.isArray(source)) {
     return undefined;
@@ -148,8 +150,9 @@ function mapPosts(topicId: number, source?: DiscoursePost[], requested?: number[
     }
     if (!seen.has(id)) {
       seen.add(id);
+      const body = publicPostText(item.cooked, topicId);
       posts.push({ id, floor, username: typeof item.username === 'string' ? item.username : '',
-        text: htmlToPlainText(item.cooked) });
+        text: body.text, runs: body.runs });
     }
   }
   return posts.sort((a: PublicPost, b: PublicPost): number => a.floor - b.floor);
