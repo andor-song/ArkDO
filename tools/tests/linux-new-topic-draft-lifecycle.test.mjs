@@ -27,14 +27,14 @@ function fixture(disk = new Map(), userId = 7) {
  run(source.slice(0,source.indexOf('@Component')).replace(/^import\s+[\s\S]*?\s+from\s+['"][^'"]+['"];\s*$/gm,'').replace(/^export /gm,''));
  const methods = ['aboutToAppear','aboutToDisappear','draftHasContent','scheduleDraftSave','saveDraftNow',
    'captureDraftInput','bindDraftState','isDraftOwnerCurrent','drainDraftSaves','purgeLateDraft','deleteDraftAfterPublish',
-   'submit','canSubmit','trimmedLength','explainBlockedSubmit','applyToolbarAction','runUploadBatch','canContinueUpload'];
+   'submit','canSubmit','trimmedLength','explainBlockedSubmit','applyToolbarAction','runUploadBatch','canContinueEditing'];
  run(`class Composer {${methods.map(n=>method(source,n)).join('\n')}}`);
  function page(initial={}) {
    const p=run('new Composer()');
    Object.assign(p,{composeTopic:true,draftPublished:false,draftDirty:false,draftSaving:false,draftKey:'',draftSequence:0,draftDebounceTimer:-1,tagDebounceTimer:-1,draftSaveInFlight:null,
      draftOwnerUserId:userId,initialText:'',initialTitle:'',initialCategoryId:-1,initialTags:[],initialDraftKey:'',initialDraftSequence:0,initialKeyboardHeight:0,
      title:'',text:'',categoryId:-1,selectedTags:[],appearTimeMs:0,firstTypeTimeMs:0,
-     draftRaceGuard:run('new DraftPublishRaceGuard()'),mdService:{detach(){}},getUIContext:()=>({setKeyboardAvoidMode(){},getHostContext(){}}),refreshSelectedCategoryVisual(){},
+     draftRaceGuard:run('new DraftPublishRaceGuard()'),previewSeq:0,mdService:{detach(){}},getUIContext:()=>({setKeyboardAvoidMode(){},getHostContext(){}}),refreshSelectedCategoryVisual(){},
      draftService:{saveTopicDraft(input){let resolve,reject;const task=new Promise((a,b)=>{resolve=a;reject=b;});saves.push({input:{...input,tags:[...input.tags]},resolve,reject});return task;},
        async deleteDraft(){deletes.push('late');return{success:true,data:true};},async deleteDraftByServerState(key){deletes.push(key);return{success:true,data:true};}},...initial});
    p.aboutToAppear();return p;

@@ -145,6 +145,11 @@
 
 > 核心文件：`services/network/AvatarImageCache.ets`
 
+### 编辑器预览
+点击「预览」后，鸿蒙 TaskPool 在工作线程上按需加载随应用分发的 markdown-it，将正文编译成供 ArkUI 富文本组件解析的 HTML。此过程不创建 WebView，也不执行帖子里的脚本。切回编辑、修改正文、关闭编辑器或更换账号后，旧预览不会覆盖当前内容。编译失败时保留正文，可直接重试。附件地址解析、上传和发表仍使用原会话。
+
+> 核心文件：`services/content/MarkdownRenderService.ets`、`services/content/markdown/Compiler.js`、`views/pages/ComposerPage.ets`
+
 ### 数学公式
 `discourse-math` 的裸 LaTeX 交给一个 1×1 的离屏 WebView 跑 MathJax：先在页面里出**自包含矢量 SVG**（`fontCache:'none'` 让每个 SVG 内联自己的字形 path，脱离文档也能光栅化），再用 canvas 转成 **PNG(base64)**，ArkTS 侧解码成 PixelMap 供行内 `ImageSpan` 使用。按需挂载、空闲销毁，没有公式的帖子零开销。
 

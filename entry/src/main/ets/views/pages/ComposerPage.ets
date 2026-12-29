@@ -1,5 +1,4 @@
 import { DEFAULT_ACCENT, THEME_ACCENT_KEY, ThemeAccent } from '../../common/theme/ThemeAccent';
-import webview from '@ohos.web.webview';
 import { common } from '@kit.AbilityKit';
 import { AppConstants } from '../../common/constants/AppConstants';
 import { curves, KeyboardAvoidMode } from '@kit.ArkUI';
@@ -100,7 +99,7 @@ let composerDraftTimestamp: number = 0;
 
 // 全屏 Markdown 编辑页:TextArea 源码 + 工具栏 + 图片上传 + 编辑/预览「一境到底」切换 + 发送。
 // 只产出 markdown 文本经 onSubmit 交回上层提交(复用详情页现有 createReply 链路);
-// 图片上传与预览编译各自内聚在本页(隐藏 Web 跑 markdown-it、UploadService 走 host webview 传图)。
+// 图片上传与预览编译各自内聚在本页(TaskPool 编译 Markdown、UploadService 走原会话传图)。
 @Component
 export struct ComposerPage {
   @StorageProp(THEME_ACCENT_KEY) private accent: ThemeAccent = DEFAULT_ACCENT;
@@ -262,8 +261,7 @@ export struct ComposerPage {
   private selStart: number = 0;
   private selEnd: number = 0;
   private textController: TextAreaController = new TextAreaController();
-  // 隐藏的 markdown-it 渲染 Web 控制器。
-  private mdWebController: webview.WebviewController = new webview.WebviewController();
+  private previewSeq: number = 0;
   private mdService: MarkdownRenderService = new MarkdownRenderService();
   private uploadService?: UploadService;
   // 遥测:入页时刻 / 首次输入时刻。
@@ -320,6 +318,7 @@ export struct ComposerPage {
   aboutToDisappear(): void {
     this.composerActive = false;
     this.tagQuerySeq++;
+    this.previewSeq++;
     this.mdService.detach();
     // 卸载时清掉未触发的防抖计时器,免得回调在页面已销毁后触碰 @State。
     if (this.tagDebounceTimer !== -1) {
@@ -816,7 +815,7 @@ export struct ComposerPage {
     // 等级门前置:Discourse 对非 TL1+ 的附件数上限是 newuser_max_attachments(默认 0),
     // 拦在这里免得用户传完整个文件才在发帖时吃 422。等级未知时放行,由服务端裁决。
     const settings: SiteUploadSettings = await SiteSettingsService.load(this.bridge!);
-    if (!this.canContinueUpload()) return;
+    if (!this.canContinueEditing()) return;
     if (!LoginGate.canUploadAttachment(settings.newuserMaxAttachments)) {
       this.showToast('本站不允许新用户上传附件');
       return;
@@ -839,7 +838,7 @@ export struct ComposerPage {
     // onPlan 在探测完、真正开压前来一次(此时才知道要不要预警画质),onProgress 给百分比。
     const hooks: VideoTranscodeHooks = {
       onPlan: (plan: VideoTranscodePlan): void => {
-        if (!this.canContinueUpload()) return;
+        if (!this.canContinueEditing()) return;
         this.compressPercent = 0;
         this.compressPass = 1;
         if (plan.willDegrade) {
@@ -847,12 +846,12 @@ export struct ComposerPage {
         }
       },
       onProgress: (percent: number, pass: number): void => {
-        if (!this.canContinueUpload()) return;
+        if (!this.canContinueEditing()) return;
         this.compressPercent = percent;
         this.compressPass = pass;
       },
       onCompressed: (): void => {
-        if (!this.canContinueUpload()) return;
+        if (!this.canContinueEditing()) return;
         this.compressPercent = -1;
       }
     };
@@ -867,7 +866,7 @@ export struct ComposerPage {
       });
   }
 
-  private canContinueUpload(): boolean {
+  private canContinueEditing(): boolean {
     return this.composerActive && !this.isSubmitting && !this.draftPublished &&
       CurrentSite.isCurrentEpoch(this.draftOwnerEpoch) && SessionEventBus.getCurrentVersion() === this.draftOwnerSession;
   }
@@ -881,7 +880,7 @@ export struct ComposerPage {
   private async runUploadBatch(uris: string[], label: string,
     upload: (uri: string) => Promise<UploadOutcome>,
     snippetOf: (file: UploadedFile, uri: string) => string): Promise<void> {
-    if (uris.length === 0 || this.isUploading || !this.canContinueUpload()) {
+    if (uris.length === 0 || this.isUploading || !this.canContinueEditing()) {
       return;
     }
     this.isUploading = true;
@@ -899,7 +898,7 @@ export struct ComposerPage {
     try {
       for (let i: number = 0; i < uris.length; i++) {
         const outcome: UploadOutcome = await upload(uris[i]);
-        if (!this.canContinueUpload()) return;
+        if (!this.canContinueEditing()) return;
         const file: UploadedFile | undefined = outcome.file;
         if (file) {
           const snippet: string = snippetOf(file, uris[i]);
@@ -937,38 +936,48 @@ export struct ComposerPage {
         this.compressPercent = -1;
       }
     }
-    if (firstError.length > 0 && this.canContinueUpload()) {
+    if (firstError.length > 0 && this.canContinueEditing()) {
       this.showToast(firstError);
     }
   }
 
-  // 切到预览:离屏编译 markdown→HTML,解析图片和表情短码后再交叉淡入切模式(无白屏)。
+  // 仅把本次正文快照交给后台编译。用户继续输入、离开或切换账号时不再展示旧结果。
   private async enterPreview(): Promise<void> {
-    if (this.mode === ComposerMode.Preview) {
+    if (this.mode === ComposerMode.Preview || this.contentOpacity === 0 || this.isPreviewLoading ||
+      this.isUploading || !this.canContinueEditing()) {
       return;
     }
+    const seq = ++this.previewSeq;
+    const source = this.text;
+    const isCurrent = (): boolean => seq === this.previewSeq && this.canContinueEditing() &&
+      !this.isUploading && this.text === source;
     this.isPreviewLoading = true;
-    let html: string = '';
     try {
-      // 先补齐「本会话没上传过」的 upload:// 短码映射(草稿续写/编辑旧帖里的老图片),
-      // 否则它们在预览里换不出真实直链、图片显示不出来。
       if (this.uploadService) {
-        await this.uploadService.prefetchShortUrls(this.text);
+        await this.uploadService.prefetchShortUrls(source);
+        if (!isCurrent()) return;
       }
-      const raw: string = await this.mdService.render(this.text);
-      const resolvedUploads: string = this.uploadService ? this.uploadService.resolvePreviewHtml(raw) : raw;
-      html = EmojiPreviewHtml.render(resolvedUploads, getEmojiUrl);
-    } catch (error) {
-      Log.i(`${LOG_TAG} preview render failed`);
-      html = '';
+      const html = await this.mdService.render(source);
+      if (!isCurrent()) return;
+      const resolvedUploads = this.uploadService ? this.uploadService.resolvePreviewHtml(html) : html;
+      this.previewHtml = EmojiPreviewHtml.render(resolvedUploads, getEmojiUrl);
+      this.crossFadeTo(ComposerMode.Preview);
+    } catch (_) {
+      if (isCurrent()) {
+        Log.i(`${LOG_TAG} preview render failed`);
+        this.showToast('预览生成失败，正文已保留，请重试');
+      }
+    } finally {
+      if (this.composerActive && seq === this.previewSeq) this.isPreviewLoading = false;
     }
-    this.previewHtml = html;
-    this.isPreviewLoading = false;
-    this.crossFadeTo(ComposerMode.Preview);
   }
 
   private enterEdit(): void {
+    this.previewSeq++;
+    this.mdService.detach();
+    this.isPreviewLoading = false;
     if (this.mode === ComposerMode.Edit) {
+      this.contentOpacity = 1;
       return;
     }
     this.crossFadeTo(ComposerMode.Edit);
@@ -999,10 +1008,17 @@ export struct ComposerPage {
 
   // 内容区交叉淡入:淡出→切模式→淡入,一次连续过渡(不跳路由)。
   private crossFadeTo(target: ComposerMode): void {
+    const seq = this.previewSeq;
+    const source = this.text;
     this.getUIContext().animateTo({ duration: 120, curve: Curve.EaseIn }, () => {
       this.contentOpacity = 0;
     });
     setTimeout(() => {
+      if (!this.composerActive || this.previewSeq !== seq) return;
+      if (target === ComposerMode.Preview && (this.text !== source || !this.canContinueEditing() || this.isUploading)) {
+        this.contentOpacity = 1;
+        return;
+      }
       this.mode = target;
       this.getUIContext().animateTo({ duration: 160, curve: Curve.EaseOut }, () => {
         this.contentOpacity = 1;
@@ -1104,19 +1120,6 @@ export struct ComposerPage {
       .transition(TransitionEffect.OPACITY.animation({ duration: COMPOSER_ANIM_MS, curve: Curve.EaseOut }))
 
       this.ComposerTitleBarOverlay()
-
-      // 隐藏的 markdown-it 渲染 Web:1×1、透明、不响应点击。只做 raw→HTML 编译。
-      Web({ src: $rawfile('markdown/render.html'), controller: this.mdWebController })
-        .javaScriptAccess(true)
-        .domStorageAccess(true)
-        .javaScriptProxy(this.mdService.createProxy(this.mdWebController))
-        .onPageEnd(() => {
-          this.mdService.attachController(this.mdWebController);
-        })
-        .width(1)
-        .height(1)
-        .opacity(0)
-        .hitTestBehavior(HitTestMode.None)
 
       // 上传中浮层:半透明遮罩 + 居中「上传中 x/N」胶囊。Block 拦截交互,避免上传期间移动光标
       // 打乱插入位置(片段在 await 后按 selStart 插入)。多个时显示进度。
