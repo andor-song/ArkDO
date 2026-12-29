@@ -20,17 +20,21 @@ function fixture() {
     async release() {releases.push(true);}
   };}};
   const f = uiFixture({http, image, ArrayBuffer, Date: {now: () => state.now}, LINUX_DO_HOST:'linux.do', AppConstants: {BASE_URL:'https://linux.do'}});
+  f.load('services/network/PublicDnsPolicy');
+  f.load('services/network/DohResolver');
+  f.load('services/network/StrictDohRequest');
+  f.run('DohResolver.prototype.resolve = async () => []');
   for (const file of ['PublicMedia','PublicPageValidator','PublicImageLoader']) f.load('services/topic/'+file);
   return {requests, releases, sizes, queue, state, loader:new (f.run('PublicImageLoader'))(() => state.dns)};
 }
 
 test('image requests are isolated bounded HTTPS reads, sized in ImageKit, and coalesced', async () => {
-  const {loader, state, requests, sizes, releases} = fixture(); state.dns = 'https://dns.test/dns-query';
+  const {loader, requests, sizes, releases} = fixture();
   const [a,b] = await Promise.all([loader.load(src),loader.load(src)]);
   assert.ok(a); assert.equal(a,b); assert.equal(await loader.load(src),a);
   assert.equal(requests.length,1); const req = requests[0];
   assert.equal(req.url,src); assert.equal(req.cookies,false); assert.equal(req.destroyed,1);
-  assert.equal(req.options.dnsOverHttps,state.dns); assert.equal(req.options.method,'GET');
+  assert.equal(req.options.dnsOverHttps, undefined); assert.equal(req.options.method,'GET');
   assert.equal(req.options.expectDataType,'bytes'); assert.equal(req.options.maxRedirects,0); assert.equal(req.options.usingCache,false);
   assert.deepEqual(Object.keys(req.options.header),['Accept']); assert.ok(req.options.maxLimit <= 4194304);
   assert.ok(await loader.load(avatar)); assert.deepEqual(sizes.map(s => [s.width,s.height]), [[1024,512],[96,48]]);
@@ -43,9 +47,9 @@ test('explicit photo sharing uses the same restricted request, raster checks, si
   assert.equal(await loader.shareBytes(avatar), undefined);
   state.dns = undefined;
   assert.equal(await loader.shareBytes(src), undefined); assert.equal(requests.length, 0);
-  state.dns = 'https://dns.test/query';
+  state.dns = '';
   assert.equal(await loader.shareBytes(src), png); assert.equal(requests[0].cookies, false);
-  assert.equal(requests[0].options.maxRedirects, 0); assert.equal(requests[0].options.dnsOverHttps, state.dns);
+  assert.equal(requests[0].options.maxRedirects, 0); assert.equal(requests[0].options.dnsOverHttps, undefined);
   queue.push(() => ({...ok, result: new ArrayBuffer(100)})); assert.equal(await loader.shareBytes(src), undefined);
   state.width = 9999; assert.equal(await loader.shareBytes(src), undefined);
   state.width = 100; const pending = loader.shareBytes(src); loader.dispose(); assert.equal(await pending, undefined);

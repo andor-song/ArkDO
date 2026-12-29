@@ -19,6 +19,7 @@ import { PublicBlock, publicBlocks, PublicRun } from '../../services/topic/Publi
 import { PublicPicture } from '../components/PublicPicture';
 import { PublicImageLoader } from '../../services/topic/PublicImageLoader';
 import { DohProfiles } from '../../services/network/DohProfiles';
+import { PublicDnsPolicy } from '../../services/network/PublicDnsPolicy';
 import { NetworkResult } from '../../services/network/NetworkTypes';
 import {
   PUBLIC_POST_BATCH, PUBLIC_QUERY_LIMIT, PublicDetail, PublicList, PublicPost, PublicTopic, PublicTopicReader
@@ -57,7 +58,7 @@ export struct PublicReaderPage {
 
   aboutToAppear(): void {
     const context = this.getUIContext().getHostContext();
-    const dns = (): string | undefined => context ? DohProfiles.publicReadDns(context) : undefined;
+    const dns = (): PublicDnsPolicy => context ? DohProfiles.publicReadDns(context) : undefined;
     this.reader = new PublicTopicReader(dns);
     if (this.topicId) this.pictures = new PublicImageLoader(dns);
     this.load(true);

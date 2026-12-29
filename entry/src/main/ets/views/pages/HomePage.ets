@@ -13,7 +13,7 @@ import { Topic, TopicCategory, TopicTag } from '../../models/Topic';
 import { TopicListItem } from '../components/TopicListItem';
 import { ListFooter } from '../components/ListFooter';
 import { ArkWebNetworkBridge } from '../../services/network/ArkWebNetworkBridge';
-import { NetworkResult } from '../../services/network/NetworkTypes';
+import { NetworkErrorCode, NetworkResult } from '../../services/network/NetworkTypes';
 import { friendlyFailure, rawFailure } from '../../services/network/UserFacingError';
 import { SessionEventBus } from '../../services/session/SessionEventBus';
 import { LoadStateView } from '../components/LoadStateView';
@@ -1992,7 +1992,8 @@ export struct HomePage {
       if (this.topics.length === 0) {
         this.loadFailed = true;
         this.offerNetworkSettings = result.error?.suggestNetworkSettings === true;
-        this.offerLogin = result.statusCode === 401 || result.statusCode === 403;
+        this.offerLogin = result.error?.code !== NetworkErrorCode.CHALLENGE_REQUIRED &&
+          (result.statusCode === 401 || result.statusCode === 403);
         this.listMessage = friendlyMessage;
         // 诊断:这块全屏"访问验证/加载失败"提示在什么情形下弹出。它只在列表为空时出现,
         // 关键要靠时间戳配合前后的既有日志(冷启动标志/前后台切换/上一笔 latest.json 是否返回空列表)还原

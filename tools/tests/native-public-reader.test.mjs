@@ -17,9 +17,10 @@ function fixture() {
   for (const path of ['network/NetworkTypes', 'network/NetworkResults', 'content/HtmlContentUtils',
     'content/html/HtmlLexer', 'content/html/HtmlAttrs', 'content/RichContentTypes', 'content/InlineHtmlParser',
     'credit/RedEnvelopeLink', 'content/LinkRouter', 'topic/PublicMedia', 'topic/PublicPostText', 'topic/PublicPageValidator',
-    'network/PublicForumPath', 'network/PublicJsonRequest', 'topic/PublicTopicReader']) {
+    'network/PublicForumPath', 'network/PublicDnsPolicy', 'network/DohResolver', 'network/StrictDohRequest', 'network/PublicJsonRequest', 'topic/PublicTopicReader']) {
     f.load(`services/${path}`);
   }
+  f.run('DohResolver.prototype.resolve = async () => []');
   const Reader = f.run('PublicTopicReader');
   const settings = { dns: '' };
   const reader = new Reader(() => settings.dns);
@@ -50,11 +51,11 @@ test('settings forum check requires an actual anonymous Linux.DO topic list, not
   const { page, requests, settings, respond, queue, render } = checkFixture();
   assert.equal(render().find(n => n.name === 'Button').args[0], '检测论坛连接');
   assert.equal(requests.length, 0);
-  settings.dns = 'https://dns.test/dns-query'; respond(latest); await page.checkForum();
+  respond(latest); await page.checkForum();
   assert.match(page.forumResult, /公开话题.*可访问/);
   assert.ok(render().some(n => n.args[0] === page.forumResult));
   assert.equal(requests.length, 1); assert.equal(requests[0].cookie, false);
-  assert.equal(requests[0].url, 'https://linux.do/latest.json'); assert.equal(requests[0].options.dnsOverHttps, settings.dns);
+  assert.equal(requests[0].url, 'https://linux.do/latest.json'); assert.equal(requests[0].options.dnsOverHttps, undefined);
   for (const args of [[{}, 200], [latest, 200, 'text/html'], ['private', 403], ['private', 503]]) {
     respond(...args); await page.checkForum(); assert.ok(page.forumResult); assert.doesNotMatch(page.forumResult, /可访问|private/);
   }
@@ -125,20 +126,21 @@ test('only positive, scoped topic/post IDs and short request batches are accepte
   }
 });
 
-test('strict or unavailable resolver blocks before send, auto uses NetworkKit DoH, stale replies are discarded', async () => {
+test('an invalid resolver blocks before send, stale replies are discarded', async () => {
   const { reader, settings, requests, respond, queue } = fixture();
   for (const dns of [undefined, 'http://dns.test']) {
     settings.dns = dns; const denied = await reader.latest(0);
     assert.equal(denied.error.failureKind, 'local_abort'); assert.equal(denied.error.suggestNetworkSettings, true);
   }
   assert.equal(requests.length, 0);
-  settings.dns = 'https://dns.test/dns-query'; respond(latest);
-  assert.ok((await reader.latest(0)).success); assert.equal(requests[0].options.dnsOverHttps, settings.dns);
+  settings.dns = ''; respond(latest);
+  assert.ok((await reader.latest(0)).success); assert.equal(requests[0].options.dnsOverHttps, undefined);
   let release;
   queue.push(() => new Promise(resolve => { release = () => resolve({ responseCode: 200,
     header: { 'content-type': 'application/json' }, result: JSON.stringify(latest) }); }));
-  const pending = reader.latest(0); settings.dns = ''; release();
+  const pending = reader.latest(0); settings.dns = 'https://dns.test/dns-query'; release();
   assert.equal((await pending).success, false);
+  settings.dns = '';
   queue.push(() => new Promise(resolve => { release = resolve; }));
   const closing = reader.latest(0); reader.cancel(); assert.equal(requests.at(-1).destroyed, 1);
   release({}); assert.equal((await closing).success, false); assert.equal(requests.at(-1).destroyed, 1);
@@ -147,6 +149,7 @@ test('strict or unavailable resolver blocks before send, auto uses NetworkKit Do
 test('native DNS policy reads the persisted mode and fails closed on settings errors', () => {
   const prefs = new Map();
   const f = uiFixture({ preferences: { getPreferencesSync: () => ({ getSync: (k, d) => prefs.get(k) ?? d }) } });
+  f.load('services/network/PublicDnsPolicy');
   f.load('services/network/DohProfiles');
   const dns = () => f.run('DohProfiles.publicReadDns({})');
   assert.equal(dns(), ''); prefs.set('doh_enabled', true); assert.equal(dns(), undefined);
@@ -161,7 +164,10 @@ test('native DNS policy reads the persisted mode and fails closed on settings er
   const custom = { id: 'custom-7', url: 'https://dns.example/dns-query', name: 'test', builtin: false };
   prefs.set('doh_servers', JSON.stringify([custom])); assert.equal(dns(), custom.url);
   prefs.set('doh_servers', JSON.stringify([custom, custom])); assert.equal(dns(), undefined);
-  prefs.set('doh_mode', 'secure_only'); assert.equal(dns(), undefined);
+  prefs.set('doh_servers', JSON.stringify([custom]));
+  prefs.set('doh_mode', 'secure_only'); assert.equal(dns()?.endpoint, custom.url);
+  prefs.delete('doh_mode'); assert.equal(dns()?.endpoint, custom.url);
+  prefs.set('doh_mode', 'unknown'); assert.equal(dns(), undefined);
   f.context.preferences.getPreferencesSync = () => { throw new Error(); };
   assert.equal(dns(), undefined);
 });

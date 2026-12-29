@@ -5,7 +5,9 @@ import { HdsNavigation, HdsNavigationTitleMode } from '@kit.UIDesignKit';
 import { DohManager } from '../../services/network/DohManager';
 import { DohProfiles, DohResolveMode, DohServer } from '../../services/network/DohProfiles';
 import { DohSpeedTester, DohTestResult } from '../../services/network/DohSpeedTester';
+import { NativeConnectionProbe } from '../../services/diagnostics/NativeConnectionProbe';
 import { PublicTopicReader } from '../../services/topic/PublicTopicReader';
+import BuildProfile from 'BuildProfile';
 import { SYS_TOP_INSET_KEY } from '../../common/utils/ImmersiveWindow';
 import { showToast as promptToast } from '../../common/utils/Toast';
 import { CARD_GAP, CARD_PADDING, CARD_RADIUS, PAGE_MARGIN } from '../../common/theme/Metrics';
@@ -159,7 +161,10 @@ export struct DohSettingsPage {
   @State private activeServerName: string = '';
   @State private forumChecking: boolean = false;
   @State private forumResult: string = '';
+  @State private probing: boolean = false;
+  @State private probeResult: string = '';
   private forumReader?: PublicTopicReader;
+  private probe?: NativeConnectionProbe;
   private scroller: Scroller = new Scroller();
 
   private addDialog: CustomDialogController = new CustomDialogController({
@@ -206,6 +211,9 @@ export struct DohSettingsPage {
 
         this.EnableCard()
         this.ForumCheck()
+        if (BuildProfile.DEBUG) {
+          this.NativeProbeCard()
+        }
         this.ServerListCard()
 
         Button('一键测速全部')
@@ -342,6 +350,21 @@ export struct DohSettingsPage {
         .enabled(!this.forumChecking)
         .onClick(() => { this.checkForum(); })
       Text(this.forumResult || '用当前设置匿名读取公开话题。下方测速只测域名解析，不代表论坛可访问。')
+        .fontSize(12).fontColor($r('app.color.text_secondary')).width('100%')
+        .padding({ left: CARD_PADDING, right: CARD_PADDING, top: 8 })
+    }
+    .width('100%').margin({ top: CARD_GAP })
+  }
+
+  @Builder
+  private NativeProbeCard() {
+    Column() {
+      Button(this.probing ? '正在诊断…' : '诊断原生网络（调试）')
+        .width('100%').height(44).fontSize(15)
+        .fontColor(this.accent.color).backgroundColor($r('app.color.surface_card'))
+        .enabled(!this.probing)
+        .onClick(() => { this.runNativeProbe(); })
+      Text(this.probeResult || '用当前 DNS 设置匿名检查论坛、图片 CDN、Credit 和 Connect。')
         .fontSize(12).fontColor($r('app.color.text_secondary')).width('100%')
         .padding({ left: CARD_PADDING, right: CARD_PADDING, top: 8 })
     }
@@ -658,6 +681,32 @@ export struct DohSettingsPage {
     this.forumChecking = false;
     this.forumResult = '';
     reader?.cancel();
+    const probe = this.probe;
+    this.probe = undefined;
+    this.probing = false;
+    this.probeResult = '';
+    probe?.cancel();
+  }
+
+  private async runNativeProbe(): Promise<void> {
+    if (this.probing) return;
+    const probe = new NativeConnectionProbe();
+    this.probe = probe;
+    this.probing = true;
+    this.probeResult = '';
+    let report: string = '无法完成原生网络诊断。';
+    try {
+      report = await probe.run(DohProfiles.publicReadDns(this.hostContext()));
+    } catch (_) {
+      // 诊断只展示预定义信息。
+    } finally {
+      probe.cancel();
+      if (this.probe === probe) {
+        this.probe = undefined;
+        this.probing = false;
+        this.probeResult = report;
+      }
+    }
   }
 
   private async checkForum(): Promise<void> {
@@ -749,7 +798,7 @@ export struct DohSettingsPage {
     if (!this.dohEnabled) return '启用 DoH 后应用此模式';
     if (this.siteScoped) return '此模式用于 Linux.DO，当前站点使用系统 DNS';
     return this.mode === DohResolveMode.SECURE_ONLY
-      ? '登录网页只用 DoH。访客阅读不支持此模式，将停止请求。'
+      ? '访客阅读和登录网页使用所选 DoH。解析失败时会提示检查配置。'
       : '优先使用 DoH，失败时可能使用系统 DNS';
   }
 

@@ -20,7 +20,8 @@ function fixture() {
     SessionEventBus: { getCurrentVersion: () => state.version }, Log: { i() {} },
     AppConstants: { BASE_URL: 'https://linux.do', HAS_ACTIVE_SITE: true } });
   for (const file of ['network/NetworkTypes', 'network/NetworkResults', 'topic/PublicMedia', 'topic/PublicPageValidator',
-    'network/PublicForumPath', 'network/PublicJsonRequest', 'topic/PublicImageLoader', 'network/NativeForumClient',
+    'network/PublicForumPath', 'network/PublicDnsPolicy', 'network/DnsWire', 'network/DohResolver', 'network/StrictDohRequest',
+    'network/PublicJsonRequest', 'topic/PublicImageLoader', 'network/NativeForumClient',
     'network/ArkWebNetworkBridge']) f.load('services/' + file);
   const bridge = f.run('new ArkWebNetworkBridge()');
   const Client = f.run('NativeForumClient');
@@ -67,14 +68,13 @@ test('normal guest startup coalesces duplicate reads but keeps metadata independ
   const { bridge, state, calls, held, scripts } = fixture();
   bridge.executor = undefined;
   assert.equal(bridge.canFetch(), true);
-  state.dns = 'https://dns.example/dns-query';
   const first = bridge.getJson('/latest.json'), duplicate = bridge.getJson('/latest.json'), other = bridge.getJson('/site.json');
   assert.equal(calls.length, 2);
   held.pop()(response('{"categories":[]}')); assert.ok((await other).success);
   held.pop()(response()); assert.ok((await first).success); assert.ok((await duplicate).success);
   for (const record of calls) {
     assert.equal(record.cookies, false); assert.equal(record.destroyed, 1);
-    assert.equal(record.options.method, 'GET'); assert.equal(record.options.dnsOverHttps, state.dns);
+    assert.equal(record.options.method, 'GET'); assert.equal(record.options.dnsOverHttps, undefined);
     assert.deepEqual(Object.keys(record.options.header), ['Accept']); assert.equal(record.options.maxRedirects, 0);
     assert.equal(record.options.usingCache, false); assert.ok(record.options.maxLimit <= 5 * 1024 * 1024);
   }
@@ -95,6 +95,7 @@ test('login, changed DNS, site or session invalidate guest results and dispose a
     const pending = bridge.getJson('/latest.json'); mutate(); held.shift()(response());
     assert.equal((await pending).error.failureKind, 'local_abort');
   }
+  state.dns = '';
   const a = bridge.getJson('/latest.json'), b = bridge.getJson('/hot.json');
   bridge.executor = undefined; bridge.setPublicClient(undefined);
   assert.equal(bridge.canFetch(), false); assert.ok(calls.every(r => r.destroyed === 1));
@@ -197,7 +198,7 @@ test('ordinary launcher starts fresh visitors without initializing a Web engine 
   assert.ok(images.closed); assert.notEqual(bridge.publicImages(), images);
   assert.deepEqual(events, ['refresh']);
   const denied = await bridge.getJson('/latest.json');
-  assert.match(denied.error.userReason, /DNS/); assert.equal(calls.length, 0);
+  assert.match(denied.error.userReason, /DoH/); assert.equal(calls.length, 0);
   const restarted = rootFixture(prefs); restarted.root.prepareTransport(); assert.ok(restarted.root.nativeGuest);
 });
 

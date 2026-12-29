@@ -1,6 +1,7 @@
 import { Log } from '../logging/Log';
 import { common } from '@kit.AbilityKit';
 import { preferences } from '@kit.ArkData';
+import { PublicDnsPolicy, validDohEndpoint } from './PublicDnsPolicy';
 
 const PROFILE_LOG: string = '[ArkDO][Doh]';
 const PREF_STORE_NAME: string = 'app_settings';
@@ -57,16 +58,16 @@ export class DohProfiles {
     return preferences.getPreferencesSync(context, { name: PREF_STORE_NAME });
   }
 
-  // NetworkKit 的 dnsOverHttps 没有 ArkWeb SECURE_ONLY 等价开关。严格模式或读取失败时
-  // 返回 undefined 阻止访客请求，只有明确关闭才用空串指示系统 DNS。不读取临时验证模式。
-  static publicReadDns(context: common.Context): string | undefined {
+  // 仅使用持久设置，不受 ArkWeb 临时验证模式影响。
+  static publicReadDns(context: common.Context): PublicDnsPolicy {
     try {
       const store: preferences.Preferences = DohProfiles.getStore(context);
       const enabled = store.getSync(PREF_KEY_ENABLED, false);
       if (enabled === false) {
         return '';
       }
-      if (enabled !== true || store.getSync(PREF_KEY_MODE, DohResolveMode.SECURE_ONLY) !== DohResolveMode.AUTO) {
+      const mode = store.getSync(PREF_KEY_MODE, DohResolveMode.SECURE_ONLY);
+      if (enabled !== true || (mode !== DohResolveMode.AUTO && mode !== DohResolveMode.SECURE_ONLY)) {
         return undefined;
       }
       const id: string = store.getSync(PREF_KEY_ACTIVE_ID, '') as string;
@@ -76,7 +77,8 @@ export class DohProfiles {
       }
       // 访客请求只能使用实际保存的唯一选项，不能把损坏的配置修复为另一台解析器。
       const matches: DohServer[] = DohProfiles.parseServers(raw, false).filter((item: DohServer): boolean => item.id === id);
-      return matches.length === 1 && matches[0].url ? matches[0].url : undefined;
+      if (matches.length !== 1 || !validDohEndpoint(matches[0].url)) return undefined;
+      return mode === DohResolveMode.AUTO ? matches[0].url : { endpoint: matches[0].url };
     } catch (_) {
       return undefined;
     }

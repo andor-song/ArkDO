@@ -1,4 +1,5 @@
 import { PublicJsonRequest, stopped } from '../network/PublicJsonRequest';
+import { PublicDnsPolicy } from '../network/PublicDnsPolicy';
 import { publicAvatar } from './PublicMedia';
 import { decodeHtmlEntities, htmlToPlainText } from '../content/HtmlContentUtils';
 import { NetworkResult } from '../network/NetworkTypes';
@@ -127,7 +128,7 @@ export class PublicTopicReader {
   private detailHead = new PublicPageValidator<PublicDetail>();
   private request: PublicJsonRequest;
 
-  constructor(dns: () => string | undefined) {
+  constructor(dns: () => PublicDnsPolicy) {
     this.request = new PublicJsonRequest(dns);
   }
 

@@ -2,7 +2,10 @@ import { image } from '@kit.ImageKit';
 import { http } from '@kit.NetworkKit';
 import { AppConstants } from '../../common/constants/AppConstants';
 import { headerValue, mayRetain } from './PublicPageValidator';
-import { isPublicAvatar, publicPhoto, PUBLIC_ORIGIN, validPublicDns } from './PublicMedia';
+import { isPublicAvatar, publicPhoto, PUBLIC_ORIGIN } from './PublicMedia';
+import { DohResolver } from '../network/DohResolver';
+import { PublicDnsPolicy, publicDnsKey } from '../network/PublicDnsPolicy';
+import { StrictDohRequest, StrictHttpResponse } from '../network/StrictDohRequest';
 
 const DOWNLOAD_LIMIT: number = 4 * 1024 * 1024;
 const CACHE_LIMIT: number = 8 * 1024 * 1024;
@@ -40,7 +43,10 @@ function raster(data: ArrayBuffer, type: string): boolean {
 
 // 只在当前访客窗口或阅读页共享，无磁盘缓存、无登录桥。离开后已失效的下载和解码不能回填。
 export class PublicImageLoader {
-  private dns: () => string | undefined;
+  private dns: () => PublicDnsPolicy;
+  private resolver: DohResolver;
+  private ownsResolver: boolean;
+  private strict = new Set<StrictDohRequest>();
   private closed: boolean = false;
   private cache = new Map<string, CachedPicture>();
   private bytes: number = 0;
@@ -49,14 +55,19 @@ export class PublicImageLoader {
   private active: number = 0;
   private waiters: Array<() => void> = [];
 
-  constructor(dns: () => string | undefined) {
+  constructor(dns: () => PublicDnsPolicy, resolver?: DohResolver) {
     this.dns = dns;
+    this.resolver = resolver ?? new DohResolver();
+    this.ownsResolver = !resolver;
   }
 
   dispose(): void {
     this.closed = true;
     this.requests.forEach((request: http.HttpRequest) => request.destroy());
     this.requests.clear();
+    this.strict.forEach((request: StrictDohRequest): void => request.cancel());
+    this.strict.clear();
+    if (this.ownsResolver) this.resolver.dispose();
     this.waiters.splice(0).forEach((resume: () => void) => resume());
     this.cache.clear();
     this.bytes = 0;
@@ -66,8 +77,9 @@ export class PublicImageLoader {
     const avatar = isPublicAvatar(url);
     if (this.closed || (!avatar && !publicPhoto(url)) || AppConstants.BASE_URL !== PUBLIC_ORIGIN) return undefined;
     const dns = this.dns();
-    if (dns === undefined || !validPublicDns(dns)) return undefined;
-    const key = `${dns}\n${url}`;
+    const policy = publicDnsKey(dns);
+    if (dns === undefined || policy === undefined) return undefined;
+    const key = `${policy}\n${url}`;
     const cached = this.cache.get(key);
     if (cached) {
       const now = Date.now();
@@ -78,7 +90,7 @@ export class PublicImageLoader {
     if (pending) return pending;
     if (this.waiters.length >= 24) return undefined;
     const task = this.fetch<image.PixelMap>(url, dns, async (source: image.ImageSource, size: image.Size,
-      response: http.HttpResponse): Promise<image.PixelMap | undefined> => {
+      response: http.HttpResponse | StrictHttpResponse): Promise<image.PixelMap | undefined> => {
       const side = avatar ? 96 : 1024;
       const stored = Date.now();
       const expiry = stored + lifetime(response.header);
@@ -109,19 +121,19 @@ export class PublicImageLoader {
   // 仅在用户显式分享时取原图，复用相同的来源、并发、解码尺寸与 DNS 检查，不缓存原图字节。
   async shareBytes(url: string): Promise<ArrayBuffer | undefined> {
     const dns = this.dns();
-    if (!publicPhoto(url) || dns === undefined || !validPublicDns(dns) || !this.current(dns) ||
+    if (!publicPhoto(url) || dns === undefined || publicDnsKey(dns) === undefined || !this.current(dns) ||
       this.waiters.length >= 24) return undefined;
     const bytes = await this.fetch<ArrayBuffer>(url, dns, async (_source: image.ImageSource, _size: image.Size,
-      response: http.HttpResponse): Promise<ArrayBuffer> => response.result as ArrayBuffer);
+      response: http.HttpResponse | StrictHttpResponse): Promise<ArrayBuffer> => response.result as ArrayBuffer);
     return this.current(dns) ? bytes : undefined;
   }
 
-  private current(dns: string): boolean {
-    return !this.closed && this.dns() === dns && AppConstants.BASE_URL === PUBLIC_ORIGIN;
+  private current(dns: PublicDnsPolicy): boolean {
+    return !this.closed && publicDnsKey(this.dns()) === publicDnsKey(dns) && AppConstants.BASE_URL === PUBLIC_ORIGIN;
   }
 
-  private async fetch<T>(url: string, dns: string, consume: (source: image.ImageSource, size: image.Size,
-    response: http.HttpResponse) => Promise<T | undefined>): Promise<T | undefined> {
+  private async fetch<T>(url: string, dns: PublicDnsPolicy, consume: (source: image.ImageSource, size: image.Size,
+    response: http.HttpResponse | StrictHttpResponse) => Promise<T | undefined>): Promise<T | undefined> {
     if (this.active >= 3) {
       await new Promise<void>((resolve: () => void) => { this.waiters.push(resolve); });
       if (this.closed) return undefined;
@@ -129,19 +141,29 @@ export class PublicImageLoader {
       this.active++;
     }
     let request: http.HttpRequest | undefined = undefined;
+    let strict: StrictDohRequest | undefined = undefined;
     try {
-      if (!this.current(dns)) return undefined;
-      request = http.createHttp();
-      this.requests.add(request);
-      request.enableAutoCookie(false);
-      const options: http.HttpRequestOptions = {
-        method: http.RequestMethod.GET, header: { 'Accept': 'image/png,image/jpeg,image/webp,image/gif' },
-        expectDataType: http.HttpDataType.ARRAY_BUFFER, connectTimeout: 6000, readTimeout: 12000,
-        maxRedirects: 0, usingCache: false, maxLimit: DOWNLOAD_LIMIT
-      };
-      if (dns) options.dnsOverHttps = dns;
-      const response = await request.request(url, options);
-      if (!this.current(dns) || response.responseCode !== 200 || !(response.result instanceof ArrayBuffer) ||
+      if (dns === undefined || !this.current(dns)) return undefined;
+      const header: Record<string, string> = { 'Accept': 'image/png,image/jpeg,image/webp,image/gif' };
+      let response: http.HttpResponse | StrictHttpResponse | undefined;
+      if (dns !== '') {
+        strict = new StrictDohRequest();
+        this.strict.add(strict);
+        const endpoint = typeof dns === 'string' ? dns : dns.endpoint;
+        response = await strict.get(url, endpoint, this.resolver, header, DOWNLOAD_LIMIT,
+          (): boolean => this.current(dns), typeof dns === 'string');
+      }
+      if (!response && this.current(dns)) {
+        request = http.createHttp();
+        this.requests.add(request);
+        request.enableAutoCookie(false);
+        response = await request.request(url, {
+          method: http.RequestMethod.GET, header,
+          expectDataType: http.HttpDataType.ARRAY_BUFFER, connectTimeout: 6000, readTimeout: 12000,
+          maxRedirects: 0, usingCache: false, maxLimit: DOWNLOAD_LIMIT
+        });
+      }
+      if (!response || !this.current(dns) || response.responseCode !== 200 || !(response.result instanceof ArrayBuffer) ||
         !raster(response.result, headerValue(response.header, 'content-type').split(';')[0].trim().toLowerCase())) {
         return undefined;
       }
@@ -158,6 +180,7 @@ export class PublicImageLoader {
       return undefined;
     } finally {
       if (request && this.requests.delete(request)) request.destroy();
+      if (strict) this.strict.delete(strict);
       const resume = this.waiters.shift();
       if (resume) resume();
       else this.active--;

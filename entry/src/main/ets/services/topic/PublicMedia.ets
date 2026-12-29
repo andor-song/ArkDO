@@ -2,10 +2,6 @@ import { LINUX_DO_HOST } from '../../common/constants/AppConstants';
 
 export const PUBLIC_ORIGIN: string = `https://${LINUX_DO_HOST}`;
 
-export function validPublicDns(dns: string): boolean {
-  return dns === '' || /^https:\/\/[^/\s@?#]+(?:\/[^\s#]*)?$/.test(dns);
-}
-
 // 只接受站点实际使用的图片目录。不要从 lightbox 的 href、外链、附件或重定向推导下载地址。
 const UPLOAD: RegExp = /^https:\/\/linux\.do\/uploads\/default\/(?:optimized|original)\/(?:[\w-]+\/){1,6}[\w-]+\.(?:png|jpe?g|webp|gif)$/;
 const CDN: RegExp = /^https:\/\/(?:cdn|cdn3|linuxdo-uploads\.s3)\.ldstatic\.com\/(?:optimized|original)\/(?:[\w-]+\/){0,6}[\w-]+\.(?:png|jpe?g|webp|gif)$/;

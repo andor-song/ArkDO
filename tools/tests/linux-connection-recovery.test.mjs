@@ -59,6 +59,7 @@ function fixture({ holdRestore = false } = {}) {
   const component = (...args) => { if (typeof args.at(-1) === 'function') args.at(-1)(); return chain(); };
   const site = { get isLinuxDo() { return this.isConfigured && this.baseUrl === 'https://linux.do'; }, isConfigured: true, baseUrl: 'https://linux.do', epoch: 1, isCurrentEpoch: epoch => epoch === site.epoch };
   const context = vm.createContext({
+    NetworkErrorCode: { CHALLENGE_REQUIRED: 'challenge_required' },
     Log: { i() {}, w() {}, e() {} }, LOG_TAG: '', DIAG_TAG: '', CurrentSite: site, RootSheet: { CHALLENGE: 'verify' },
     EmojiCatalogService: { ensureLoaded() {} },
     LoginGate: { ensureLoggedIn() { routes.push({ name: 'login' }); } },
@@ -235,6 +236,12 @@ test('native guest gets network recovery only for network errors, and login on e
       s.routes.pop();
     }
   }
+  s.responses.push({ success: false, statusCode: 403, error: {
+    code: 'challenge_required', requiresChallenge: false, userReason: 'Linux.DO 要求 Cloudflare 访问验证'
+  } });
+  await s.home.refreshLatestTopics(); s.render();
+  assert.deepEqual(s.controls.map(c => c.label), ['重试']);
+  assert.equal(s.routes.length, 0);
   s.controls[0].click(); await settle(); assert.equal(s.home.topics[0]?.id, 42); assert.equal(s.hostReloads(), 0);
 });
 
