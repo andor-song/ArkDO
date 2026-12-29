@@ -202,6 +202,9 @@ export function parseInlines(html: string): RichInlineNode[] {
           alt,
           href: state.currentHref()
         };
+        if (state.code > 0) {
+          imageToken.code = true;
+        }
         if (state.currentSpoiler()) {
           imageToken.spoiler = true;
         }

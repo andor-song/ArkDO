@@ -3,6 +3,7 @@ import { htmlToPlainText } from '../content/HtmlContentUtils';
 import { parseInlines } from '../content/InlineHtmlParser';
 import { LinkRouter, LinkTargetKind } from '../content/LinkRouter';
 import { RichInlineNode, RichInlineType } from '../content/RichContentTypes';
+import { publicPhoto } from './PublicMedia';
 
 // 与主客户端共用词法解析，不把包含 src、href、附件等字段的原始节点交给访客页面。
 export interface PublicRun {
@@ -11,6 +12,35 @@ export interface PublicRun {
   italic?: boolean;
   code?: boolean;
   topicId?: number;
+  photo?: string;
+}
+
+export interface PublicBlock {
+  runs: PublicRun[];
+  photo?: string;
+  label?: string;
+}
+
+// 在图片处拆开 Text，保留相邻的 Span 样式。图片两侧已有布局间距，不再插入空行。
+export function publicBlocks(runs: PublicRun[], text: string): PublicBlock[] {
+  if (!runs.length) return [{ runs: [{ text: text || '此楼层没有可显示的文字。' }] }];
+  const blocks: PublicBlock[] = [];
+  let line: PublicRun[] = [];
+  const flush = (): void => {
+    while (line.length && !line[line.length - 1].text.trim()) line.pop();
+    if (line.length) blocks.push({ runs: line });
+    line = [];
+  };
+  for (const run of runs) {
+    if (run.photo) {
+      flush();
+      blocks.push({ runs: [], photo: run.photo, label: run.text });
+    } else if (line.length || run.text.trim()) {
+      line.push(run);
+    }
+  }
+  flush();
+  return blocks;
 }
 
 interface PublicText {
@@ -41,12 +71,23 @@ export function publicPostText(cooked: string, topicId: number): PublicText {
   }
   const runs: PublicRun[] = [];
   let styled: boolean = false;
+  // 非 span 的剧透容器在行内解析器中没有栈；保守地不取这类楼层的媒体。
+  let pictures: number = /<[^>]*\b(?:spoiler|spoiled)\b/i.test(cooked) ? 0 : 8;
   for (const node of nodes) {
     if (node.spoiler) {
       runs.push({ text: '［剧透］' });
       continue;
     }
     const text = node.type === RichInlineType.IMAGE ? (node.alt || '［图片］') : node.text;
+    if (pictures > 0 && node.type === RichInlineType.IMAGE && !node.code) {
+      const photo = publicPhoto(node.src);
+      if (photo) {
+        pictures--;
+        styled = true;
+        runs.push({ text, photo });
+        continue;
+      }
+    }
     const id = linkedTopic(node, topicId);
     const code: boolean = node.type === RichInlineType.CODE || node.type === RichInlineType.MATH;
     runs.push({ text, bold: node.bold, italic: node.italic, code, topicId: id });

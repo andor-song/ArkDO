@@ -1,0 +1,157 @@
+import { image } from '@kit.ImageKit';
+import { http } from '@kit.NetworkKit';
+import { AppConstants } from '../../common/constants/AppConstants';
+import { headerValue, mayRetain } from './PublicPageValidator';
+import { isPublicAvatar, publicPhoto, PUBLIC_ORIGIN, validPublicDns } from './PublicMedia';
+
+const DOWNLOAD_LIMIT: number = 4 * 1024 * 1024;
+const CACHE_LIMIT: number = 8 * 1024 * 1024;
+
+interface CachedPicture {
+  pixels: image.PixelMap;
+  bytes: number;
+  expiry: number;
+  stored: number;
+}
+
+function lifetime(headers: Object): number {
+  if (!mayRetain(headers)) return 0;
+  const control = headerValue(headers, 'cache-control');
+  const age = headerValue(headers, 'age') || '0';
+  const match = control.match(/(?:^|,)\s*max-age\s*=\s*(\d+)\s*(?:,|$)/i);
+  if (!match || /\bno-cache\b/i.test(control) || !/^\d+$/.test(age) ||
+    (control.match(/\bmax-age\b/gi)?.length !== 1)) return 0;
+  return Math.min(300, Number(match[1]) - Number(age)) * 1000;
+}
+
+// ImageKit 会自动识别格式。先核对响应类型与文件头，不能让伪装的 SVG 或网页进入通用解码器。
+function raster(data: ArrayBuffer, type: string): boolean {
+  if (data.byteLength < 12 || data.byteLength > DOWNLOAD_LIMIT) return false;
+  const head = new Uint8Array(data, 0, 12);
+  const magic = String.fromCharCode(head[0], head[1], head[2], head[3], head[4], head[5], head[6], head[7]);
+  switch (type) {
+    case 'image/png': return magic === '\x89PNG\r\n\x1a\n';
+    case 'image/jpeg': return magic.startsWith('\xff\xd8\xff');
+    case 'image/gif': return magic.startsWith('GIF89a') || magic.startsWith('GIF87a');
+    case 'image/webp': return magic.startsWith('RIFF') && String.fromCharCode(head[8], head[9], head[10], head[11]) === 'WEBP';
+    default: return false;
+  }
+}
+
+// 只在当前详情页共享，无磁盘缓存、无登录桥。离开页面后已失效的下载和解码不能回填。
+export class PublicImageLoader {
+  private dns: () => string | undefined;
+  private closed: boolean = false;
+  private cache = new Map<string, CachedPicture>();
+  private bytes: number = 0;
+  private pending = new Map<string, Promise<image.PixelMap | undefined>>();
+  private requests = new Set<http.HttpRequest>();
+  private active: number = 0;
+  private waiters: Array<() => void> = [];
+
+  constructor(dns: () => string | undefined) {
+    this.dns = dns;
+  }
+
+  dispose(): void {
+    this.closed = true;
+    this.requests.forEach((request: http.HttpRequest) => request.destroy());
+    this.requests.clear();
+    this.waiters.splice(0).forEach((resume: () => void) => resume());
+    this.cache.clear();
+    this.bytes = 0;
+  }
+
+  async load(url: string): Promise<image.PixelMap | undefined> {
+    const avatar = isPublicAvatar(url);
+    if (this.closed || (!avatar && !publicPhoto(url)) || AppConstants.BASE_URL !== PUBLIC_ORIGIN) return undefined;
+    const dns = this.dns();
+    if (dns === undefined || !validPublicDns(dns)) return undefined;
+    const key = `${dns}\n${url}`;
+    const cached = this.cache.get(key);
+    if (cached) {
+      const now = Date.now();
+      if (now >= cached.stored && now < cached.expiry) return cached.pixels;
+      this.evict(key);
+    }
+    const pending = this.pending.get(key);
+    if (pending) return pending;
+    if (this.waiters.length >= 24) return undefined;
+    const task = this.fetch(key, url, dns, avatar ? 96 : 1024);
+    this.pending.set(key, task);
+    try {
+      return await task;
+    } finally {
+      this.pending.delete(key);
+    }
+  }
+
+  private current(dns: string): boolean {
+    return !this.closed && this.dns() === dns && AppConstants.BASE_URL === PUBLIC_ORIGIN;
+  }
+
+  private async fetch(key: string, url: string, dns: string, side: number): Promise<image.PixelMap | undefined> {
+    if (this.active >= 3) {
+      await new Promise<void>((resolve: () => void) => { this.waiters.push(resolve); });
+      if (this.closed) return undefined;
+    } else {
+      this.active++;
+    }
+    let request: http.HttpRequest | undefined = undefined;
+    try {
+      if (!this.current(dns)) return undefined;
+      request = http.createHttp();
+      this.requests.add(request);
+      request.enableAutoCookie(false);
+      const options: http.HttpRequestOptions = {
+        method: http.RequestMethod.GET, header: { 'Accept': 'image/png,image/jpeg,image/webp,image/gif' },
+        expectDataType: http.HttpDataType.ARRAY_BUFFER, connectTimeout: 6000, readTimeout: 12000,
+        maxRedirects: 0, usingCache: false, maxLimit: DOWNLOAD_LIMIT
+      };
+      if (dns) options.dnsOverHttps = dns;
+      const response = await request.request(url, options);
+      if (!this.current(dns) || response.responseCode !== 200 || !(response.result instanceof ArrayBuffer) ||
+        !raster(response.result, headerValue(response.header, 'content-type').split(';')[0].trim().toLowerCase())) {
+        return undefined;
+      }
+      const stored = Date.now();
+      const expiry = stored + lifetime(response.header);
+      const source = image.createImageSource(response.result);
+      try {
+        const size = (await source.getImageInfo()).size;
+        if (!this.current(dns) || size.width < 1 || size.height < 1 || Math.max(size.width, size.height) > 8192 ||
+          size.width * size.height > 16000000) return undefined;
+        const scale = Math.min(1, side / Math.max(size.width, size.height));
+        const pixels = await source.createPixelMap({ desiredSize: {
+          width: Math.max(1, Math.round(size.width * scale)), height: Math.max(1, Math.round(size.height * scale))
+        } });
+        if (!this.current(dns)) return undefined;
+        const bytes = pixels.getPixelBytesNumber();
+        if (bytes <= 0 || bytes > CACHE_LIMIT) return undefined;
+        if (expiry > Date.now()) {
+          this.cache.set(key, { pixels, bytes, stored, expiry });
+          this.bytes += bytes;
+          while (this.cache.size > 40 || this.bytes > CACHE_LIMIT) {
+            this.evict(this.cache.keys().next().value);
+          }
+        }
+        return pixels;
+      } finally {
+        await source.release();
+      }
+    } catch (_) {
+      return undefined;
+    } finally {
+      if (request && this.requests.delete(request)) request.destroy();
+      const resume = this.waiters.shift();
+      if (resume) resume();
+      else this.active--;
+    }
+  }
+
+  private evict(key: string): void {
+    // 可能还有其他可见的 Image 正在绘制相同的 PixelMap，只移除引用。
+    this.bytes -= this.cache.get(key)?.bytes ?? 0;
+    this.cache.delete(key);
+  }
+}

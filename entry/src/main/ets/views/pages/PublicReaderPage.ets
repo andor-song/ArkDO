@@ -15,7 +15,9 @@ import {
   TOPIC_LIST_LINE_HEIGHT_RATIO_KEY, TOPIC_LIST_ROW_PADDING_KEY, TOPIC_LIST_TITLE_FONT_SIZE_KEY,
   TOPIC_LIST_TITLE_FONT_WEIGHT_KEY, unreadBadgeFontSize
 } from '../../common/theme/TopicListStylePrefs';
-import { PublicRun } from '../../services/topic/PublicPostText';
+import { PublicBlock, publicBlocks, PublicRun } from '../../services/topic/PublicPostText';
+import { PublicPicture } from '../components/PublicPicture';
+import { PublicImageLoader } from '../../services/topic/PublicImageLoader';
 import { DohProfiles } from '../../services/network/DohProfiles';
 import { NetworkResult } from '../../services/network/NetworkTypes';
 import {
@@ -46,6 +48,7 @@ export struct PublicReaderPage {
   @State private message: string = '';
   private scroller: Scroller = new Scroller();
   private reader?: PublicTopicReader;
+  private pictures?: PublicImageLoader;
   private revision: number = 0;
   private nextPage: number = 0;
   private remaining: number[] = [];
@@ -54,13 +57,17 @@ export struct PublicReaderPage {
 
   aboutToAppear(): void {
     const context = this.getUIContext().getHostContext();
-    this.reader = new PublicTopicReader(() => context ? DohProfiles.publicReadDns(context) : undefined);
+    const dns = (): string | undefined => context ? DohProfiles.publicReadDns(context) : undefined;
+    this.reader = new PublicTopicReader(dns);
+    if (this.topicId) this.pictures = new PublicImageLoader(dns);
     this.load(true);
   }
 
   aboutToDisappear(): void {
     this.epoch++;
     this.reader?.cancel();
+    this.pictures?.dispose();
+    this.pictures = undefined;
     this.reader = undefined;
     this.loading = false;
   }
@@ -201,20 +208,23 @@ export struct PublicReaderPage {
         ForEach(this.posts, (post: PublicPost) => {
           ListItem() {
             Column({ space: 10 }) {
-              Row() {
+              Row({ space: 8 }) {
+                PublicPicture({ loader: this.pictures, url: post.avatar || '', label: post.username, avatar: true })
                 Text(post.username || '匿名').fontSize(14).fontColor(this.accent.color).layoutWeight(1)
                 Text(`#${post.floor}`).fontSize(13).fontColor($r('app.color.text_secondary'))
               }.width('100%')
-              Text() {
-                if (post.runs.length > 0) {
-                  ForEach(post.runs, (run: PublicRun) => {
-                    this.InlineRun(run)
-                  }, (_run: PublicRun, index: number) => `${index}`)
+              ForEach(publicBlocks(post.runs, post.text), (block: PublicBlock) => {
+                if (block.photo) {
+                  PublicPicture({ loader: this.pictures, url: block.photo, label: block.label || '图片' })
                 } else {
-                  Span(post.text || '此楼层没有可显示的文字。')
+                  Text() {
+                    ForEach(block.runs, (run: PublicRun) => {
+                      this.InlineRun(run)
+                    }, (_run: PublicRun, index: number) => `${index}`)
+                  }.fontSize(this.fontSize).lineHeight(readingBodyLineHeight(this.fontSize, this.lineRatio))
+                  .fontColor($r('app.color.text_primary')).copyOption(CopyOptions.InApp).width('100%')
                 }
-              }.fontSize(this.fontSize).lineHeight(readingBodyLineHeight(this.fontSize, this.lineRatio))
-              .fontColor($r('app.color.text_primary')).copyOption(CopyOptions.InApp).width('100%')
+              }, (_block: PublicBlock, index: number) => `${index}`)
             }.width('100%').padding(CARD_PADDING)
           }.borderRadius(CARD_RADIUS).backgroundColor($r('app.color.surface_card'))
         }, (post: PublicPost) => `post:${this.revision}:${post.id}`)

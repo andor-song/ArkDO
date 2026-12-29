@@ -16,7 +16,7 @@ function fixture() {
   const f = uiFixture({ http, LINUX_DO_HOST: 'linux.do', AppConstants: { BASE_URL: 'https://linux.do' } });
   for (const path of ['network/NetworkTypes', 'network/NetworkResults', 'content/HtmlContentUtils',
     'content/html/HtmlLexer', 'content/html/HtmlAttrs', 'content/RichContentTypes', 'content/InlineHtmlParser',
-    'credit/RedEnvelopeLink', 'content/LinkRouter', 'topic/PublicPostText', 'topic/PublicPageValidator', 'topic/PublicTopicReader']) {
+    'credit/RedEnvelopeLink', 'content/LinkRouter', 'topic/PublicMedia', 'topic/PublicPostText', 'topic/PublicPageValidator', 'topic/PublicTopicReader']) {
     f.load(`services/${path}`);
   }
   const Reader = f.run('PublicTopicReader');
@@ -308,5 +308,32 @@ test('guest reading never turns code or spoilers into clickable destinations and
     respond({ post_stream: { posts: [{ ...post, cooked }] } });
     const row = (await reader.replies(42, [88])).data[0];
     assert.ok(row.text.length); assert.ok(row.runs.length <= 160); assert.ok(!row.runs.some(r => r.topicId));
+  }
+});
+
+test('native detail preserves the order of paragraphs and approved pictures, never lightbox links', async () => {
+  const { f, reader, respond, requests } = fixture();
+  const cooked = '<p><strong>上</strong></p><div class="lightbox-wrapper"><a href="https://example.org/secret">' +
+    '<img src="/uploads/default/optimized/1X/p.png" alt="插图"></a></div><p>下</p>' +
+    '<img src="//cdn3.ldstatic.com/original/4X/6/2/7/photo.webp">';
+  respond({ ...topic, post_stream: { posts: [{ ...post, cooked, avatar_template: '/user_avatar/linux.do/alice/{size}/1_2.png' }] } });
+  const row = (await reader.detail(42)).data.posts[0];
+  assert.equal(row.avatar, 'https://linux.do/user_avatar/linux.do/alice/96/1_2.png');
+  const blocks = f.run('publicBlocks')(row.runs, row.text);
+  assert.deepEqual(Array.from(blocks, b => b.photo || b.runs.map(r => r.text).join('')),
+    ['上', 'https://linux.do/uploads/default/optimized/1X/p.png', '下', 'https://cdn3.ldstatic.com/original/4X/6/2/7/photo.webp']);
+  assert.ok(blocks[0].runs[0].bold); assert.equal(blocks[1].label, '插图');
+  assert.doesNotMatch(JSON.stringify(row), /secret|example.org/); assert.equal(requests.length, 1);
+});
+
+test('guest media ignores code, spoilers, external images and attachment targets, limits photos per post', async () => {
+  const { reader, respond } = fixture();
+  const img = '<img src="/uploads/default/original/1X/p.png" alt="图">';
+  for (const cooked of [`<code>${img}</code>`, `<span class="spoiler">${img}</span>`, `<div class="spoiled">${img}</div>`,
+    `<img class="spoiler" src="/uploads/default/original/1X/a.png">`, '<img src="https://example.org/original/1X/a.png">',
+    '<a href="/uploads/default/original/1X/p.png">下载</a>', `<details>${img}</details>`, img.repeat(12)]) {
+    respond({post_stream: {posts: [{ ...post, cooked, avatar_template: 'https://other.test/u/{size}.png' }]}});
+    const row = (await reader.replies(42, [88])).data[0];
+    assert.equal(row.avatar, undefined); assert.equal(row.runs.filter(r => r.photo).length, cooked === img.repeat(12) ? 8 : 0);
   }
 });

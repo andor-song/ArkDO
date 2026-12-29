@@ -1,6 +1,7 @@
 import { BusinessError } from '@kit.BasicServicesKit';
 import { http } from '@kit.NetworkKit';
-import { AppConstants, LINUX_DO_HOST } from '../../common/constants/AppConstants';
+import { AppConstants } from '../../common/constants/AppConstants';
+import { PUBLIC_ORIGIN, publicAvatar, validPublicDns } from './PublicMedia';
 import { decodeHtmlEntities, htmlToPlainText } from '../content/HtmlContentUtils';
 import { ChallengeState, NetworkErrorCode, NetworkFailureKind, NetworkResult } from '../network/NetworkTypes';
 import { publicPostText, PublicRun } from './PublicPostText';
@@ -27,6 +28,7 @@ export interface PublicPost {
   id: number;
   floor: number;
   username: string;
+  avatar?: string;
   text: string;
   runs: PublicRun[];
 }
@@ -40,7 +42,6 @@ export interface PublicDetail {
 export const PUBLIC_QUERY_LIMIT: number = 120;
 const MAX_SEARCH_PAGE: number = 10;
 export const PUBLIC_POST_BATCH: number = 20;
-const ORIGIN: string = `https://${LINUX_DO_HOST}`;
 
 function validId(id: number | undefined): boolean {
   return id !== undefined && Number.isSafeInteger(id) && id > 0;
@@ -134,7 +135,7 @@ function searchTopics(data: DiscourseSearchResponse, page: number): PublicList |
     data.grouped_search_result?.more_full_page_results === true };
 }
 
-// 访客模型只保留阅读所需字段。只保留文字和站内话题 ID，不加载远程图片、嵌入页或有登录态的资源。
+// 仅映射阅读字段和已校验的图片地址。解析响应不会触发取图。
 function mapPosts(topicId: number, source?: DiscoursePost[], requested?: number[]): PublicPost[] | undefined {
   if (!Array.isArray(source)) {
     return undefined;
@@ -152,7 +153,7 @@ function mapPosts(topicId: number, source?: DiscoursePost[], requested?: number[
       seen.add(id);
       const body = publicPostText(item.cooked, topicId);
       posts.push({ id, floor, username: typeof item.username === 'string' ? item.username : '',
-        text: body.text, runs: body.runs });
+        avatar: publicAvatar(item.avatar_template), text: body.text, runs: body.runs });
     }
   }
   return posts.sort((a: PublicPost, b: PublicPost): number => a.floor - b.floor);
@@ -252,10 +253,10 @@ export class PublicTopicReader {
   private async read<T>(path: string, parse: (raw: string) => T | undefined,
     validator?: PublicPageValidator<T>): Promise<NetworkResult<T>> {
     const dns: string | undefined = this.dns();
-    if (dns === undefined || (dns !== '' && !/^https:\/\/[^/\s@?#]+(?:\/[^\s#]*)?$/.test(dns))) {
+    if (dns === undefined || !validPublicDns(dns)) {
       return stopped<T>('当前 DNS 配置不支持公开阅读。为避免降级，未发起请求。');
     }
-    if (AppConstants.BASE_URL !== ORIGIN || this.active) {
+    if (AppConstants.BASE_URL !== PUBLIC_ORIGIN || this.active) {
       return stopped<T>('公开阅读暂不可用。');
     }
     let request: http.HttpRequest | undefined = undefined;
@@ -276,8 +277,8 @@ export class PublicTopicReader {
       if (dns.length > 0) {
         options.dnsOverHttps = dns;
       }
-      const response: http.HttpResponse = await request.request(`${ORIGIN}${path}`, options);
-      if (this.active !== request || AppConstants.BASE_URL !== ORIGIN || this.dns() !== dns) {
+      const response: http.HttpResponse = await request.request(`${PUBLIC_ORIGIN}${path}`, options);
+      if (this.active !== request || AppConstants.BASE_URL !== PUBLIC_ORIGIN || this.dns() !== dns) {
         return stopped<T>('连接配置已变更，请重新加载。');
       }
       if (response.responseCode === 304 && previous && validator && validator.confirm(previous, response.header)) {

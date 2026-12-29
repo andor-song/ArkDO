@@ -21,7 +21,7 @@ export function headerValue(headers: Object, name: string): string {
   return '';
 }
 
-function mayRetain(headers: Object): boolean {
+export function mayRetain(headers: Object): boolean {
   const values = headers as Record<string, string>;
   let hasEtag: boolean = false;
   for (const key of Object.keys(values)) {
