@@ -4,7 +4,7 @@ import { AppConstants } from '../../common/constants/AppConstants';
 import { APP_IS_WIDE_STORAGE_KEY, APP_SPLIT_NAV_BAR_WIDTH_STORAGE_KEY, BreakpointManager,
   SPLIT_NAV_BAR_MAX_WIDTH } from '../../common/utils/BreakpointManager';
 import { ActivityRouteParam, AppRouteName, BadgesRouteParam, BookmarksRouteParam, buildActivityRouteParam, buildBadgesRouteParam, buildBookmarksRouteParam, buildDraftsRouteParam, buildDohSettingsRouteParam, buildMuteSettingsRouteParam, isMuteSettingsRouteParam, MuteSettingsRouteParam, buildFollowingFeedRouteParam, isFollowingFeedRouteParam, FollowingFeedRouteParam, buildStorageSettingsRouteParam, buildPmComposeRouteParam, isPmComposeRouteParam, PmComposeRouteParam, buildPushSettingsRouteParam, buildNetworkSettingsRouteParam, buildDiagnosticsSettingsRouteParam, buildReadingFontSizeSettingsRouteParam,
-  buildTopicListStyleSettingsRouteParam, buildLevelProgressRouteParam, buildCategoriesRouteParam, buildNotificationsRouteParam, buildProfileEditRouteParam, buildProfileRouteParam, buildReadTopicsRouteParam, buildSettingsRouteParam, buildSolvedRouteParam, buildTopicDetailRouteParam, buildTopicDetailDraftRouteParam, buildTopicDetailEditDraftRouteParam, buildUserHistoryRouteParam, buildUserProfileRouteParam, buildWebRouteParam, isActivityRouteParam, isBadgesRouteParam, isBookmarksRouteParam, isDraftsRouteParam, DraftsRouteParam, isProfileEditRouteParam, isSolvedRouteParam, isTopicDetailRouteParam, isUserHistoryRouteParam, isUserProfileRouteParam, isWebRouteParam, CategoriesRouteParam, LevelProgressRouteParam, NotificationsRouteParam, ProfileEditRouteParam, ProfileRouteParam, SolvedRouteParam, TopicDetailRouteParam, UserHistoryRouteParam, UserProfileRouteParam, WebRouteParam, FollowListRouteParam, buildFollowListRouteParam, isFollowListRouteParam, ChatRouteParam, buildChatRouteParam, isChatRouteParam } from '../../navigation/AppRoutes';
+  buildTopicListStyleSettingsRouteParam, buildLevelProgressRouteParam, buildCategoriesRouteParam, buildNotificationsRouteParam, buildProfileEditRouteParam, buildProfileRouteParam, buildReadTopicsRouteParam, buildSettingsRouteParam, buildSolvedRouteParam, buildTopicDetailRouteParam, buildTopicDetailDraftRouteParam, buildTopicDetailEditDraftRouteParam, buildUserHistoryRouteParam, buildUserProfileRouteParam, isActivityRouteParam, isBadgesRouteParam, isBookmarksRouteParam, isDraftsRouteParam, DraftsRouteParam, isProfileEditRouteParam, isSolvedRouteParam, isTopicDetailRouteParam, isUserHistoryRouteParam, isUserProfileRouteParam, CategoriesRouteParam, LevelProgressRouteParam, NotificationsRouteParam, ProfileEditRouteParam, ProfileRouteParam, SolvedRouteParam, TopicDetailRouteParam, UserHistoryRouteParam, UserProfileRouteParam, FollowListRouteParam, buildFollowListRouteParam, isFollowListRouteParam, ChatRouteParam, buildChatRouteParam, isChatRouteParam } from '../../navigation/AppRoutes';
 import { LinkRouter, LinkTarget, LinkTargetKind } from '../../services/content/LinkRouter';
 import { DownloadService } from '../../services/content/DownloadService';
 import { DownloadEventBus, DownloadResult } from '../../services/content/DownloadEventBus';
@@ -104,7 +104,7 @@ import { bumpTick, COMPOSER_OVERLAY_BACK_TICK_KEY, COMPOSER_OVERLAY_VISIBLE_KEY,
   QUICK_ACTION_KEY, SEARCH_OVERLAY_BACK_TICK_KEY, SEARCH_OVERLAY_VISIBLE_KEY, SETTINGS_DOH_TICK,
   CATEGORIES_HOST_TICK, CATEGORIES_SCROLL_TOP_TICK_KEY, CATEGORY_SHEET_VISIBLE_KEY, MESSAGE_CENTER_HOST_TICK } from '../../common/constants/StorageKeys';
 import { DraftEventBus } from '../../services/draft/DraftEventBus';
-import { WebViewPage } from './WebViewPage';
+import { systemWebAddress } from '../../services/content/SystemLink';
 import { showToast as promptToast } from '../../common/utils/Toast';
 import { PushCoordinator } from '../../services/push/PushCoordinator';
 import { SCRIM } from '../../common/theme/Palette';
@@ -517,7 +517,7 @@ export struct RootTabPage {
       }
       this.RootNavigation()
 
-      // 搜索 Flow:根级覆盖层负责首页 -> 搜索的一镜到底;内部 Navigation 负责搜索结果 -> 详情 -> Web。
+      // 搜索结果和详情共用搜索自己的栈，系统链接返回时保持原栈。
       if (this.searchFlowMounted) {
         SearchFlow({
           bridge: this.bridge,
@@ -539,6 +539,9 @@ export struct RootTabPage {
           },
           onOpenLink: (url: string) => {
             this.handleOpenLink(url);
+          },
+          onOpenExternalLink: (url: string) => {
+            this.openWebPage(url);
           },
           onOpenUser: (user: User) => {
             this.openUserProfileFor(user);
@@ -831,16 +834,6 @@ export struct RootTabPage {
       // NavDestination 自身会铺满含状态栏区域，必须与详情页根背景使用同一专用资源；
       // 否则页面转场期间会短暂露出默认 page_bg，浅色下形成白色闪边。
       .backgroundColor($r('app.color.topic_detail_page_bg'))
-    } else if (name === AppRouteName.WEB && isWebRouteParam(param)) {
-      NavDestination() {
-        WebViewPage({
-          url: (param as WebRouteParam).url,
-          pageTitle: (param as WebRouteParam).title ?? '',
-          onBack: () => { this.popNavigation(); }
-        })
-      }
-      .hideTitleBar(true)
-      .backgroundColor($r('app.color.page_bg'))
     } else if (name === AppRouteName.CATEGORIES) {
       NavDestination() {
         CategoriesPage({
@@ -921,8 +914,8 @@ export struct RootTabPage {
           onLoginClick: () => {
             this.openLoginPage();
           },
-          onOpenWeb: (url: string, title?: string) => {
-            this.openWebPage(url, title);
+          onOpenWeb: (url: string) => {
+            this.openWebPage(url);
           },
           onOpenTopic: (topicId: number, title: string, postNumber?: number) => {
             this.openTopicDetailById(topicId, undefined, title, postNumber, postNumber !== undefined);
@@ -989,8 +982,8 @@ export struct RootTabPage {
           onBack: () => {
             this.popNavigation();
           },
-          onOpenWeb: (url: string, title?: string) => {
-            this.openWebPage(url, title);
+          onOpenWeb: (url: string) => {
+            this.openWebPage(url);
           }
         })
       }
@@ -1307,8 +1300,8 @@ export struct RootTabPage {
             this.navPathStack.pushPath(new NavPathInfo(AppRouteName.TOPIC_DETAIL,
               buildTopicDetailEditDraftRouteParam(topicId, title, draftReply, draftKey, sequence, postId, originalText)));
           },
-          onOpenWeb: (url: string, title: string) => {
-            this.openWebPage(url, title);
+          onOpenWeb: (url: string) => {
+            this.openWebPage(url);
           }
         })
       }
@@ -1382,8 +1375,8 @@ export struct RootTabPage {
           onOpenUser: (username: string, displayName: string, avatarTemplate: string, userId: number) => {
             this.openUserProfile(username, displayName, avatarTemplate, userId);
           },
-          onOpenWeb: (url: string, title?: string) => {
-            this.openWebPage(url, title);
+          onOpenWeb: (url: string) => {
+            this.openWebPage(url);
           },
           // 简介/网站里的链接:可能是站内帖子、他人主页,也可能是外站,交给统一路由判断。
           onOpenLink: (url: string) => {
@@ -1499,7 +1492,7 @@ export struct RootTabPage {
       RedEnvelopePage({
         envelopeId: (param as RedEnvelopeRouteParam).id,
         onBack: () => { this.popNavigation(); },
-        onOpenWeb: (url: string) => { this.openWebPage(url, 'LDC 红包'); }
+        onOpenWeb: (url: string) => { this.openWebPage(url); }
       })
     } else if (name === AppRouteName.CREDIT_HISTORY) {
       CreditHistoryPage({
@@ -1814,7 +1807,15 @@ export struct RootTabPage {
       this.openUserProfile(target.username, '', '', 0);
       return;
     }
-    this.openWebPage(target.url, route.title);
+    // An incoming Want or notification must not automatically launch another app.
+    const address = systemWebAddress(target.url);
+    if (!address) return;
+    this.getUIContext().showAlertDialog({
+      title: '打开 Linux.DO 页面？',
+      message: '此页面可通过系统浏览器查看。',
+      primaryButton: { value: '取消', action: () => {} },
+      secondaryButton: { value: '打开', action: () => this.openWebPage(address) }
+    });
   }
 
   // 点推送即视为看过这条通知:反查该帖对应通知并标记已读,同时把铃铛未读数乐观减 1。
@@ -1866,13 +1867,14 @@ export struct RootTabPage {
     promptToast(this.getUIContext(), message);
   }
 
-  private openWebPage(url: string, title?: string): void {
-    if (!url || url.length === 0) {
-      return;
+  private async openWebPage(url: string): Promise<void> {
+    const address = systemWebAddress(url);
+    if (!address) return;
+    try {
+      await (this.hostContext() as common.UIAbilityContext).openLink(address, { appLinkingOnly: false });
+    } catch (_) {
+      this.showToast('无法打开链接，请检查系统浏览器');
     }
-    if (this.nativeGuest) DohManager.ensureWebEngine(this.hostContext());
-    Log.i(`${LOG_TAG} open web page host=${url.replace(/^https?:\/\/([^\/?#]+).*$/i, '$1')}`);
-    this.navPathStack.pushPath(new NavPathInfo(AppRouteName.WEB, buildWebRouteParam(url, title)));
   }
 
   // 打开原生聊天页(直聊频道)。channelId 为 /chat/api/me/channels 的直聊频道 id。

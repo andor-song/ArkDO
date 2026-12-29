@@ -2,7 +2,7 @@ import { AppConstants } from '../../common/constants/AppConstants';
 import { RedEnvelopeLink } from '../credit/RedEnvelopeLink';
 
 export enum LinkTargetKind {
-  // 站内帖子链接:提取 topicId 后跳原生详情页,不进通用 WebView。
+  // 站内帖子链接:提取 topicId 后跳原生详情页,不由系统处理。
   TOPIC = 'topic',
   // 站内附件下载链接(/uploads/):触发原生下载,不进 WebView(否则空白页)。
   DOWNLOAD = 'download',
@@ -10,7 +10,7 @@ export enum LinkTargetKind {
   USER = 'user',
   USER_SECTION = 'user_section',
   RED_ENVELOPE = 'red_envelope',
-  // 其他一切链接(外站、站内非帖子页):进通用 WebView。
+  // 其他一切链接(外站、站内非帖子页):由系统处理。
   WEB = 'web'
 }
 
@@ -24,14 +24,14 @@ export interface LinkTarget {
   redEnvelopeId?: string;
 }
 
-// /u/ 下并非用户主页的保留段(注册激活、改密、邮箱确认等),这些仍走 WebView。
+// /u/ 下并非用户主页的保留段(注册激活、改密、邮箱确认等),这些保留原链接。
 const USER_PATH_RESERVED: string[] = [
   'account-created', 'activate-account', 'password-reset', 'confirm-email-token',
   'authorize-email', 'admin-login', 'email-login', 'second-factor',
   'confirm-old-email', 'confirm-new-email'
 ];
 
-// 点击链接前的统一路由判断:识别站内帖子链接,让详情页走原生跳转;其余交给通用 WebView。
+// 点击链接前的统一路由判断:识别站内帖子链接,让详情页走原生跳转;其余交给系统。
 export class LinkRouter {
   // 站内帖子 URL:https://linux.do/t/<slug 可选>/<topicId>[/<postNumber>]
   // slug 段可有可无(旧链接可能是 /t/12345);topicId 必为数字,postNumber 可选。
@@ -41,9 +41,7 @@ export class LinkRouter {
       return { kind: LinkTargetKind.WEB, url };
     }
     // scheme 白名单（第二道防线）：只放行 http(s)、协议相对、站点相对路径。
-    // javascript:/data:/file:/vbscript: 等一律置空 url —— 上层 handleOpenLink 见空串直接
-    // 返回（RootTabPage.openWebPage 有 `if (!url || url.length === 0) return`），
-    // 后续 WebViewPage 也拿不到可执行的 src。
+    // 不受支持的地址清空，避免交给原生页面或外部应用。
     if (!LinkRouter.isSafeWebScheme(url) || /[\\\u0000-\u001f\u007f]/.test(url) || url.startsWith('///')) {
       return { kind: LinkTargetKind.WEB, url: '' };
     }
@@ -131,7 +129,7 @@ export class LinkRouter {
     }
   }
 
-  // 只放行可安全交给 WebView 的 scheme：http(s)、协议相对 //、站点相对 /。
+  // 只放行可交给系统的 scheme：http(s)、协议相对 //、站点相对 /。
   // 注意不把 upload:// 放进来 —— 那是 App 内部资源协议，不该作为用户可点链接路由。
   private static isSafeWebScheme(url: string): boolean {
     const lower: string = url.toLowerCase();

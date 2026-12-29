@@ -5,6 +5,8 @@ import { readEts, method, lower, uiFixture } from './helpers/arkui-vm.mjs';
 function rootFixture() {
   const f = uiFixture({ TAB_CATEGORY: 0, SiteCapabilities: { ecosystemSites: true },
     AppConstants: { HOST: 'linux.do', BASE_URL: 'https://linux.do' }, LOG_TAG: '[Test]', Log: { i() {} } });
+  f.context.url = { URL: { parseURL: address => new URL(address) } };
+  f.load('services/content/SystemLink');
   f.load('services/site/SiteUrl'); f.load('navigation/AppRoutes');
   f.load('services/credit/RedEnvelopeLink'); f.load('services/content/LinkRouter');
   const pushSource = readEts('services/push/PushNotificationNavigation').replace(/^import .*$/gm, '').replace(/^export /gm, '');
@@ -14,17 +16,19 @@ function rootFixture() {
     ${['redirectPushRouteToItsForum', 'handlePushNotificationRoute', 'openWebPage'].map(x => method(source, x)).join('\n')}
   }; Root`);
   for (const name of ['CategoriesPage', 'SettingsPage', 'ForumsPage', 'SitesPage', 'NexusSitePage', 'WebViewPage']) f.context[name] = f.component(name);
-  const routes = [], cleared = [], switches = [];
+  const routes = [], cleared = [], switches = [], external = [], notices = [], dialogs = [];
   f.context.NavPathInfo = class { constructor(name, param) { Object.assign(this, { name, param }); } };
   f.context.PushNotificationNavigationEventBus = { clearPending: id => cleared.push(id) };
   f.context.ForumPrefs = { getForums: () => [{ id: 'old', baseUrl: 'https://meta.discourse.org' }] };
   f.context.CurrentSite = { switchTo: (...args) => switches.push(args) };
   f.context.NexusSitePolicy = { useNative: () => true };
   const opened = [], markedRead = [], users = [];
-  const page = Object.assign(new Page(), { navPathStack: { pushPath: x => routes.push(x) }, hostContext: () => ({}),
-    popNavigation() {}, showToast() {}, selectTopicFromMaster: (...args) => opened.push(args),
+  const context = { openLink: async (url, options) => external.push([url, options.appLinkingOnly]) };
+  const page = Object.assign(new Page(), { navPathStack: { pushPath: x => routes.push(x) }, hostContext: () => context,
+    getUIContext: () => ({ showAlertDialog: dialog => dialogs.push(dialog) }),
+    popNavigation() {}, showToast: text => notices.push(text), selectTopicFromMaster: (...args) => opened.push(args),
     markPushNotificationRead: (...args) => markedRead.push(args), openUserProfile: (...args) => users.push(args) });
-  return { ...f, page, routes, opened, cleared, switches, markedRead, users,
+  return { ...f, page, routes, opened, cleared, switches, markedRead, users, ability: context, external, notices, dialogs,
     parsePush: f.context.parsePushNotificationRouteFromParameters, parseUri: f.context.parseArkDoUriToRoute,
     parseDiscourse: f.context.extractRouteFromDiscoursePayload, buildClick: f.context.buildPushClickData };
 }
@@ -79,14 +83,31 @@ test('saved forum and site routes are not mounted by the release navigation buil
   const settings = f.nodes.find(n => n.name === 'SettingsPage'); assert.ok(settings);
   assert.equal(settings.args[0].onOpenForums, undefined); assert.equal(settings.args[0].onOpenSites, undefined);
 });
-test('ordinary web links stay available and a legacy native site flag never mounts its reader', () => {
+test('ordinary web links leave the current route intact when handed to the system', () => {
   const f = rootFixture();
   f.page.openWebPage('https://example.test/article', '文章');
-  const route = f.routes[0];
-  assert.deepEqual(Object.keys(route.param).sort(), ['title', 'url']);
-  f.page.NavDestinationBuilder(route.name, { ...route.param, siteId: 'old', native: true });
-  assert.ok(f.nodes.some(n => n.name === 'WebViewPage' && n.args[0].url === 'https://example.test/article'));
-  assert.equal(f.nodes.some(n => n.name === 'NexusSitePage'), false);
+  assert.deepEqual(f.external, [['https://example.test/article', false]]);
+  assert.deepEqual(f.routes, []);
+});
+
+test('malformed and credentialed links never reach the system handler', () => {
+  const f = rootFixture();
+  for (const address of ['javascript:alert(1)', 'https:///example.test/x', 'https://linux.do@evil.test/x',
+    'https://@example.test/x', 'https://example.test\\@linux.do/', 'https://%6cinux.do/t/42',
+    'https://example.test/x\ny', 'https://example.test:99999/', 'https://:443/']) {
+    f.page.openWebPage(address);
+  }
+  assert.deepEqual(f.external, []);
+  assert.deepEqual(f.routes, []);
+});
+
+test('system handler failure leaves the route intact and tells the user', async () => {
+  const f = rootFixture();
+  f.ability.openLink = async () => { throw new Error('no handler'); };
+  f.page.openWebPage('http://example.test/article');
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(f.routes, []);
+  assert.match(f.notices.at(-1), /无法打开|未能打开/);
 });
 test('old foreign push cannot switch site or open the same numeric topic on Linux.DO', () => {
   const f = rootFixture();
@@ -177,14 +198,17 @@ test('Linux HTTPS legacy wrappers, raw URL data and native deep links still reac
   assert.equal(f.cleared.length, f.opened.length); assert.equal(f.opened.at(-3)[3], 3);
 });
 
-test('Discourse payload retains title and floor, and Linux user/Web deep links retain their routing', () => {
+test('Discourse payload retains title and floor and unsupported deep links require a tap to open externally', () => {
   const f = rootFixture(), route = f.parseDiscourse({ url: '/t/42/7', title: '原始标题', base_url: 'https://linux.do' });
   assert.ok(route); f.page.handlePushNotificationRoute(route);
   assert.deepEqual(f.opened, [[42, undefined, '原始标题', 7, true]]); assert.deepEqual(f.markedRead, [[42, 7]]);
   f.page.handlePushNotificationRoute(f.parseUri('arkdo://u/alice'));
   assert.deepEqual(f.users, [['alice', '', '', 0]]);
   f.page.handlePushNotificationRoute(f.parseUri(`arkdo://browse?url=${encodeURIComponent('https://linux.do/latest')}`));
-  assert.equal(f.routes[0].param.url, 'https://linux.do/latest'); assert.equal(f.cleared.length, 3);
+  assert.deepEqual(f.routes, []); assert.deepEqual(f.external, []); assert.equal(f.cleared.length, 3);
+  assert.equal(f.dialogs.length, 1);
+  f.dialogs[0].secondaryButton.action();
+  assert.deepEqual(f.external, [['https://linux.do/latest', false]]);
 });
 
 test('real topic routing does not mistake a slugless topic ID for a slug and its floor for the topic', () => {

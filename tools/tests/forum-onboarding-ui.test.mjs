@@ -19,10 +19,10 @@ function releaseModules() {
 }
 const modules = releaseModules();
 test('release starts directly in Linux.DO without a site picker or another reader', () => {
-  for (const name of ['SettingsPage', 'RootTabPage', 'CurrentSite', 'ArkWebHost', 'WebViewPage'])
+  for (const name of ['SettingsPage', 'RootTabPage', 'CurrentSite', 'ArkWebHost', 'SystemLink'])
     assert.ok([...modules.keys()].some(file => file.endsWith(`/${name}.ets`)), name);
   for (const file of modules.keys()) assert.doesNotMatch(file,
-    /\/(ForumProvider|PublicSiteImageCache|SiteForumRoot|ForumOnboardingPage|SitesPage|ForumsPage|SitePrefs|SiteIconStore)\.ets$/);
+    /\/(WebViewPage|ForumProvider|PublicSiteImageCache|SiteForumRoot|ForumOnboardingPage|SitesPage|ForumsPage|SitePrefs|SiteIconStore)\.ets$/);
 });
 test('no alternate forum recommendations, management callbacks or switch prompts in the release', () => {
   for (const [file, code] of modules) {

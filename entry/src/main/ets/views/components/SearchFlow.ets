@@ -12,7 +12,6 @@ import {
   buildTopicDetailRouteParam,
   buildUserHistoryRouteParam,
   buildUserProfileRouteParam,
-  buildWebRouteParam,
   isActivityRouteParam,
   isBadgesRouteParam,
   isFollowListRouteParam,
@@ -20,13 +19,11 @@ import {
   isTopicDetailRouteParam,
   isUserHistoryRouteParam,
   isUserProfileRouteParam,
-  isWebRouteParam,
   FollowListRouteParam,
   SolvedRouteParam,
   TopicDetailRouteParam,
   UserHistoryRouteParam,
-  UserProfileRouteParam,
-  WebRouteParam
+  UserProfileRouteParam
 } from '../../navigation/AppRoutes';
 import { LinkRouter, LinkTarget, LinkTargetKind } from '../../services/content/LinkRouter';
 import { ArkWebNetworkBridge } from '../../services/network/ArkWebNetworkBridge';
@@ -39,12 +36,10 @@ import { SolvedPostsPage } from '../pages/SolvedPostsPage';
 import { TopicDetailPage } from '../pages/TopicDetailPage';
 import { UserHistoryListPage } from '../pages/UserHistoryListPage';
 import { UserProfilePage } from '../pages/UserProfilePage';
-import { WebViewPage } from '../pages/WebViewPage';
 import { RedEnvelopePage } from '../pages/RedEnvelopePage';
 import { buildRedEnvelopeRouteParam, isRedEnvelopeRouteParam, RedEnvelopeRouteParam } from '../../navigation/AppRoutes';
 
 const SEARCH_FLOW_TOPIC_DETAIL: string = 'searchTopicDetail';
-const SEARCH_FLOW_WEB: string = 'searchWeb';
 const SEARCH_FLOW_RED_ENVELOPE: string = 'searchRedEnvelope';
 // 个人主页及其下级页面都在搜索自己的栈里打开:点搜索结果里的用户不再关掉搜索页,
 // 与「点帖子进详情」一致,返回即回到原来的搜索结果。
@@ -67,6 +62,7 @@ export struct SearchFlow {
   onOpenChallenge: () => void = () => {};
   onOpenImages: (images: ViewerImage[], startIndex: number) => void = () => {};
   onOpenLink: (url: string) => void = () => {};
+  onOpenExternalLink: (url: string) => void = () => {};
   onOpenUser: (user: User) => void = () => {};
 
   private navPathStack: NavPathStack = new NavPathStack();
@@ -178,8 +174,8 @@ export struct SearchFlow {
           onOpenUser: (username: string, displayName: string, avatarTemplate: string, userId: number) => {
             this.openUserProfile(username, displayName, avatarTemplate, userId);
           },
-          onOpenWeb: (url: string, title?: string) => {
-            this.navPathStack.pushPath(new NavPathInfo(SEARCH_FLOW_WEB, buildWebRouteParam(url, title)));
+          onOpenWeb: (url: string) => {
+            this.onOpenExternalLink(url);
           },
           // 简介/网站里的链接:可能是站内帖子、他人主页,也可能是外站,交给搜索栈内的统一路由。
           onOpenLink: (url: string) => {
@@ -288,21 +284,9 @@ export struct SearchFlow {
         searchHost: true,
         onBack: () => { this.consumeBack(); },
         onOpenWeb: (url: string) => {
-          this.navPathStack.pushPath(new NavPathInfo(SEARCH_FLOW_WEB, buildWebRouteParam(url, 'LDC 红包')));
+          this.onOpenExternalLink(url);
         }
       })
-    } else if (name === SEARCH_FLOW_WEB && isWebRouteParam(param)) {
-      NavDestination() {
-        WebViewPage({
-          url: (param as WebRouteParam).url,
-          pageTitle: (param as WebRouteParam).title ?? '',
-          onBack: () => {
-            this.consumeBack();
-          }
-        })
-      }
-      .hideTitleBar(true)
-      .backgroundColor($r('app.color.page_bg'))
     } else {
       NavDestination() {
         Column() {
@@ -395,10 +379,7 @@ export struct SearchFlow {
     if (target.url.length === 0) {
       return;
     }
-    this.navPathStack.pushPath(new NavPathInfo(
-      SEARCH_FLOW_WEB,
-      buildWebRouteParam(target.url)
-    ));
+    this.onOpenExternalLink(target.url);
   }
 
   // 帖子详情里点头像也走站内 push,与「搜索结果点用户」一致:

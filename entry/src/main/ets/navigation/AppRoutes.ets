@@ -27,7 +27,6 @@ export enum AppRouteName {
   LEVEL_PROGRESS = 'levelProgress',
   // 个人资料编辑页:登录本人编辑姓名/头衔/网站/所在地/简介,入口在个人中心身份卡。
   PROFILE_EDIT = 'profileEdit',
-  WEB = 'web',
   CATEGORIES = 'categories',
   NOTIFICATIONS = 'notifications',
   BOOKMARKS = 'bookmarks',
@@ -493,12 +492,6 @@ export function buildNotificationsRouteParam(source: string): NotificationsRoute
   };
 }
 
-// 通用 WebView 页参数:要打开的 URL 与可选标题(缺省时页面用域名兜底)。
-export interface WebRouteParam {
-  url: string;
-  title?: string;
-}
-
 export function buildTopicDetailRouteParam(topicId: number, slug: string | undefined, title: string, targetPostNumber?: number, highlightTarget?: boolean): TopicDetailRouteParam {
   return {
     topicId: topicId,
@@ -541,23 +534,6 @@ export function buildProfileRouteParam(source: string): ProfileRouteParam {
   return {
     source: source
   };
-}
-
-export function buildWebRouteParam(url: string, title?: string): WebRouteParam {
-  return {
-    url: url,
-    title: title
-  };
-}
-
-export function isWebRouteParam(param: Object | undefined): boolean {
-  if (!param) {
-    return false;
-  }
-
-  const candidate: WebRouteParam = param as WebRouteParam;
-  return typeof candidate.url === 'string' && candidate.url.length > 0 &&
-    (candidate.title === undefined || typeof candidate.title === 'string');
 }
 
 // LINUX DO Credit 页参数:数据全从 credit.linux.do 现取,无需带用户名。

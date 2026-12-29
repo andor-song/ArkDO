@@ -51,3 +51,20 @@ for (const entry of ['body', 'search', 'push']) test(`${entry}: native user sect
     assert.equal(notices.length, 2); assert.equal(paths.length, 1);
   }
 });
+
+
+test('search hands ordinary links to the system without stacking a new view or closing results', () => {
+  const { f, paths } = fixture();
+  const Search = f.run(`class Search { ${method(readEts('views/components/SearchFlow'), 'handleOpenLink')} }; Search`);
+  const external = [], downloads = [];
+  const page = Object.assign(new Search(), {
+    navPathStack: { pushPath: route => paths.push(route) },
+    onOpenExternalLink: address => external.push(address), onOpenLink: address => downloads.push(address)
+  });
+  for (const address of ['//example.test/a?b#c', '/unknown?key=value', 'javascript:alert(1)', '/uploads/abc']) {
+    page.handleOpenLink(address);
+  }
+  assert.deepEqual(external, ['https://example.test/a?b#c', 'https://linux.do/unknown?key=value']);
+  assert.deepEqual(downloads, ['/uploads/abc']);
+  assert.deepEqual(paths, []);
+});
