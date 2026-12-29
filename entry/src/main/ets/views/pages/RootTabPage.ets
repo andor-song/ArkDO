@@ -1069,10 +1069,15 @@ export struct RootTabPage {
       }
       .hideTitleBar(true)
       .backgroundColor($r('app.color.page_bg'))
-    } else if (name === AppRouteName.PUBLIC_TOPICS || name === AppRouteName.PUBLIC_TOPIC) {
+    } else if (name === AppRouteName.PUBLIC_TOPICS || name === AppRouteName.PUBLIC_TOPIC ||
+      name === AppRouteName.PUBLIC_SEARCH) {
       NavDestination() {
         PublicReaderPage({
           topicId: name === AppRouteName.PUBLIC_TOPIC ? param as number : 0,
+          searchTerm: name === AppRouteName.PUBLIC_SEARCH ? param as string : '',
+          onSearch: (term: string) => {
+            this.navPathStack.pushPath(new NavPathInfo(AppRouteName.PUBLIC_SEARCH, term));
+          },
           onBack: () => { this.popNavigation(); },
           onTopic: (id: number) => {
             this.navPathStack.pushPath(new NavPathInfo(AppRouteName.PUBLIC_TOPIC, id));
@@ -3060,7 +3065,7 @@ export struct RootTabPage {
   private onLocalSettingsPage(): boolean {
     const names: string[] = this.navPathStack.getAllPathName();
     const top: string = names[names.length - 1];
-    return top === AppRouteName.PUBLIC_TOPICS || top === AppRouteName.PUBLIC_TOPIC ||
+    return top === AppRouteName.PUBLIC_TOPICS || top === AppRouteName.PUBLIC_TOPIC || top === AppRouteName.PUBLIC_SEARCH ||
       top === AppRouteName.SETTINGS || top === AppRouteName.NETWORK_SETTINGS ||
       top === AppRouteName.DOH_SETTINGS || top === AppRouteName.DIAGNOSTICS_SETTINGS ||
       top === AppRouteName.STORAGE_SETTINGS || top === AppRouteName.TOPIC_LIST_STYLE_SETTINGS ||

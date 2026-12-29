@@ -4,12 +4,16 @@ import { AppConstants, LINUX_DO_HOST } from '../../common/constants/AppConstants
 import { decodeHtmlEntities, htmlToPlainText } from '../content/HtmlContentUtils';
 import { ChallengeState, NetworkErrorCode, NetworkFailureKind, NetworkResult } from '../network/NetworkTypes';
 import { unexpectedResponse } from '../network/NetworkResults';
-import { DiscourseLatestResponse, DiscoursePost, DiscourseTopicDetail } from './TopicApiTypes';
+import {
+  DiscourseLatestResponse, DiscoursePost, DiscourseSearchPost, DiscourseSearchResponse, DiscourseTopic,
+  DiscourseTopicDetail
+} from './TopicApiTypes';
 
 export interface PublicTopic {
   id: number;
   title: string;
   count: number;
+  blurb?: string;
 }
 
 export interface PublicList {
@@ -30,6 +34,8 @@ export interface PublicDetail {
   remaining: number[];
 }
 
+export const PUBLIC_QUERY_LIMIT: number = 120;
+const MAX_SEARCH_PAGE: number = 10;
 export const PUBLIC_POST_BATCH: number = 20;
 const ORIGIN: string = `https://${LINUX_DO_HOST}`;
 
@@ -79,6 +85,59 @@ function isJson(headers: Object): boolean {
   return false;
 }
 
+function mapTopics(source?: DiscourseTopic[]): PublicTopic[] | undefined {
+  if (!Array.isArray(source)) {
+    return undefined;
+  }
+  const topics: PublicTopic[] = [];
+  const seen: Set<number> = new Set<number>();
+  for (const topic of source) {
+    const id: number = topic.id ?? 0;
+    if (!validId(id) || typeof topic.title !== 'string' || !topic.title.trim()) {
+      return undefined;
+    }
+    if (!seen.has(id)) {
+      seen.add(id);
+      topics.push({ id, title: decodeHtmlEntities(topic.title), count: validId(topic.posts_count) ? topic.posts_count! : 0 });
+    }
+  }
+  return topics;
+}
+
+// 只把公开主题与命中楼层的文字摘要交给界面。未提供楼层排序时，沿用服务端的标题顺序。
+function searchTopics(data: DiscourseSearchResponse, page: number): PublicList | undefined {
+  const topics = mapTopics(data.topics);
+  const posts = data.posts ?? [];
+  const ids = data.grouped_search_result?.post_ids ?? [];
+  if (!topics || !Array.isArray(posts) || !Array.isArray(ids) || !ids.every(validId)) {
+    return undefined;
+  }
+  const byPost = new Map<number, DiscourseSearchPost>();
+  const byTopic = new Map<number, PublicTopic>();
+  for (const post of posts) {
+    if (validId(post.id) && validId(post.topic_id)) {
+      byPost.set(post.id!, post);
+    }
+  }
+  for (const topic of topics) {
+    byTopic.set(topic.id, topic);
+  }
+  const ordered: PublicTopic[] = [];
+  for (const id of ids) {
+    const post = byPost.get(id);
+    const topic = byTopic.get(post?.topic_id ?? 0);
+    if (topic && post) {
+      if (typeof post.blurb === 'string') {
+        topic.blurb = htmlToPlainText(post.blurb);
+      }
+      ordered.push(topic);
+      byTopic.delete(topic.id);
+    }
+  }
+  return { topics: ordered.length > 0 ? ordered : topics, hasMore: topics.length > 0 && page < MAX_SEARCH_PAGE &&
+    data.grouped_search_result?.more_full_page_results === true };
+}
+
 // 访客模型只保留阅读所需字段。纯文本不加载远程图片、嵌入页或有登录态的资源。
 function mapPosts(topicId: number, source?: DiscoursePost[], requested?: number[]): PublicPost[] | undefined {
   if (!Array.isArray(source)) {
@@ -124,23 +183,30 @@ export class PublicTopicReader {
     const path: string = page === 0 ? '/latest.json' : `/latest.json?page=${page}`;
     return this.read<PublicList>(path, (raw: string): PublicList | undefined => {
       const list = (JSON.parse(raw) as DiscourseLatestResponse).topic_list;
-      if (!list || !Array.isArray(list.topics)) {
+      const topics = mapTopics(list?.topics);
+      if (!list || !topics) {
         return undefined;
-      }
-      const topics: PublicTopic[] = [];
-      const seen: Set<number> = new Set<number>();
-      for (const topic of list.topics) {
-        const id: number = topic.id ?? 0;
-        if (!validId(id) || typeof topic.title !== 'string' || !topic.title.trim()) {
-          return undefined;
-        }
-        if (!seen.has(id)) {
-          seen.add(id);
-          topics.push({ id, title: decodeHtmlEntities(topic.title), count: validId(topic.posts_count) ? topic.posts_count! : 0 });
-        }
       }
       // more_topics_url 只表示是否还有下一页，绝不作为请求地址。
       return { topics, hasMore: topics.length > 0 && typeof list.more_topics_url === 'string' && !!list.more_topics_url };
+    });
+  }
+
+  async search(term: string, page: number): Promise<NetworkResult<PublicList>> {
+    const query: string = term.trim();
+    if (!query || query.length > PUBLIC_QUERY_LIMIT || /[\u0000-\u001f\u007f]/.test(query) ||
+      !validId(page) || page > MAX_SEARCH_PAGE) {
+      return stopped<PublicList>('请输入有效的搜索词。');
+    }
+    let encoded: string;
+    try {
+      encoded = encodeURIComponent(query);
+    } catch (_) {
+      return stopped<PublicList>('搜索词包含无效字符。');
+    }
+    const suffix: string = page === 1 ? '' : `&page=${page}`;
+    return this.read<PublicList>(`/search.json?q=${encoded}${suffix}`, (raw: string): PublicList | undefined => {
+      return searchTopics(JSON.parse(raw) as DiscourseSearchResponse, page);
     });
   }
 

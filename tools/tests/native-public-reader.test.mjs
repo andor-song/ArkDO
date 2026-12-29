@@ -124,7 +124,7 @@ function pageFixture(topicId = 0) {
   const fx = fixture(), src = readEts('views/pages/PublicReaderPage');
   const Page = fx.f.run(`class Page { ${['load', 'loadList', 'loadDetail', 'aboutToDisappear'].map(name => method(src, name)).join('\n')} }; Page`);
   const page = Object.assign(new Page(), { topicId, reader: fx.reader, topics: [], posts: [], remaining: [],
-    loading: false, nextPage: 0, epoch: 0, more: false, message: '', title: '' });
+    searchTerm: '', loading: false, nextPage: 0, epoch: 0, more: false, message: '', title: '' });
   return { ...fx, page };
 }
 
@@ -162,4 +162,43 @@ test('public transport maps NetworkKit diagnostics to safe actionable messages, 
     const result = await reader.latest(0); assert.match(result.error.userReason, needle);
     assert.doesNotMatch(JSON.stringify(result), /raw private error/);
   }
+});
+
+const searchResponse = {
+  topics: [topic, { ...topic, id: 43, title: '另一条' }],
+  posts: [{ id: 91, topic_id: 43, blurb: '<span>命中</span> &amp; 摘要' },
+    { id: 92, topic_id: 42 }, { id: 93, topic_id: 43, blurb: '重复' }],
+  grouped_search_result: { post_ids: [91, 93, 92], more_full_page_results: true }
+};
+
+test('guest search is a bounded explicit GET; relevance wins and summaries contain no HTML', async () => {
+  const { reader, respond, requests } = fixture();
+  for (const q of ['', '   ', 'x'.repeat(121), 'a\nb', '\ud800']) {
+    assert.equal((await reader.search(q, 1)).success, false);
+  }
+  for (const p of [0, 11, 1.5, NaN]) assert.equal((await reader.search('词', p)).success, false);
+  assert.equal(requests.length, 0);
+  respond(searchResponse);
+  const result = await reader.search('  词 &page=999#  ', 1);
+  assert.equal(requests[0].url, `https://linux.do/search.json?q=${encodeURIComponent('词 &page=999#')}`);
+  assert.equal(requests[0].cookie, false); assert.equal(requests[0].options.method, 'GET');
+  assert.deepEqual([...result.data.topics.map(t => t.id)], [43, 42]);
+  assert.equal(result.data.topics[0].blurb, '命中 & 摘要'); assert.equal(result.data.hasMore, true);
+  respond(searchResponse); assert.equal((await reader.search('词', 10)).data.hasMore, false);
+  respond({ topics: [topic] }); assert.equal((await reader.search('词', 1)).data.topics[0].id, 42);
+  for (const body of [{}, { topics: 'bad' }, { topics: [topic], posts: {} },
+    { topics: [topic], grouped_search_result: { post_ids: [-1] } }]) {
+    respond(body); assert.equal((await reader.search('词', 1)).success, false);
+  }
+});
+
+test('search result pages retry the current 1-based page, dedupe and never mix in latest topics', async () => {
+  const { page, requests, respond } = pageFixture(); page.searchTerm = 'arkui';
+  respond(searchResponse); await page.load(true); assert.equal(page.more, true);
+  respond({}, 503); await page.load(false); assert.ok(page.message);
+  respond({ topics: [topic, { ...topic, id: 44 }] }); await page.load(false);
+  assert.deepEqual([...page.topics.map(t => t.id)], [43, 42, 44]); assert.equal(page.more, false);
+  assert.deepEqual(requests.map(r => r.url.replace('https://linux.do', '')),
+    ['/search.json?q=arkui', '/search.json?q=arkui&page=2', '/search.json?q=arkui&page=2']);
+  respond({ topics: [] }); await page.load(true); assert.equal(page.topics.length, 0);
 });

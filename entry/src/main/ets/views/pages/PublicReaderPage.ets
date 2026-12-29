@@ -12,13 +12,16 @@ import { buildImmersiveTitleBarStyle } from '../../common/ui/ImmersiveTitleBarSt
 import { DohProfiles } from '../../services/network/DohProfiles';
 import { NetworkResult } from '../../services/network/NetworkTypes';
 import {
-  PUBLIC_POST_BATCH, PublicDetail, PublicList, PublicPost, PublicTopic, PublicTopicReader
+  PUBLIC_POST_BATCH, PUBLIC_QUERY_LIMIT, PublicDetail, PublicList, PublicPost, PublicTopic, PublicTopicReader
 } from '../../services/topic/PublicTopicReader';
 
 // 列表和详情各有自己的页面、滚动位置和请求生命周期，不复用登录态的话题服务。
 @Component
 export struct PublicReaderPage {
   topicId: number = 0;
+  searchTerm: string = '';
+  onSearch: (term: string) => void = () => {};
+  @State private draft: string = '';
   onBack: () => void = () => {};
   onTopic: (id: number) => void = () => {};
   @StorageProp(THEME_ACCENT_KEY) private accent: ThemeAccent = DEFAULT_ACCENT;
@@ -78,7 +81,9 @@ export struct PublicReaderPage {
 
   private async loadList(reader: PublicTopicReader, reset: boolean, epoch: number): Promise<void> {
     const page: number = reset ? 0 : this.nextPage;
-    const result: NetworkResult<PublicList> = await reader.latest(page);
+    // 列表从第 0 页开始，Discourse 全文搜索从第 1 页开始。
+    const result: NetworkResult<PublicList> = this.searchTerm ?
+      await reader.search(this.searchTerm, page + 1) : await reader.latest(page);
     if (epoch !== this.epoch) {
       return;
     }
@@ -127,6 +132,14 @@ export struct PublicReaderPage {
     this.more = this.remaining.length > 0;
   }
 
+  private submitSearch(): void {
+    const term: string = this.draft.trim();
+    if (term && term.length <= PUBLIC_QUERY_LIMIT) {
+      this.getUIContext().getFocusController().clearFocus();
+      this.onSearch(term);
+    }
+  }
+
   build() {
     HdsNavigation() {
       List({ scroller: this.scroller, space: CARD_GAP }) {
@@ -139,6 +152,20 @@ export struct PublicReaderPage {
                 .fontSize(14).fontColor(this.accent.color).backgroundColor(Color.Transparent)
                 .height(44).enabled(!this.loading).onClick(() => { this.load(true); })
             }.width('100%')
+            if (this.searchTerm) {
+              Text(`“${this.searchTerm}” 的搜索结果`).fontSize(16).fontWeight(FontWeight.Medium)
+                .fontColor($r('app.color.text_primary')).width('100%').margin({ bottom: 8 })
+            } else if (this.topicId === 0) {
+              Row({ space: 8 }) {
+                TextInput({ text: this.draft, placeholder: '搜索公开话题' })
+                  .height(44).layoutWeight(1).fontSize(15).maxLength(PUBLIC_QUERY_LIMIT)
+                  .enterKeyType(EnterKeyType.Search).backgroundColor($r('app.color.surface_card'))
+                  .onChange((value: string) => { this.draft = value; })
+                  .onSubmit(() => { this.submitSearch(); })
+                Button('搜索').fontSize(15).backgroundColor(this.accent.fill).height(44)
+                  .enabled(this.draft.trim().length > 0).onClick(() => { this.submitSearch(); })
+              }.width('100%').margin({ bottom: 6 })
+            }
             if (this.message && this.retryReset && this.topics.length + this.posts.length > 0) {
               Text(this.message).fontSize(14).fontColor($r('app.color.text_secondary')).width('100%')
             }
@@ -151,9 +178,15 @@ export struct PublicReaderPage {
         ForEach(this.topics, (topic: PublicTopic) => {
           ListItem() {
             Row({ space: 12 }) {
-              Text(topic.title).fontSize(this.fontSize).fontWeight(FontWeight.Medium)
-                .lineHeight(readingBodyLineHeight(this.fontSize, this.lineRatio))
-                .fontColor($r('app.color.text_primary')).layoutWeight(1)
+              Column({ space: 6 }) {
+                Text(topic.title).fontSize(this.fontSize).fontWeight(FontWeight.Medium)
+                  .lineHeight(readingBodyLineHeight(this.fontSize, this.lineRatio))
+                  .fontColor($r('app.color.text_primary')).width('100%')
+                if (topic.blurb) {
+                  Text(topic.blurb).fontSize(14).fontColor($r('app.color.text_secondary')).width('100%')
+                    .maxLines(3).textOverflow({ overflow: TextOverflow.Ellipsis })
+                }
+              }.layoutWeight(1)
               Text(`${Math.max(0, topic.count - 1)} 回复`).fontSize(12).fontColor($r('app.color.text_secondary'))
             }.width('100%').padding(CARD_PADDING).onClick(() => { this.onTopic(topic.id); })
           }.borderRadius(CARD_RADIUS).backgroundColor($r('app.color.surface_card'))
@@ -184,7 +217,7 @@ export struct PublicReaderPage {
       enableComponentSafeArea: requiresHdsComponentSafeArea(ImmersiveLightArea.TITLE_BAR),
       style: buildImmersiveTitleBarStyle(),
       content: {
-        title: { mainTitle: this.topicId === 0 ? '公开话题' : '话题详情' },
+        title: { mainTitle: this.searchTerm ? '搜索结果' : (this.topicId === 0 ? '公开话题' : '话题详情') },
         backIcon: { icon: $r('sys.symbol.chevron_left'), label: '返回', action: () => { this.onBack(); } }
       }
     })
@@ -206,7 +239,8 @@ export struct PublicReaderPage {
         Button(this.topicId === 0 ? '更多话题' : '更多回复').height(44).backgroundColor(this.accent.fill)
           .onClick(() => { this.load(false); })
       } else {
-        Text(this.topics.length + this.posts.length > 0 ? '已读到最后' : '暂时没有公开话题')
+        Text(this.topics.length + this.posts.length > 0 ? '已读到最后' :
+          (this.searchTerm ? '没有找到相关的公开话题' : '暂时没有公开话题'))
           .fontSize(14).fontColor($r('app.color.text_secondary'))
       }
     }.width('100%').padding({ top: this.topics.length + this.posts.length === 0 ? 100 : 12, bottom: 48 })
