@@ -3,11 +3,14 @@ import { AppConstants, LINUX_DO_HOST } from '../../common/constants/AppConstants
 import { common } from '@kit.AbilityKit';
 import { preferences } from '@kit.ArkData';
 import { webview } from '@kit.ArkWeb';
-import { DohProfiles, DohResolveMode, DohServer, PREF_KEY_SERVERS, PREF_KEY_ENABLED, PREF_KEY_ACTIVE_ID, PREF_KEY_MODE } from './DohProfiles';
+import { DohProfiles, DohResolveMode, DohSelection, DohServer, PREF_KEY_SERVERS, PREF_KEY_ENABLED, PREF_KEY_ACTIVE_ID, PREF_KEY_MODE } from './DohProfiles';
 import { DOH_EDGE_ID, DOH_EDGE_URL, DOH_BUILTIN_ID, DOH_BUILTIN_URL, DOH_ALI_ID, DOH_ALI_URL, DOH_360_ID, DOH_DNSPOD_ID } from './DohProfiles';
 
 const LOG_TAG: string = '[ArkDO][Doh]';
 const PREF_KEY_ID_SEQ: string = 'doh_id_seq';
+
+export type WebEngineResult = 'ok' | 'engineError' | 'dohError';
+
 /**
  * 集中管理 DoH 配置:preferences 持久化服务器列表/当前选择/开关/模式,并把当前选择
  * 通过 webview.WebviewController.setHttpDns 下发到 ArkWeb 引擎(全 app 所有 Web 组件生效)。
@@ -16,22 +19,23 @@ const PREF_KEY_ID_SEQ: string = 'doh_id_seq';
  */
 export class DohManager {
   private static engineReady: boolean = false;
+  private static transientOwner: Object | undefined;
 
   static isWebEngineReady(): boolean {
     return DohManager.engineReady;
   }
 
-  static ensureWebEngine(context: common.Context): void {
+  static ensureWebEngine(context: common.Context): WebEngineResult {
     if (!DohManager.engineReady) {
       try {
         webview.WebviewController.initializeWebEngine();
         DohManager.engineReady = true;
       } catch (_) {
         Log.e(`${LOG_TAG} initializeWebEngine failed`);
-        return;
+        return 'engineError';
       }
     }
-    DohManager.applyActive(context);
+    return DohManager.applyActive(context) ? 'ok' : 'dohError';
   }
 
   static init(context: common.Context, deferEngine: boolean = false): void {
@@ -171,40 +175,54 @@ export class DohManager {
     DohManager.applyActive(context);
   }
 
-  /** 按当前站点下发用户选择;不改写用户保存的服务器、开关或模式。 */
-  static applyActive(context: common.Context): void {
-    DohManager.applyMode(context, DohManager.getMode(context), false);
+  /** 按当前站点下发用户选择；不改写用户保存的服务器、开关或模式。 */
+  static applyActive(context: common.Context): boolean {
+    if (!DohManager.applyMode(context)) return false;
+    DohManager.transientOwner = undefined;
+    return true;
   }
 
-  /**
-   * 临时(不落盘)把引擎 DNS 模式改成指定 mode,用当前选中的 server。用于"过盾期间借用 AUTO":
-   * SECURE_ONLY 下定制 DoH 不覆盖 challenges.cloudflare.com 会 ERR_FAILED;过盾时临时切 AUTO 允许该域
-   * 回退系统 DNS(CF 任播域基本不被污染、解得快),linux.do 仍走 DoH。过盾结束调 applyActive() 还原。
-   * 不写 preferences,用户持久化设置不变;此时已非冷启动、DoH 探测早完成,故无首屏那 12s 卡顿。
-   */
-  static applyTransientMode(context: common.Context, mode: DohResolveMode): void {
-    DohManager.applyMode(context, mode, true);
+  static canUseAutomaticForExternalPage(context: common.Context): boolean {
+    const selected: DohSelection | undefined = DohProfiles.readSelection(context);
+    return !!selected?.server && selected.mode === DohResolveMode.SECURE_ONLY &&
+      DohManager.isLinuxDoServer(selected.server) && DohManager.serverMatchesCurrentSite(selected.server);
   }
 
-  private static applyMode(context: common.Context, mode: DohResolveMode, transient: boolean): void {
-    if (!DohManager.engineReady) return;
-    const enabled: boolean = DohManager.isEnabled(context);
-    const active: DohServer = DohManager.getActiveServer(context);
-    const siteScoped: boolean = !DohManager.serverMatchesCurrentSite(active);
+  /** 仅改变 ArkWeb 全局解析模式。所有者用于避免网页退出时撤销更新的配置。 */
+  static applyTransientMode(context: common.Context, mode: DohResolveMode, owner?: Object): boolean {
+    if (!DohManager.applyMode(context, mode)) return false;
+    DohManager.transientOwner = owner;
+    return true;
+  }
+
+  static restoreTransientMode(context: common.Context, owner: Object): void {
+    if (DohManager.transientOwner === owner) DohManager.applyActive(context);
+  }
+
+  private static applyMode(context: common.Context, override?: DohResolveMode): boolean {
+    if (!DohManager.engineReady) return false;
+    const selected: DohSelection | undefined = DohProfiles.readSelection(context);
+    if (!selected) {
+      Log.e(`${LOG_TAG} stored DoH selection unavailable`);
+      return false;
+    }
+    const active: DohServer | undefined = selected.server;
     try {
-      if (!enabled || active.url.length === 0 || siteScoped) {
-        // ArkWeb 即使在 OFF 模式也验证配置必须为 HTTPS;空串抛 401,旧的全局 DoH 会继续生效。
-        // OFF 不使用此端点解析,这里只提供 API 所要求的合法配置以真正撤销上一站的设置。
+      if (!active || !DohManager.serverMatchesCurrentSite(active)) {
+        // OFF 也需要合法 HTTPS 配置，否则旧的全局 DoH 会继续生效。
         webview.WebviewController.setHttpDns(webview.SecureDnsMode.OFF, DOH_ALI_URL);
-        Log.i(`${LOG_TAG} setHttpDns OFF siteScoped=${siteScoped} transient=${transient}`);
-        return;
+        Log.i(`${LOG_TAG} setHttpDns OFF`);
+      } else {
+        const mode: DohResolveMode = override ?? selected.mode;
+        const secureMode: webview.SecureDnsMode = mode === DohResolveMode.SECURE_ONLY
+          ? webview.SecureDnsMode.SECURE_ONLY : webview.SecureDnsMode.AUTO;
+        webview.WebviewController.setHttpDns(secureMode, active.url);
+        Log.i(`${LOG_TAG} setHttpDns mode=${mode} transient=${override !== undefined}`);
       }
-      const secureMode: webview.SecureDnsMode =
-        mode === DohResolveMode.SECURE_ONLY ? webview.SecureDnsMode.SECURE_ONLY : webview.SecureDnsMode.AUTO;
-      webview.WebviewController.setHttpDns(secureMode, active.url);
-      Log.i(`${LOG_TAG} setHttpDns mode=${mode} transient=${transient}`);
+      return true;
     } catch (err) {
       Log.e(`${LOG_TAG} setHttpDns failed: ${JSON.stringify(err)}`);
+      return false;
     }
   }
 

@@ -4,6 +4,10 @@ import webview from '@ohos.web.webview';
 import { common, OpenLinkOptions } from '@kit.AbilityKit';
 import { BusinessError, pasteboard } from '@kit.BasicServicesKit';
 import { HdsNavigation, HdsNavigationTitleMode } from '@kit.UIDesignKit';
+import { WebRouteParam } from '../../navigation/AppRoutes';
+import { WebAddress } from '../../services/content/WebAddress';
+import { DohManager, WebEngineResult } from '../../services/network/DohManager';
+import { DohResolveMode } from '../../services/network/DohProfiles';
 import { WebSessionManager } from '../../services/web/WebSessionManager';
 import { WebResourceDiagnostics } from '../../services/web/WebResourceDiagnostics';
 import { friendlyWebLoadFailure } from '../../services/network/UserFacingError';
@@ -20,42 +24,101 @@ import { FaIconView, getFaIcon } from '../components/FaIcon';
 
 const LOG_TAG: string = '[ArkDO][WebViewPage]';
 
-// 通用 WebView 页:承载点击链接后打开的任意网页(外站或站内非帖子页)。
-// 复用 App 全局 CookieManager(与 host webview 同源),站内链接可带登录态。
 @Component
 export struct WebViewPage {
   @StorageProp(THEME_ACCENT_KEY) private accent: ThemeAccent = DEFAULT_ACCENT;
-  // 窗口常驻全屏布局:根列自行避让状态栏(padding 在带背景的根列上,背景填满状态栏条)。
   @StorageProp(SYS_TOP_INSET_KEY) private sysTopInset: number = 0;
   url: string = '';
   pageTitle: string = '';
   onBackReady: (handler: () => boolean) => void = () => {};
+  onHiddenReady: (handler: () => void) => void = () => {};
   onBack: () => void = () => {};
+  onOpenDoh: () => void = () => {};
   private controller: webview.WebviewController = new webview.WebviewController();
   private resourceDiagnostics: WebResourceDiagnostics = new WebResourceDiagnostics('WebViewPage');
+  private readonly dnsOwner: Object = new Object();
+  private temporaryDns: boolean = false;
+  private cookiesRestricted: boolean = false;
+  private privateSession: boolean = false;
+  private initialAddress: string = '';
+  private incognito: boolean = true;
+  private failedAddress: string = '';
+  @State private webReady: boolean = false;
+  @State private currentAddress: string = '';
+  @State private addressHost: string = '';
   @State private displayTitle: string = '';
   @State private progress: number = 0;
-  @State private isLoading: boolean = true;
-  // 主框架加载失败:盖一层错误页,否则用户面对的是一片白屏,只会以为 App 坏了。
+  @State private isLoading: boolean = false;
   @State private hasError: boolean = false;
   @State private errorDetail: string = '';
+  @State private canTryAutomaticDns: boolean = false;
 
   aboutToAppear(): void {
     this.onBackReady(() => this.consumeBack());
-    webview.WebviewController.initializeWebEngine();
-    // 第三道防线（组件层兜底）：即使上游路由漏过危险 scheme，Web 组件的 src 也绝不喂给引擎。
-    // javascript:/data:/file: 等会被引擎当脚本/数据执行（javaScriptAccess 全开 + mixedMode All）。
-    // src 置空让引擎停留在空白页；错误视图提示用户。upload:// 是 App 内部资源协议，也放行。
-    if (!WebViewPage.isSafeSrc(this.url)) {
-      Log.i(`${LOG_TAG} blocked unsafe src scheme=${this.safeSchemeLabel(this.url)}`);
-      this.url = '';
-      this.displayTitle = '不支持的链接';
-      this.hasError = true;
-      this.errorDetail = '仅支持 http/https 链接';
-    } else {
-      WebSessionManager.configureCookieAccess('WebViewPage');
-      this.displayTitle = this.pageTitle.length > 0 ? this.pageTitle : this.hostOf(this.url);
+    this.onHiddenReady(() => this.restoreDns());
+    this.prepareWeb();
+  }
+
+  aboutToDisappear(): void {
+    this.restoreDns();
+    if (this.privateSession) {
+      this.privateSession = false;
+      try {
+        this.controller.stop();
+      } catch (_) {
+        // The controller may already be detached.
+      }
+      WebSessionManager.endPrivateSession();
     }
+    if (this.cookiesRestricted) {
+      this.cookiesRestricted = false;
+      WebSessionManager.restoreCookieAccess();
+    }
+  }
+
+  private context(): common.Context {
+    return this.getUIContext().getHostContext() as common.Context;
+  }
+
+  private prepareWeb(): boolean {
+    const address: string | undefined = WebAddress.absolute(this.url);
+    if (!address) {
+      this.showLoadError('仅支持有效的 HTTP 或 HTTPS 链接。');
+      return false;
+    }
+    if (!this.webReady) {
+      this.initialAddress = address;
+      this.updateAddress(address);
+      this.displayTitle = this.pageTitle || this.addressHost;
+      this.incognito = !WebAddress.isTrustedEcosystemHost(this.addressHost);
+    }
+    const result: WebEngineResult = DohManager.ensureWebEngine(this.context());
+    if (result !== 'ok') {
+      this.showLoadError(result === 'engineError' ? '网页引擎启动失败，请重试。' :
+        '网络解析配置未能应用。请检查 DoH 设置后重试。');
+      return false;
+    }
+    if (!this.cookiesRestricted) {
+      this.cookiesRestricted = WebSessionManager.restrictThirdPartyCookies();
+      if (!this.cookiesRestricted) {
+        this.showLoadError('网页隐私设置未能应用，请重试。');
+        return false;
+      }
+    }
+    if (this.incognito && !this.privateSession) {
+      this.privateSession = WebSessionManager.beginPrivateSession();
+      if (!this.privateSession) {
+        this.showLoadError('网页临时会话未能准备，请重试。');
+        return false;
+      }
+    }
+    this.hasError = false;
+    this.canTryAutomaticDns = false;
+    this.errorDetail = '';
+    this.progress = 0;
+    this.isLoading = true;
+    this.webReady = true;
+    return true;
   }
 
   build() {
@@ -72,54 +135,9 @@ export struct WebViewPage {
         }
 
         Stack() {
-          Web({ src: this.url, controller: this.controller })
-            .javaScriptAccess(true)
-            .domStorageAccess(true)
-            .databaseAccess(true)
-            .onlineImageAccess(true)
-            .imageAccess(true)
-            .mixedMode(MixedMode.All)
-            .cacheMode(CacheMode.Default)
-            .width('100%')
-            .height('100%')
-            .onControllerAttached(() => {
-              WebSessionManager.applyUserAgent(this.controller, 'WebViewPage');
-            })
-            .onTitleReceive((event: OnTitleReceiveEvent) => {
-              // 仅当外部未指定标题时,用网页自身 title 兜底(避免覆盖 onebox 卡片带来的准确标题)。
-              if (this.pageTitle.length === 0 && event && event.title && event.title.length > 0) {
-                this.displayTitle = event.title;
-              }
-            })
-            .onProgressChange((event: OnProgressChangeEvent) => {
-              this.progress = event.newProgress;
-            })
-            // 新一轮导航开始:清掉上一次的错误页(重试成功时靠它把错误页揭掉)。
-            .onPageBegin(() => {
-              this.resourceDiagnostics.beginNavigation();
-              this.hasError = false;
-              this.errorDetail = '';
-              this.isLoading = true;
-              this.progress = 0;
-            })
-            .onPageEnd(() => {
-              this.isLoading = false;
-              WebSessionManager.saveCookies('WebViewPage');
-            })
-            .onErrorReceive((event: OnErrorReceiveEvent) => {
-              try {
-                const diagnostic: string = this.resourceDiagnostics.failure(
-                  event.request.getRequestUrl(), event.request.isMainFrame(), event.error.getErrorCode());
-                if (diagnostic.length > 0) Log.i(diagnostic);
-              } catch (_) {
-                // 诊断是旁路,读取失败仍交给原有错误页处理。
-              }
-              this.handleErrorReceive(event);
-            })
-            .onResourceLoad((event: OnResourceLoadEvent) => {
-              const diagnostic: string = this.resourceDiagnostics.resource(event.url);
-              if (diagnostic.length > 0) Log.i(diagnostic);
-            })
+          if (this.webReady) {
+            this.WebContent()
+          }
 
           if (this.hasError) {
             this.ErrorView()
@@ -139,6 +157,68 @@ export struct WebViewPage {
     .height('100%')
     .backgroundColor($r('app.color.page_bg'))
     .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])
+  }
+
+  @Builder
+  private WebContent() {
+    Web({ src: this.initialAddress, controller: this.controller, incognitoMode: this.incognito })
+      .javaScriptAccess(true)
+      .domStorageAccess(true)
+      .databaseAccess(true)
+      .onlineImageAccess(true)
+      .imageAccess(true)
+      .fileAccess(false)
+      .mixedMode(MixedMode.Compatible)
+      .multiWindowAccess(true)
+      .onOverrideUrlLoading((request: WebResourceRequest) => !this.allowNavigation(request.getRequestUrl()))
+      .onLoadIntercept((event: OnLoadInterceptEvent) =>
+        event.data.isMainFrame() && !this.allowNavigation(event.data.getRequestUrl()))
+      .onWindowNew((event: OnWindowNewEvent) => this.openNewWindow(event))
+      .onNavigationEntryCommitted((event: LoadCommittedDetails) => {
+        if (event.isMainFrame) this.updateAddress(event.url);
+      })
+      .cacheMode(CacheMode.Default)
+      .width('100%')
+      .height('100%')
+      .onControllerAttached(() => {
+        WebSessionManager.applyUserAgent(this.controller, 'WebViewPage');
+      })
+      .onTitleReceive((event: OnTitleReceiveEvent) => {
+        if (event.title.length > 0) {
+          this.displayTitle = event.title;
+        }
+      })
+      .onProgressChange((event: OnProgressChangeEvent) => {
+        this.progress = event.newProgress;
+      })
+      // 新一轮导航开始:清掉上一次的错误页(重试成功时靠它把错误页揭掉)。
+      .onPageBegin((event: OnPageBeginEvent) => {
+        this.updateAddress(event.url);
+        this.canTryAutomaticDns = false;
+        this.resourceDiagnostics.beginNavigation();
+        this.hasError = false;
+        this.errorDetail = '';
+        this.isLoading = true;
+        this.progress = 0;
+      })
+      .onPageEnd(() => {
+        this.isLoading = false;
+        if (!this.incognito) WebSessionManager.saveCookies('WebViewPage');
+      })
+      .onErrorReceive((event: OnErrorReceiveEvent) => {
+        try {
+          const diagnostic: string = this.resourceDiagnostics.failure(
+            event.request.getRequestUrl(), event.request.isMainFrame(), event.error.getErrorCode());
+          if (diagnostic.length > 0) Log.i(diagnostic);
+        } catch (_) {
+          // 诊断是旁路,读取失败仍交给原有错误页处理。
+        }
+        this.handleErrorReceive(event);
+      })
+      .onResourceLoad((event: OnResourceLoadEvent) => {
+        const diagnostic: string = this.resourceDiagnostics.resource(event.url);
+        if (diagnostic.length > 0) Log.i(diagnostic);
+      })
   }
 
   @Builder
@@ -189,7 +269,7 @@ export struct WebViewPage {
           .fontSize(16).fontWeight(FontWeight.Medium)
           .fontColor($r('app.color.text_primary'))
           .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).width('100%')
-        Text(this.hostOf(this.currentUrl()))
+        Text(this.addressHost)
           .fontSize(12).fontColor($r('app.color.text_secondary'))
           .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).width('100%')
       }
@@ -208,15 +288,13 @@ export struct WebViewPage {
       .accessibilityText('网页更多操作')
       .bindMenu([
         { value: '复制链接', action: () => { this.copyLink(); } },
-        { value: '用浏览器打开', action: () => { this.openInBrowser(); } },
-        { value: '关闭网页，返回 App', action: () => { this.onBack(); } }
+        { value: '关闭网页', action: () => { this.restoreDns(); this.onBack(); } },
+        { value: '用系统浏览器打开', action: () => { this.openInBrowser(); } }
       ])
     }
     .width('100%').height(56).padding({ left: 16, right: 12 })
   }
 
-  // 加载失败盖在 Web 之上。除了报错,还要替用户回答"为什么打不开、现在能干什么":
-  // DoH 治不了封锁,故给「用浏览器打开」当逃生口(有代理的浏览器还有机会)。
   @Builder
   private ErrorView() {
     Column() {
@@ -230,19 +308,12 @@ export struct WebViewPage {
         .fontColor($r('app.color.text_primary'))
         .margin({ top: 14 })
 
-      Text(this.hostOf(this.currentUrl()))
-        .fontSize(13)
+      Text(this.errorDetail)
+        .fontSize(14)
         .fontColor($r('app.color.text_secondary'))
-        .maxLines(1)
-        .textOverflow({ overflow: TextOverflow.Ellipsis })
-        .margin({ top: 4 })
-
-      Text('可以重新加载，也可以用系统浏览器打开。')
-        .fontSize(12)
-        .fontColor($r('app.color.text_faint'))
         .textAlign(TextAlign.Center)
-        .margin({ top: 12 })
-        .padding({ left: 32, right: 32 })
+        .margin({ top: 10 })
+        .padding({ left: 24, right: 24 })
 
       Row({ space: 12 }) {
         Button('重试')
@@ -257,7 +328,7 @@ export struct WebViewPage {
             this.reload();
           })
 
-        Button('用浏览器打开')
+        Button('DoH 设置')
           .fontSize(15)
           .fontColor($r('app.color.text_primary'))
           .backgroundColor($r('app.color.surface_muted'))
@@ -265,20 +336,20 @@ export struct WebViewPage {
           .padding({ left: 20, right: 20 })
           .borderRadius(20)
           .onClick(() => {
-            this.openInBrowser();
+            this.restoreDns();
+            this.onOpenDoh();
           })
       }
       .margin({ top: 22 })
 
-      if (this.errorDetail.length > 0) {
-        Text(this.errorDetail)
-          .fontSize(11)
-          .fontColor($r('app.color.text_faint'))
-          .textAlign(TextAlign.Center)
-          .maxLines(2)
-          .textOverflow({ overflow: TextOverflow.Ellipsis })
-          .margin({ top: 18 })
-          .padding({ left: 32, right: 32 })
+      if (this.canTryAutomaticDns) {
+        Button('本次临时借用自动解析重试')
+          .fontSize(14)
+          .fontColor($r('app.color.text_primary'))
+          .backgroundColor($r('app.color.surface_muted'))
+          .height(40)
+          .margin({ top: 12 })
+          .onClick(() => this.tryAutomaticDns())
       }
     }
     .width('100%')
@@ -287,42 +358,107 @@ export struct WebViewPage {
     .backgroundColor($r('app.color.page_bg'))
   }
 
-  // 只认主框架错误:子资源(图片、统计脚本、第三方 CDN)失败在真实网页里太常见,
-  // 拿它整页报错会把本来能用的页面误伤成错误页。
+  private updateAddress(address: string): void {
+    if (!WebAddress.absolute(address)) return;
+    const host: string = WebAddress.host(address);
+    if (host !== this.addressHost) this.displayTitle = host;
+    this.currentAddress = address;
+    this.addressHost = host;
+  }
+
+  private allowNavigation(address: string): boolean {
+    return typeof address === 'string' && WebAddress.absolute(address) !== undefined;
+  }
+
+  private openNewWindow(event: OnWindowNewEvent): void {
+    event.handler.setWebController(null);
+    if (this.allowNavigation(event.targetUrl)) this.loadAddress(event.targetUrl);
+  }
+
   private handleErrorReceive(event: OnErrorReceiveEvent): void {
-    if (!event || !event.request || !event.request.isMainFrame()) {
+    let code: number = 0;
+    try {
+      if (!event.request.isMainFrame()) return;
+    } catch (_) {
+      // Without a frame classification, do not replace a working page with a subresource error.
       return;
     }
-    this.isLoading = false;
-    // 引擎给的是 ERR_NAME_NOT_RESOLVED 这类内部串:原文只进日志(排查要靠它),
-    // 界面换成说清「下一步能做什么」的用户语言。错误码一并记,免得丢证据。
-    const rawInfo: string = event.error ? event.error.getErrorInfo() : '';
-    const errorCode: number = event.error ? event.error.getErrorCode() : 0;
-    this.errorDetail = friendlyWebLoadFailure(errorCode);
-    this.hasError = true;
-    Log.i(`${LOG_TAG} main frame error host=${this.hostOf(this.currentUrl())} code=${errorCode} info=${rawInfo}`);
+    try {
+      code = event.error.getErrorCode();
+    } catch (_) {
+      // A confirmed main-frame failure can still show the generic error.
+    }
+    let address: string = this.currentAddress;
+    try {
+      address = WebAddress.absolute(event.request.getRequestUrl()) ?? address;
+    } catch (_) {
+      // 部分引擎错误没有可读的请求 URL。
+    }
+    this.updateAddress(address);
+    this.failedAddress = address;
+    this.showLoadError(friendlyWebLoadFailure(code));
+    this.canTryAutomaticDns = code === -105 && !this.temporaryDns &&
+      !WebAddress.isForumHost(this.addressHost) && DohManager.canUseAutomaticForExternalPage(this.context());
+    if (this.canTryAutomaticDns) this.errorDetail = '当前的论坛专用 DoH 严格模式无法解析此外站域名。';
+    Log.i(`${LOG_TAG} main frame error host=${this.addressHost} code=${code}`);
   }
 
   private reload(): void {
-    this.hasError = false;
-    this.errorDetail = '';
-    this.isLoading = true;
-    this.progress = 0;
+    const alreadyMounted: boolean = this.webReady;
+    const failed: string = this.hasError ? this.failedAddress : '';
+    this.restoreDns();
+    if (!this.prepareWeb() || !alreadyMounted) return;
+    if (failed.length > 0) {
+      this.loadAddress(failed);
+      return;
+    }
     try {
       this.controller.refresh();
-    } catch (error) {
-      // 首次加载就失败时页面无历史可刷,退回按原 url 重新载入。
-      Log.i(`${LOG_TAG} refresh failed, fallback to loadUrl: ${JSON.stringify(error)}`);
-      try {
-        this.controller.loadUrl(this.url);
-      } catch (err) {
-        Log.i(`${LOG_TAG} loadUrl failed: ${JSON.stringify(err)}`);
-      }
+    } catch (_) {
+      this.loadAddress(this.currentAddress);
     }
   }
 
+  private tryAutomaticDns(): void {
+    if (!this.canTryAutomaticDns || !DohManager.canUseAutomaticForExternalPage(this.context())) return;
+    if (!DohManager.applyTransientMode(this.context(), DohResolveMode.AUTO, this.dnsOwner)) {
+      this.showLoadError('临时解析设置未能应用，请检查 DoH 设置。');
+      return;
+    }
+    this.temporaryDns = true;
+    this.canTryAutomaticDns = false;
+    this.loadAddress(this.failedAddress);
+  }
+
+  private restoreDns(): void {
+    if (!this.temporaryDns) return;
+    this.temporaryDns = false;
+    try {
+      this.controller.stop();
+    } catch (_) {
+      Log.i(`${LOG_TAG} stop before DNS restore failed`);
+    }
+    DohManager.restoreTransientMode(this.context(), this.dnsOwner);
+  }
+
+  private loadAddress(address: string): void {
+    if (!this.allowNavigation(address)) return;
+    try {
+      this.controller.loadUrl(address);
+    } catch (_) {
+      this.showLoadError('网页未能开始加载，请重试。');
+    }
+  }
+
+  private showLoadError(detail: string): void {
+    this.isLoading = false;
+    this.hasError = true;
+    this.canTryAutomaticDns = false;
+    this.errorDetail = detail;
+  }
+
   private copyLink(): void {
-    this.copyToClipboard(this.currentUrl(), '链接已复制');
+    if (this.currentAddress.length > 0) this.copyToClipboard(this.currentAddress, '链接已复制');
   }
 
   private copyToClipboard(link: string, okMessage: string): void {
@@ -340,21 +476,13 @@ export struct WebViewPage {
     }
   }
 
-  // 逃生口:DoH 治不了的封锁交给系统浏览器(用户那边可能有代理)。
-  //
-  // 走 openLink(API 12 起官方推荐的开链入口):它先试 App Linking(域名已被某 App 认领
-  // 就直接进那个 App),没认领再按隐式 Want 交给浏览器。原先直接 startAbility 隐式 Want
-  // 只有后半段。两条路在"设备上一个浏览器都没有"时都会失败——系统选择器会自己弹一句
-  // 「暂无可用打开方式」(模拟器通常就没有浏览器),此时别让用户走进死胡同,把链接复制走。
   private openInBrowser(): void {
-    const link: string = this.currentUrl();
-    // 非 http(s) 地址(about:blank、data:、chrome-error:// 等)没有任何浏览器会认领,
-    // 送进去只会换来一句「暂无可用打开方式」。加载失败时引擎给的就常是这类地址。
-    if (!this.isBrowsableLink(link)) {
-      Log.i(`${LOG_TAG} open in browser skipped, not a http(s) link=${link}`);
+    const link: string = this.currentAddress;
+    if (!this.allowNavigation(link)) {
       this.showToast('当前页面地址无法用浏览器打开');
       return;
     }
+    this.restoreDns();
     try {
       const options: OpenLinkOptions = { appLinkingOnly: false };
       (this.getUIContext().getHostContext() as common.UIAbilityContext).openLink(link, options)
@@ -373,32 +501,20 @@ export struct WebViewPage {
     this.copyToClipboard(link, '未找到可用浏览器,链接已复制');
   }
 
-  private isBrowsableLink(link: string): boolean {
-    const lower: string = link.toLowerCase();
-    return lower.startsWith('http://') || lower.startsWith('https://');
-  }
-
-  // 当前地址:页面可能已经跳转过(OAuth 回跳尤其如此),复制/外开要以引擎的实际地址为准。
-  // 引擎在加载失败时会给出 about:blank 之类的占位地址,那种情况退回外部传入的原始 url。
-  private currentUrl(): string {
-    try {
-      const current: string = this.controller.getUrl();
-      return this.isBrowsableLink(current) ? current : this.url;
-    } catch (error) {
-      return this.url;
-    }
-  }
-
   private showToast(message: string): void {
     promptToast(this.getUIContext(), message);
   }
 
   // 系统/侧滑返回优先在网页内回退一级;无历史时才退出本页。
   private handleBack(): void {
-    if (!this.consumeBack()) this.onBack();
+    if (!this.consumeBack()) {
+      this.restoreDns();
+      this.onBack();
+    }
   }
 
   private consumeBack(): boolean {
+    if (!this.webReady) return false;
     try {
       if (this.controller.accessBackward()) {
         this.controller.backward();
@@ -410,23 +526,34 @@ export struct WebViewPage {
     return false;
   }
 
-  private hostOf(url: string): string {
-    const match: RegExpMatchArray | null = url.match(/^https?:\/\/([^\/?#]+)/i);
-    return match ? match[1] : url;
-  }
+}
 
-  // 组件层最终校验：Web 组件的 src 只放行 http(s) 与 App 内部 upload://；空串（上游已拦）也放行。
-  private static isSafeSrc(url: string): boolean {
-    const lower: string = url.toLowerCase();
-    return lower.length === 0
-      || lower.startsWith('http://')
-      || lower.startsWith('https://')
-      || lower.startsWith('upload://');
-  }
+@Component
+export struct WebDestination {
+  param: WebRouteParam = { url: '', title: '' };
+  onClose: () => void = () => {};
+  onBackReady: (handler: () => boolean) => void = () => {};
+  onOpenDoh: () => void = () => {};
+  private webBack: () => boolean = () => false;
+  private webHidden: () => void = () => {};
 
-  // 用于日志的 scheme 标签：不打印完整 URL（可能带会话参数），只打印协议段。
-  private safeSchemeLabel(url: string): string {
-    const match: RegExpMatchArray | null = url.match(/^([a-zA-Z][a-zA-Z0-9+.-]*):/);
-    return match ? match[1] : 'none';
+  build() {
+    NavDestination() {
+      WebViewPage({
+        url: this.param.url,
+        pageTitle: this.param.title,
+        onBackReady: (handler: () => boolean) => {
+          this.webBack = handler;
+          this.onBackReady(handler);
+        },
+        onHiddenReady: (handler: () => void) => { this.webHidden = handler; },
+        onBack: () => { this.onClose(); },
+        onOpenDoh: () => { this.onOpenDoh(); }
+      })
+    }
+    .hideTitleBar(true)
+    .backgroundColor($r('app.color.page_bg'))
+    .onBackPressed(() => this.webBack())
+    .onHidden(() => { this.webHidden(); })
   }
 }

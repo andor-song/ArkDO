@@ -191,9 +191,9 @@ test('chat leaving during initial load cannot publish reads or schedule a scroll
 
 test('a body link opens the requested reply, with and without a topic slug', () => {
   const f = component('RootTabPage', ['handleOpenLink', 'openTopicDetailById'], {
-    AppConstants: { BASE_URL: 'https://linux.do' }, NavPathInfo: class { constructor(name, param) { this.param = param; } }
+    AppConstants: { BASE_URL: 'https://linux.do' }, url: { URL: { parseURL: address => new URL(address) } }, NavPathInfo: class { constructor(name, param) { this.param = param; } }
   });
-  for (const path of ['services/credit/RedEnvelopeLink', 'services/content/LinkRouter', 'navigation/AppRoutes']) f.load(path);
+  for (const path of ['services/credit/RedEnvelopeLink', 'services/content/WebAddress', 'services/content/LinkRouter', 'navigation/AppRoutes']) f.load(path);
   const opened = [];
   f.page.navPathStack = { pushPath: route => opened.push(route.param) };
   for (const path of ['/t/42/7', '/t/title/42/7?x=1', '/t/42']) f.page.handleOpenLink('https://linux.do' + path);

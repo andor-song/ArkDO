@@ -276,6 +276,7 @@ export struct HomePage {
   @Prop nativeGuest: boolean = false;
   @Prop isHostConnecting: boolean = false;
   onRetryConnection: () => void = () => {};
+  onOpenLink: (url: string) => void = () => {};
   onOpenPublicReader: () => void = () => {};
   onOpenNetworkSettings: () => void = () => {};
   @Prop accountUser: User = { id: 0, username: '' };
@@ -1565,7 +1566,11 @@ export struct HomePage {
           PostRichContent({
             cookedHtml: this.announceCooked,
             fallbackText: '',
-            polls: []
+            polls: [],
+            onOpenLink: (url: string) => {
+              this.announceVisible = false;
+              this.onOpenLink(url);
+            }
           })
             .width('100%')
         }

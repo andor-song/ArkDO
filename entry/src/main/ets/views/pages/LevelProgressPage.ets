@@ -252,7 +252,7 @@ export struct LevelProgressPage {
       } else if (this.phase === LoadPhase.ANON) {
         this.MessageState('请先登录', '登录后即可查看等级升级进度', false)
       } else {
-        this.MessageState('暂时无法获取', '可能是网络问题或需要在浏览器完成验证', true)
+        this.MessageState('暂时无法获取', '可打开网页检查网络或完成验证', true)
       }
     }
     .width('100%')
@@ -583,7 +583,7 @@ export struct LevelProgressPage {
             .onClick(() => {
               this.retry();
             })
-          Button('浏览器打开')
+          Button('在应用内打开网页')
             .fontSize(15)
             .fontColor(this.accent.color)
             .backgroundColor($r('app.color.surface_card'))

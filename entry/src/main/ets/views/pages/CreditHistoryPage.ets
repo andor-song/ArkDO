@@ -1,5 +1,4 @@
 import { DEFAULT_ACCENT, THEME_ACCENT_KEY, ThemeAccent } from '../../common/theme/ThemeAccent';
-import { common } from '@kit.AbilityKit';
 import { LinuxDoConstants } from '../../common/constants/AppConstants';
 import { SYS_TOP_INSET_KEY, SYS_BOTTOM_INSET_KEY } from '../../common/utils/ImmersiveWindow';
 import { CARD_GAP, CARD_PADDING, CARD_RADIUS, PAGE_MARGIN } from '../../common/theme/Metrics';
@@ -22,6 +21,7 @@ export struct CreditHistoryPage {
   @StorageProp(THEME_ACCENT_KEY) private accent: ThemeAccent = DEFAULT_ACCENT;
   onBack: () => void = () => {};
   onLogin: () => void = () => {};
+  onOpenWeb: (url: string, title: string) => void = () => {};
   onOpenEnvelope: (id: string) => void = () => {};
   @StorageProp(SYS_TOP_INSET_KEY) private topInset: number = 0;
   @StorageProp(SYS_BOTTOM_INSET_KEY) private bottomInset: number = 0;
@@ -35,7 +35,6 @@ export struct CreditHistoryPage {
   @State private checking: boolean = false;
   @State private hostLoading: boolean = true;
   @State private error: string = '';
-  @State private externalError: string = '';
   @State private needsLogin: boolean = false;
   @State private needsVerification: boolean = false;
   @State private serviceDisabled: boolean = false;
@@ -194,11 +193,8 @@ export struct CreditHistoryPage {
       Button('前往官网发红包', { type: ButtonType.Normal })
         .width('100%').height(44).fontColor(this.accent.color)
         .backgroundColor(Color.Transparent).onClick(() => this.openOfficialTrade())
-      Text('在外部浏览器或关联应用中打开，需单独登录。')
+      Text('在应用内打开 Credit 交易页。')
         .fontSize(12).lineHeight(20).fontColor($r('app.color.text_secondary')).width('100%')
-      if (this.externalError.length > 0) {
-        Text(this.externalError).fontSize(13).lineHeight(20).fontColor($r('app.color.text_primary')).width('100%')
-      }
     }
     .width('100%').padding(CARD_PADDING).borderRadius(CARD_RADIUS)
     .backgroundColor($r('app.color.surface_card'))
@@ -228,7 +224,6 @@ export struct CreditHistoryPage {
         if (!this.lifecycle.canRead() || this.checking || this.hostLoading || !this.flow?.hasVerifiedOwner()) { return; }
         if (this.tab === tab) { return; }
         this.recordsScroller.scrollTo({ xOffset: 0, yOffset: 0 });
-        this.externalError = '';
         this.flow.selectTab(tab);
         this.flow.load();
       })
@@ -306,14 +301,8 @@ export struct CreditHistoryPage {
     return `${date.getFullYear()}/${date.getMonth() + 1}/${date.getDate()} ${date.getHours()}:${`${date.getMinutes()}`.padStart(2, '0')}`;
   }
 
-  private async openOfficialTrade(): Promise<void> {
-    this.externalError = '';
-    try {
-      const context: common.UIAbilityContext = this.getUIContext().getHostContext() as common.UIAbilityContext;
-      await context.openLink('https://credit.linux.do/trade', { appLinkingOnly: false });
-    } catch (_) {
-      this.externalError = '未能打开官网，请在浏览器访问 https://credit.linux.do/trade';
-    }
+  private openOfficialTrade(): void {
+    this.onOpenWeb('https://credit.linux.do/trade', 'Credit 交易');
   }
 
   private async verifyOwner(): Promise<void> {

@@ -1,4 +1,5 @@
 import { AppConstants } from '../../common/constants/AppConstants';
+import { WebAddress } from './WebAddress';
 import { RedEnvelopeLink } from '../credit/RedEnvelopeLink';
 
 export enum LinkTargetKind {
@@ -10,7 +11,7 @@ export enum LinkTargetKind {
   USER = 'user',
   USER_SECTION = 'user_section',
   RED_ENVELOPE = 'red_envelope',
-  // 其他一切链接(外站、站内非帖子页):由系统处理。
+  // 其他网页在应用内打开。
   WEB = 'web'
 }
 
@@ -31,30 +32,13 @@ const USER_PATH_RESERVED: string[] = [
   'confirm-old-email', 'confirm-new-email'
 ];
 
-// 点击链接前的统一路由判断:识别站内帖子链接,让详情页走原生跳转;其余交给系统。
+// 点击链接前的统一路由判断:识别站内帖子链接,让详情页走原生跳转;其余在应用内打开。
 export class LinkRouter {
   // 站内帖子 URL:https://linux.do/t/<slug 可选>/<topicId>[/<postNumber>]
   // slug 段可有可无(旧链接可能是 /t/12345);topicId 必为数字,postNumber 可选。
   static resolve(rawUrl: string): LinkTarget {
-    let url: string = rawUrl ? rawUrl.trim() : '';
-    if (url.length === 0) {
-      return { kind: LinkTargetKind.WEB, url };
-    }
-    // scheme 白名单（第二道防线）：只放行 http(s)、协议相对、站点相对路径。
-    // 不受支持的地址清空，避免交给原生页面或外部应用。
-    if (!LinkRouter.isSafeWebScheme(url) || /[\\\u0000-\u001f\u007f]/.test(url) || url.startsWith('///')) {
-      return { kind: LinkTargetKind.WEB, url: '' };
-    }
-
-    // 先区分协议相对和根相对。下载和网页回退也需要绝对地址。
-    if (url.startsWith('//')) {
-      url = `https:${url}`;
-    } else if (url.startsWith('/')) {
-      if (!AppConstants.BASE_URL) {
-        return { kind: LinkTargetKind.WEB, url: '' };
-      }
-      url = `${AppConstants.BASE_URL}${url}`;
-    }
+    const url: string | undefined = WebAddress.resolve(rawUrl);
+    if (!url) return { kind: LinkTargetKind.WEB, url: '' };
 
     const redEnvelopeId: string = RedEnvelopeLink.idFromUrl(url);
     if (redEnvelopeId.length > 0) {
@@ -127,14 +111,6 @@ export class LinkRouter {
     } catch (err) {
       return segment;
     }
-  }
-
-  // 只放行可交给系统的 scheme：http(s)、协议相对 //、站点相对 /。
-  // 注意不把 upload:// 放进来 —— 那是 App 内部资源协议，不该作为用户可点链接路由。
-  private static isSafeWebScheme(url: string): boolean {
-    const lower: string = url.toLowerCase();
-    return lower.startsWith('http://') || lower.startsWith('https://')
-      || lower.startsWith('//') || lower.startsWith('/');
   }
 
   private static isSameHost(url: string): boolean {

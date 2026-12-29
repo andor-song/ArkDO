@@ -16,13 +16,71 @@ export interface CookiePresenceSnapshot {
 
 export class WebSessionManager {
   private static cookieSaveChain: Promise<void> = Promise.resolve();
+  private static restrictedPages: number = 0;
+  private static privatePages: number = 0;
+  private static restoreThirdPartyCookies: boolean = false;
+
   static configureCookieAccess(source: string): void {
     try {
       webview.WebCookieManager.putAcceptCookieEnabled(true);
-      webview.WebCookieManager.putAcceptThirdPartyCookieEnabled(true);
+      if (WebSessionManager.restrictedPages === 0) {
+        webview.WebCookieManager.putAcceptThirdPartyCookieEnabled(true);
+      } else {
+        WebSessionManager.restoreThirdPartyCookies = true;
+      }
       Log.i(`${LOG_TAG} cookie access enabled source=${source} thirdParty=${webview.WebCookieManager.isThirdPartyCookieAllowed()}`);
     } catch (error) {
       Log.i(`${LOG_TAG} cookie access configure failed source=${source} error=${JSON.stringify(error)}`);
+    }
+  }
+
+  static restrictThirdPartyCookies(): boolean {
+    try {
+      webview.WebCookieManager.putAcceptCookieEnabled(true);
+      if (WebSessionManager.restrictedPages === 0) {
+        WebSessionManager.restoreThirdPartyCookies = webview.WebCookieManager.isThirdPartyCookieAllowed();
+        webview.WebCookieManager.putAcceptThirdPartyCookieEnabled(false);
+      }
+      WebSessionManager.restrictedPages++;
+      return true;
+    } catch (_) {
+      Log.e(`${LOG_TAG} cannot restrict third-party cookies`);
+      return false;
+    }
+  }
+
+  static restoreCookieAccess(): void {
+    if (WebSessionManager.restrictedPages === 0) return;
+    WebSessionManager.restrictedPages--;
+    if (WebSessionManager.restrictedPages !== 0) return;
+    try {
+      webview.WebCookieManager.putAcceptThirdPartyCookieEnabled(WebSessionManager.restoreThirdPartyCookies);
+    } catch (_) {
+      Log.e(`${LOG_TAG} cannot restore third-party cookie policy`);
+    }
+  }
+
+  static beginPrivateSession(): boolean {
+    // ArkWeb may reuse its incognito cookie jar after the last Web component is removed.
+    if (WebSessionManager.privatePages === 0 && !WebSessionManager.clearPrivateData()) return false;
+    WebSessionManager.privatePages++;
+    return true;
+  }
+
+  static endPrivateSession(): void {
+    if (WebSessionManager.privatePages === 0) return;
+    WebSessionManager.privatePages--;
+    if (WebSessionManager.privatePages === 0) WebSessionManager.clearPrivateData();
+  }
+
+  private static clearPrivateData(): boolean {
+    try {
+      webview.WebCookieManager.clearAllCookiesSync(true);
+      webview.WebStorage.deleteAllData(true);
+      return true;
+    } catch (_) {
+      Log.e(`${LOG_TAG} cannot clear private browsing data`);
+      return false;
     }
   }
 

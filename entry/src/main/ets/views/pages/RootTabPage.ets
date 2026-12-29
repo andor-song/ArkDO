@@ -104,7 +104,9 @@ import { bumpTick, COMPOSER_OVERLAY_BACK_TICK_KEY, COMPOSER_OVERLAY_VISIBLE_KEY,
   QUICK_ACTION_KEY, SEARCH_OVERLAY_BACK_TICK_KEY, SEARCH_OVERLAY_VISIBLE_KEY, SETTINGS_DOH_TICK,
   CATEGORIES_HOST_TICK, CATEGORIES_SCROLL_TOP_TICK_KEY, CATEGORY_SHEET_VISIBLE_KEY, MESSAGE_CENTER_HOST_TICK } from '../../common/constants/StorageKeys';
 import { DraftEventBus } from '../../services/draft/DraftEventBus';
-import { systemWebAddress } from '../../services/content/SystemLink';
+import { WebAddress } from '../../services/content/WebAddress';
+import { buildWebRouteParam, isWebRouteParam, WebRouteParam } from '../../navigation/AppRoutes';
+import { WebDestination } from './WebViewPage';
 import { showToast as promptToast } from '../../common/utils/Toast';
 import { PushCoordinator } from '../../services/push/PushCoordinator';
 import { SCRIM } from '../../common/theme/Palette';
@@ -540,9 +542,7 @@ export struct RootTabPage {
           onOpenLink: (url: string) => {
             this.handleOpenLink(url);
           },
-          onOpenExternalLink: (url: string) => {
-            this.openWebPage(url);
-          },
+          onDohApplied: () => { this.reloadHostForDoh(); },
           onOpenUser: (user: User) => {
             this.openUserProfileFor(user);
           }
@@ -914,8 +914,8 @@ export struct RootTabPage {
           onLoginClick: () => {
             this.openLoginPage();
           },
-          onOpenWeb: (url: string) => {
-            this.openWebPage(url);
+          onOpenWeb: (url: string, title?: string) => {
+            this.openWebPage(url, title);
           },
           onOpenTopic: (topicId: number, title: string, postNumber?: number) => {
             this.openTopicDetailById(topicId, undefined, title, postNumber, postNumber !== undefined);
@@ -973,6 +973,14 @@ export struct RootTabPage {
       // 左滑跟手时本页的位移。百分比相对自身宽度,不必测屏宽:progress=0 整页停在右侧屏外,=1 归位。
       // 手势闸关闭时恒 0,点头像那条路(系统默认转场)不受影响。
       .translate({ x: this.profileSwipeActive ? `${(1 - this.profileSwipeProgress) * 100}%` : 0 })
+    } else if (name === AppRouteName.WEB && isWebRouteParam(param)) {
+      WebDestination({
+        param: param as WebRouteParam,
+        onClose: () => { this.popNavigation(); },
+        onOpenDoh: () => {
+          this.navPathStack.pushPath(new NavPathInfo(AppRouteName.DOH_SETTINGS, buildDohSettingsRouteParam('web')));
+        }
+      })
     } else if (name === AppRouteName.LEVEL_PROGRESS) {
       NavDestination() {
         LevelProgressPage({
@@ -982,8 +990,8 @@ export struct RootTabPage {
           onBack: () => {
             this.popNavigation();
           },
-          onOpenWeb: (url: string) => {
-            this.openWebPage(url);
+          onOpenWeb: (url: string, title?: string) => {
+            this.openWebPage(url, title);
           }
         })
       }
@@ -1300,8 +1308,8 @@ export struct RootTabPage {
             this.navPathStack.pushPath(new NavPathInfo(AppRouteName.TOPIC_DETAIL,
               buildTopicDetailEditDraftRouteParam(topicId, title, draftReply, draftKey, sequence, postId, originalText)));
           },
-          onOpenWeb: (url: string) => {
-            this.openWebPage(url);
+          onOpenWeb: (url: string, title?: string) => {
+            this.openWebPage(url, title);
           }
         })
       }
@@ -1375,8 +1383,8 @@ export struct RootTabPage {
           onOpenUser: (username: string, displayName: string, avatarTemplate: string, userId: number) => {
             this.openUserProfile(username, displayName, avatarTemplate, userId);
           },
-          onOpenWeb: (url: string) => {
-            this.openWebPage(url);
+          onOpenWeb: (url: string, title?: string) => {
+            this.openWebPage(url, title);
           },
           // 简介/网站里的链接:可能是站内帖子、他人主页,也可能是外站,交给统一路由判断。
           onOpenLink: (url: string) => {
@@ -1497,6 +1505,7 @@ export struct RootTabPage {
     } else if (name === AppRouteName.CREDIT_HISTORY) {
       CreditHistoryPage({
         onBack: () => { this.popNavigation(); },
+        onOpenWeb: (url: string, title: string) => this.openWebPage(url, title),
         onOpenEnvelope: (id: string) => {
           if (RedEnvelopeLink.isValidId(id)) {
             this.navPathStack.pushPath(new NavPathInfo(AppRouteName.RED_ENVELOPE, buildRedEnvelopeRouteParam(id)));
@@ -1573,6 +1582,7 @@ export struct RootTabPage {
   private HomeRoot() {
     HomePage({
       homeTopRequest: this.homeTopRequest,
+      onOpenLink: (url: string) => this.handleOpenLink(url),
       nativeGuest: this.nativeGuest,
       bridge: this.bridge,
       isArkWebReady: this.isArkWebReady,
@@ -1807,14 +1817,13 @@ export struct RootTabPage {
       this.openUserProfile(target.username, '', '', 0);
       return;
     }
-    // An incoming Want or notification must not automatically launch another app.
-    const address = systemWebAddress(target.url);
+    const address: string | undefined = WebAddress.absolute(target.url);
     if (!address) return;
     this.getUIContext().showAlertDialog({
       title: '打开 Linux.DO 页面？',
-      message: '此页面可通过系统浏览器查看。',
+      message: '此网页将在邻度内打开。',
       primaryButton: { value: '取消', action: () => {} },
-      secondaryButton: { value: '打开', action: () => this.openWebPage(address) }
+      secondaryButton: { value: '打开', action: () => this.openWebPage(address, route.title) }
     });
   }
 
@@ -1867,14 +1876,9 @@ export struct RootTabPage {
     promptToast(this.getUIContext(), message);
   }
 
-  private async openWebPage(url: string): Promise<void> {
-    const address = systemWebAddress(url);
-    if (!address) return;
-    try {
-      await (this.hostContext() as common.UIAbilityContext).openLink(address, { appLinkingOnly: false });
-    } catch (_) {
-      this.showToast('无法打开链接，请检查系统浏览器');
-    }
+  private openWebPage(url: string, title: string = ''): void {
+    const param: WebRouteParam | undefined = buildWebRouteParam(url, title);
+    if (param) this.navPathStack.pushPath(new NavPathInfo(AppRouteName.WEB, param));
   }
 
   // 打开原生聊天页(直聊频道)。channelId 为 /chat/api/me/channels 的直聊频道 id。

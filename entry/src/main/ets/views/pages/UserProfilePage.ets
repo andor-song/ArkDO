@@ -384,7 +384,7 @@ export struct UserProfilePage {
           }, {
             content: {
               icon: $r('sys.symbol.arrow_right_up_and_square'),
-              label: '在网页中打开',
+              label: '在应用内打开网页',
               isEnabled: true,
               action: () => {
                 this.openUserWebPage();
@@ -393,7 +393,7 @@ export struct UserProfilePage {
           }] : [{
             content: {
               icon: $r('sys.symbol.arrow_right_up_and_square'),
-              label: '在网页中打开',
+              label: '在应用内打开网页',
               isEnabled: true,
               action: () => {
                 this.openUserWebPage();

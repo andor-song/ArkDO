@@ -34,6 +34,7 @@ function fixture() {
     return chain;
   } });
   const context = vm.createContext({
+    AppConstants: { BASE_URL: 'https://linux.do' }, url: { URL: { parseURL: address => new URL(address) } },
     AppStorage: { get: key => storage.get(key), setOrCreate: (key, value) => {
       storage.set(key, value);
       if (key.endsWith('BackTick')) ticks.push(key);
@@ -45,14 +46,15 @@ function fixture() {
     Text: () => chain, $r: value => value, FlexAlign: { Center: 'center' }
   });
   for (const name of ['TopicDetailPage', 'UserProfilePage', 'ActivityListPage', 'BadgesPage',
-    'SolvedPostsPage', 'UserHistoryListPage', 'FollowersListPage', 'RedEnvelopePage', 'WebViewPage']) {
+    'SolvedPostsPage', 'UserHistoryListPage', 'FollowersListPage', 'RedEnvelopePage', 'WebDestination', 'DohSettingsPage']) {
     context[name] = props => { rendered.push({ name, props }); return chain; };
   }
   function run(code) {
     return vm.runInContext(stripTypeScriptTypes(code, { mode: 'transform' }), context);
   }
   for (const path of ['common/constants/StorageKeys.ets', 'services/site/SiteUrl.ets',
-    'services/site/ForumProvider.ets', 'navigation/AppRoutes.ets']) {
+    'services/site/ForumProvider.ets', 'services/content/WebAddress.ets',
+    'services/credit/RedEnvelopeLink.ets', 'services/content/LinkRouter.ets', 'navigation/AppRoutes.ets']) {
     run(read(path).replace(/^import .*;\s*$/gm, '').replace(/^export /gm, ''));
   }
   run(searchSource.slice(searchSource.indexOf('const SEARCH_FLOW_TOPIC_DETAIL'), searchSource.indexOf('@Component')));
@@ -70,7 +72,8 @@ function fixture() {
   const stack = [];
   const page = Object.assign(new Search(), {
     ...props, onConsumeOverlayBack: props.onConsumeOverlayBack ?? (() => false), composerVisible: false,
-    navPathStack: { pushPath: entry => stack.push(entry), pop: () => stack.pop(), size: () => stack.length }
+    navPathStack: { pushPath: entry => stack.push(entry), pop: () => stack.pop(), size: () => stack.length,
+      getParamByIndex: index => stack[index]?.param }
   });
   const Index = run(`class Index { ${method(indexSource, 'onBackPress')} }; Index`);
   const index = Object.assign(new Index(), {
@@ -229,3 +232,28 @@ for (const [kind, title] of [['following', 'alice 关注的人'], ['followers', 
     assert.equal(s.stack.length, 0); assert.equal(s.closes(), 0);
   });
 }
+
+
+test('search profile web links return through document history, then to the same profile and search', () => {
+  const s = fixture();
+  s.page.openUserProfile('reader', '', '', 7);
+  const profile = s.stack.at(-1);
+  s.renderTop().props.onOpenWeb('//example.test/a?b#c', 'Profile');
+  const web = s.renderTop();
+  assert.equal(web.name, 'WebDestination');
+  assert.deepEqual(plain(web.props.param), { url: 'https://example.test/a?b#c', title: 'Profile' });
+  let webHistory = 2;
+  web.props.onBackReady(() => webHistory-- > 0);
+  web.props.onOpenDoh();
+  assert.equal(s.renderTop().name, 'DohSettingsPage');
+  s.page.handleBackTickChanged();
+  assert.equal(webHistory, 2);
+  s.page.handleBackTickChanged();
+  s.page.handleBackTickChanged();
+  assert.equal(s.stack.at(-1).name, 'web');
+  s.page.handleBackTickChanged();
+  assert.equal(s.stack.at(-1), profile);
+  s.page.handleBackTickChanged();
+  assert.equal(s.stack.length, 0);
+  assert.equal(s.closes(), 0);
+});

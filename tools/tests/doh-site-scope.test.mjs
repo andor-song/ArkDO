@@ -48,6 +48,7 @@ function fixture(selected = 'linux', persisted = new Map()) {
   load('services/site/ForumProvider.ets', ['ForumProvider']);
   load('services/site/ForumPrefs.ets', ['ForumPrefs']);
   load('services/site/CurrentSite.ets', ['CurrentSite']);
+  load('services/network/PublicDnsPolicy.ets', ['validDohEndpoint']);
   load('services/network/DohProfiles.ets', ['DohProfiles', 'DohResolveMode', 'PREF_KEY_SERVERS', 'PREF_KEY_ACTIVE_ID',
     'PREF_KEY_ENABLED', 'PREF_KEY_MODE', 'DOH_EDGE_ID', 'DOH_EDGE_URL', 'DOH_BUILTIN_ID', 'DOH_BUILTIN_URL',
     'DOH_ALI_ID', 'DOH_ALI_URL', 'DOH_360_ID', 'DOH_DNSPOD_ID']);

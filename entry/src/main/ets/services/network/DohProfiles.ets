@@ -51,6 +51,12 @@ export interface DohServer {
   builtin: boolean;
 }
 
+// server 缺省表示用户明确关闭 DoH；读取失败由 undefined 表示。
+export interface DohSelection {
+  mode: DohResolveMode;
+  server?: DohServer;
+}
+
 // 仅负责解析预设与读取配置，不初始化 Web 引擎，也不修改用户的网络选择。
 export class DohProfiles {
   /** @throws { Error } 存储不可用；调用方捕获并保留默认配置。 */
@@ -60,25 +66,28 @@ export class DohProfiles {
 
   // 仅使用持久设置，不受 ArkWeb 临时验证模式影响。
   static publicReadDns(context: common.Context): PublicDnsPolicy {
+    const selected: DohSelection | undefined = DohProfiles.readSelection(context);
+    if (!selected) return undefined;
+    if (!selected.server) return '';
+    return selected.mode === DohResolveMode.AUTO ? selected.server.url : { endpoint: selected.server.url };
+  }
+
+  static readSelection(context: common.Context): DohSelection | undefined {
     try {
       const store: preferences.Preferences = DohProfiles.getStore(context);
       const enabled = store.getSync(PREF_KEY_ENABLED, false);
-      if (enabled === false) {
-        return '';
-      }
+      if (enabled === false) return { mode: DohResolveMode.SECURE_ONLY };
       const mode = store.getSync(PREF_KEY_MODE, DohResolveMode.SECURE_ONLY);
       if (enabled !== true || (mode !== DohResolveMode.AUTO && mode !== DohResolveMode.SECURE_ONLY)) {
         return undefined;
       }
-      const id: string = store.getSync(PREF_KEY_ACTIVE_ID, '') as string;
-      const raw: string = store.getSync(PREF_KEY_SERVERS, '') as string;
-      if (typeof id !== 'string' || !id.trim() || typeof raw !== 'string') {
-        return undefined;
-      }
-      // 访客请求只能使用实际保存的唯一选项，不能把损坏的配置修复为另一台解析器。
-      const matches: DohServer[] = DohProfiles.parseServers(raw, false).filter((item: DohServer): boolean => item.id === id);
+      const id = store.getSync(PREF_KEY_ACTIVE_ID, '');
+      const raw = store.getSync(PREF_KEY_SERVERS, '');
+      if (typeof id !== 'string' || !id.trim() || typeof raw !== 'string') return undefined;
+      // 使用实际保存的唯一选项，避免损坏的配置被替换成另一台解析器。
+      const matches: DohServer[] = DohProfiles.parseServers(raw, false).filter((item: DohServer) => item.id === id);
       if (matches.length !== 1 || !validDohEndpoint(matches[0].url)) return undefined;
-      return mode === DohResolveMode.AUTO ? matches[0].url : { endpoint: matches[0].url };
+      return { mode: mode, server: matches[0] };
     } catch (_) {
       return undefined;
     }

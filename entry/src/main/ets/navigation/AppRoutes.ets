@@ -1,7 +1,9 @@
+import { WebAddress } from '../services/content/WebAddress';
 import { RedEnvelopeLink } from '../services/credit/RedEnvelopeLink';
 
 export enum AppRouteName {
   TOPIC_DETAIL = 'topicDetail',
+  WEB = 'web',
   PROFILE = 'profile',
   SETTINGS = 'settings',
   DOH_SETTINGS = 'dohSettings',
@@ -50,6 +52,23 @@ export enum AppRouteName {
   LDC_CREDIT = 'ldcCredit',
   CREDIT_HISTORY = 'creditHistory',
   RED_ENVELOPE = 'redEnvelope'
+}
+
+export interface WebRouteParam {
+  url: string;
+  title: string;
+}
+
+export function buildWebRouteParam(url: string, title: string = ''): WebRouteParam | undefined {
+  const address: string | undefined = WebAddress.resolve(url);
+  return address ? { url: address, title } : undefined;
+}
+
+export function isWebRouteParam(param: Object | undefined): boolean {
+  if (!param) return false;
+  const candidate: WebRouteParam = param as WebRouteParam;
+  return typeof candidate.url === 'string' && WebAddress.absolute(candidate.url) !== undefined &&
+    typeof candidate.title === 'string';
 }
 
 export interface TopicDetailRouteParam {

@@ -8,9 +8,9 @@ function fixture() {
     AppConstants: { BASE_URL: 'https://linux.do' }, LinuxDoConstants: { CREDIT_BASE_URL: 'https://credit.linux.do' },
     NavPathInfo: class { constructor(name, param) { Object.assign(this, { name, param }); } },
     PushNotificationNavigationEventBus: { clearPending() {} }, describePushNotificationRoute: () => '',
-    Log: { i() {} }, LOG_TAG: '', SEARCH_FLOW_WEB: 'searchWeb'
+    Log: { i() {} }, LOG_TAG: '', url: { URL: { parseURL: address => new URL(address) } }
   });
-  for (const file of ['services/credit/RedEnvelopeLink', 'services/content/LinkRouter', 'navigation/AppRoutes']) f.load(file);
+  for (const file of ['services/credit/RedEnvelopeLink', 'services/content/WebAddress', 'services/content/LinkRouter', 'navigation/AppRoutes']) f.load(file);
   return { f, paths, notices, router: f.run('LinkRouter') };
 }
 
@@ -26,7 +26,7 @@ test('local references and protocol-relative links resolve without changing the 
     '/u/..', '/u/%2Fa', '/t/42/7/unrecognized', '/t/999999999999999999999', '/t/42/0']) {
     assert.equal(router.resolve(link).kind, 'web', link);
   }
-  for (const bad of ['javascript:alert(1)', '///other.test/u/a', '/\\other.test/t/1', '/u/ab\ncd']) {
+  for (const bad of ['javascript:alert(1)', '///other.test/u/a', '/\\other.test/t/1', '/u/ab\ncd', 'https://user:pass@linux.do/t/42', '/t/42\n']) {
     assert.equal(router.resolve(bad).url, '', bad);
   }
 });
@@ -53,18 +53,21 @@ for (const entry of ['body', 'search', 'push']) test(`${entry}: native user sect
 });
 
 
-test('search hands ordinary links to the system without stacking a new view or closing results', () => {
+test('search opens web links on its own stack and delegates attachments', () => {
   const { f, paths } = fixture();
-  const Search = f.run(`class Search { ${method(readEts('views/components/SearchFlow'), 'handleOpenLink')} }; Search`);
-  const external = [], downloads = [];
+  const source = readEts('views/components/SearchFlow');
+  const Search = f.run(`class Search { ${method(source, 'handleOpenLink')} ${method(source, 'openWebPage')} }; Search`);
+  const downloads = [];
   const page = Object.assign(new Search(), {
-    navPathStack: { pushPath: route => paths.push(route) },
-    onOpenExternalLink: address => external.push(address), onOpenLink: address => downloads.push(address)
+    navPathStack: { pushPath: route => paths.push(route) }, onOpenLink: address => downloads.push(address)
   });
-  for (const address of ['//example.test/a?b#c', '/unknown?key=value', 'javascript:alert(1)', '/uploads/abc']) {
+  const addresses = ['//example.test/a?b#c', '/unknown?key=value', 'https://hb.lafi.sh/share?id=3#envelope'];
+  for (const address of [...addresses, 'javascript:alert(1)', 'https://user:pass@linux.do/t/42', '/uploads/abc']) {
     page.handleOpenLink(address);
   }
-  assert.deepEqual(external, ['https://example.test/a?b#c', 'https://linux.do/unknown?key=value']);
+  assert.deepEqual(paths.map(route => [route.name, route.param.url]), [
+    ['web', 'https://example.test/a?b#c'], ['web', 'https://linux.do/unknown?key=value'],
+    ['web', 'https://hb.lafi.sh/share?id=3#envelope']
+  ]);
   assert.deepEqual(downloads, ['/uploads/abc']);
-  assert.deepEqual(paths, []);
 });

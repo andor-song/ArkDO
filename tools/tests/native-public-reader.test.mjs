@@ -13,10 +13,10 @@ function fixture() {
       destroy() { record.destroyed++; }
     };
   } };
-  const f = uiFixture({ http, LINUX_DO_HOST: 'linux.do', AppConstants: { BASE_URL: 'https://linux.do' } });
+  const f = uiFixture({ http, url: { URL: { parseURL: address => new URL(address) } }, LINUX_DO_HOST: 'linux.do', AppConstants: { BASE_URL: 'https://linux.do' } });
   for (const path of ['network/NetworkTypes', 'network/NetworkResults', 'content/HtmlContentUtils',
     'content/html/HtmlLexer', 'content/html/HtmlAttrs', 'content/RichContentTypes', 'content/InlineHtmlParser',
-    'credit/RedEnvelopeLink', 'content/LinkRouter', 'topic/PublicMedia', 'topic/PublicPostText', 'topic/PublicPageValidator',
+    'credit/RedEnvelopeLink', 'content/WebAddress', 'content/LinkRouter', 'topic/PublicMedia', 'topic/PublicPostText', 'topic/PublicPageValidator',
     'network/PublicForumPath', 'network/PublicDnsPolicy', 'network/DohResolver', 'network/StrictDohRequest', 'network/PublicJsonRequest', 'topic/PublicTopicReader']) {
     f.load(`services/${path}`);
   }

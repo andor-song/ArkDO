@@ -6,7 +6,7 @@ function rootFixture() {
   const f = uiFixture({ TAB_CATEGORY: 0, SiteCapabilities: { ecosystemSites: true },
     AppConstants: { HOST: 'linux.do', BASE_URL: 'https://linux.do' }, LOG_TAG: '[Test]', Log: { i() {} } });
   f.context.url = { URL: { parseURL: address => new URL(address) } };
-  f.load('services/content/SystemLink');
+  f.load('services/content/WebAddress');
   f.load('services/site/SiteUrl'); f.load('navigation/AppRoutes');
   f.load('services/credit/RedEnvelopeLink'); f.load('services/content/LinkRouter');
   const pushSource = readEts('services/push/PushNotificationNavigation').replace(/^import .*$/gm, '').replace(/^export /gm, '');
@@ -83,31 +83,33 @@ test('saved forum and site routes are not mounted by the release navigation buil
   const settings = f.nodes.find(n => n.name === 'SettingsPage'); assert.ok(settings);
   assert.equal(settings.args[0].onOpenForums, undefined); assert.equal(settings.args[0].onOpenSites, undefined);
 });
-test('ordinary web links leave the current route intact when handed to the system', () => {
+test('web links push into the main stack and preserve the full destination', () => {
   const f = rootFixture();
-  f.page.openWebPage('https://example.test/article', '文章');
-  assert.deepEqual(f.external, [['https://example.test/article', false]]);
-  assert.deepEqual(f.routes, []);
+  for (const [input, expected] of [
+    ['/latest?q=1#top', 'https://linux.do/latest?q=1#top'],
+    ['//example.test/a?b#c', 'https://example.test/a?b#c'],
+    ['https://credit.linux.do/trade', 'https://credit.linux.do/trade'],
+    ['https://hb.unsnow.org/redpacket/2', 'https://hb.unsnow.org/redpacket/2']
+  ]) {
+    f.page.openWebPage(input, '文章');
+    const { name, param } = f.routes.at(-1);
+    assert.equal(name, 'web');
+    assert.equal(param.url, expected);
+    assert.equal(param.title, '文章');
+  }
+  assert.deepEqual(f.external, []);
 });
 
-test('malformed and credentialed links never reach the system handler', () => {
+test('unsafe and credentialed addresses never enter the main stack', () => {
   const f = rootFixture();
-  for (const address of ['javascript:alert(1)', 'https:///example.test/x', 'https://linux.do@evil.test/x',
+  for (const address of ['javascript:alert(1)', 'data:text/html,test', 'file:///tmp/test',
+    'https:///example.test/x', 'https://linux.do@evil.test/x', 'https://user:pass@linux.do/t/42',
     'https://@example.test/x', 'https://example.test\\@linux.do/', 'https://%6cinux.do/t/42',
     'https://example.test/x\ny', 'https://example.test:99999/', 'https://:443/']) {
     f.page.openWebPage(address);
   }
   assert.deepEqual(f.external, []);
   assert.deepEqual(f.routes, []);
-});
-
-test('system handler failure leaves the route intact and tells the user', async () => {
-  const f = rootFixture();
-  f.ability.openLink = async () => { throw new Error('no handler'); };
-  f.page.openWebPage('http://example.test/article');
-  await new Promise(resolve => setImmediate(resolve));
-  assert.deepEqual(f.routes, []);
-  assert.match(f.notices.at(-1), /无法打开|未能打开/);
 });
 test('old foreign push cannot switch site or open the same numeric topic on Linux.DO', () => {
   const f = rootFixture();
@@ -198,7 +200,7 @@ test('Linux HTTPS legacy wrappers, raw URL data and native deep links still reac
   assert.equal(f.cleared.length, f.opened.length); assert.equal(f.opened.at(-3)[3], 3);
 });
 
-test('Discourse payload retains title and floor and unsupported deep links require a tap to open externally', () => {
+test('Discourse payload retains title and floor and unsupported Linux deep links require a tap to open inside the app', () => {
   const f = rootFixture(), route = f.parseDiscourse({ url: '/t/42/7', title: '原始标题', base_url: 'https://linux.do' });
   assert.ok(route); f.page.handlePushNotificationRoute(route);
   assert.deepEqual(f.opened, [[42, undefined, '原始标题', 7, true]]); assert.deepEqual(f.markedRead, [[42, 7]]);
@@ -208,7 +210,9 @@ test('Discourse payload retains title and floor and unsupported deep links requi
   assert.deepEqual(f.routes, []); assert.deepEqual(f.external, []); assert.equal(f.cleared.length, 3);
   assert.equal(f.dialogs.length, 1);
   f.dialogs[0].secondaryButton.action();
-  assert.deepEqual(f.external, [['https://linux.do/latest', false]]);
+  assert.deepEqual(f.external, []);
+  assert.equal(f.routes.at(-1).name, 'web');
+  assert.equal(f.routes.at(-1).param.url, 'https://linux.do/latest');
 });
 
 test('real topic routing does not mistake a slugless topic ID for a slug and its floor for the topic', () => {

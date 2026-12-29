@@ -29,13 +29,15 @@ test('root routes the center and only valid envelope IDs open details',()=>{
  const Page=f.run(`class Page {${lower(method(readEts('views/pages/RootTabPage'),'NavDestinationBuilder'))}}; Page`);
  for(const name of ['CreditHistoryPage','LdcCreditPage'])f.context[name]=f.component(name);
  const routes=[];f.context.NavPathInfo=class{constructor(name,param){Object.assign(this,{name,param});}};
- const page=Object.assign(new Page(),{navPathStack:{pushPath:r=>routes.push(r)},popNavigation(){}});
+ const page=Object.assign(new Page(),{navPathStack:{pushPath:r=>routes.push(r)},popNavigation(){},openWebPage:(...args)=>routes.push(args)});
  page.NavDestinationBuilder(f.run('AppRouteName.LDC_CREDIT'),{startLogin:false});
  f.nodes.find(n=>n.name==='LdcCreditPage').args[0].onOpenHistory();assert.equal(routes[0].name,f.run('AppRouteName.CREDIT_HISTORY'));
  page.NavDestinationBuilder(routes[0].name,undefined);const center=f.nodes.find(n=>n.name==='CreditHistoryPage');assert.ok(center);
  center.args[0].onOpenEnvelope('123');assert.equal(routes[1].param.id,'123');
  center.args[0].onOpenEnvelope('1/claim');assert.equal(routes.length,2);
  center.args[0].onLogin();assert.equal(routes[2].param.startLogin,true);
+ center.args[0].onOpenWeb('https://credit.linux.do/trade','Credit 交易');
+ assert.deepEqual(routes[3],['https://credit.linux.do/trade','Credit 交易']);
 });
 test('envelope summaries label total and creation time; only their IDs open details',()=>{
  const f=fixture(['EnvelopeRow','dateLabel']),opened=[];Object.assign(f.page,{tab:f.run('CreditHistoryTab.RECEIVED'),onOpenEnvelope:id=>opened.push(id)});
@@ -50,10 +52,13 @@ test('transaction rows display type-derived direction and status with no envelop
   const labels=f.nodes.filter(n=>n.name==='Text').map(n=>n.args[0]).join('\n');assert.match(labels,type==='red_envelope_send'?/-2\.10/:/\+2\.10/);assert.match(labels,/处理中/);assert.equal(f.nodes.some(n=>n.props.onClick),false);
  }
 });
-test('official sending uses the fixed external trade link, never the internal router or payment fields',async()=>{
- const f=fixture(['openOfficialTrade']);const links=[];Object.assign(f.page,{getUIContext:()=>({getHostContext:()=>({openLink:async(...x)=>links.push(x)})}),externalError:''});
- f.context.LinkRouter={resolve:()=>{throw new Error('must not route inside App');}};await f.page.openOfficialTrade();assert.equal(links[0][0],'https://credit.linux.do/trade');assert.equal(links[0][1].appLinkingOnly,false);
- f.page.getUIContext=()=>({getHostContext:()=>({openLink:async()=>{throw new Error('no handler');}})});await f.page.openOfficialTrade();assert.match(f.page.externalError,/credit\.linux\.do\/trade/);
+test('official sending opens the fixed trade URL inside the app',()=>{
+ const f=fixture(['OfficialEntry','openOfficialTrade']),links=[];
+ f.page.onOpenWeb=(...args)=>links.push(args);
+ f.page.OfficialEntry();
+ const button=f.nodes.find(n=>n.name==='Button'&&n.props.onClick);assert.ok(button);button.props.onClick();
+ assert.deepEqual(links,[['https://credit.linux.do/trade','Credit 交易']]);
+ assert.ok(f.nodes.some(n=>n.name==='Text'&&String(n.args[0]).includes('应用内')));
 });
 test('history only loads after user-info verification and ignores stale document verification',async()=>{
  const f=fixture(['verifyOwner']),owners=[],loads=[];let resolve;f.context.LdcCreditService=class{getUserInfo(){return new Promise(r=>resolve=r);}};

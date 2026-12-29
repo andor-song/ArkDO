@@ -143,7 +143,7 @@ export struct RedEnvelopePage {
                   .width('100%')
                   .accessibilityText(this.hostError || this.message)
               }
-              Button('在网页中查看', { type: ButtonType.Normal })
+              Button('在应用内查看网页', { type: ButtonType.Normal })
                 .fontSize(14)
                 .fontColor(this.accent.color)
                 .backgroundColor(Color.Transparent)

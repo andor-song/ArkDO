@@ -1,3 +1,5 @@
+import { WebDestination } from '../pages/WebViewPage';
+import { DohSettingsPage } from '../pages/DohSettingsPage';
 import { buildUserSectionPath } from '../../navigation/UserSectionRoute';
 import { Topic } from '../../models/Topic';
 import { User } from '../../models/User';
@@ -7,11 +9,13 @@ import {
   BadgesRouteParam,
   buildActivityRouteParam,
   buildBadgesRouteParam,
+  buildDohSettingsRouteParam,
   buildFollowListRouteParam,
   buildSolvedRouteParam,
   buildTopicDetailRouteParam,
   buildUserHistoryRouteParam,
   buildUserProfileRouteParam,
+  buildWebRouteParam,
   isActivityRouteParam,
   isBadgesRouteParam,
   isFollowListRouteParam,
@@ -19,11 +23,13 @@ import {
   isTopicDetailRouteParam,
   isUserHistoryRouteParam,
   isUserProfileRouteParam,
+  isWebRouteParam,
   FollowListRouteParam,
   SolvedRouteParam,
   TopicDetailRouteParam,
   UserHistoryRouteParam,
-  UserProfileRouteParam
+  UserProfileRouteParam,
+  WebRouteParam
 } from '../../navigation/AppRoutes';
 import { LinkRouter, LinkTarget, LinkTargetKind } from '../../services/content/LinkRouter';
 import { ArkWebNetworkBridge } from '../../services/network/ArkWebNetworkBridge';
@@ -62,10 +68,12 @@ export struct SearchFlow {
   onOpenChallenge: () => void = () => {};
   onOpenImages: (images: ViewerImage[], startIndex: number) => void = () => {};
   onOpenLink: (url: string) => void = () => {};
-  onOpenExternalLink: (url: string) => void = () => {};
+  onDohApplied: () => void = () => {};
   onOpenUser: (user: User) => void = () => {};
 
   private navPathStack: NavPathStack = new NavPathStack();
+  private webBackRoute?: WebRouteParam;
+  private webBack?: () => boolean;
 
   build() {
     Navigation(this.navPathStack) {
@@ -174,8 +182,8 @@ export struct SearchFlow {
           onOpenUser: (username: string, displayName: string, avatarTemplate: string, userId: number) => {
             this.openUserProfile(username, displayName, avatarTemplate, userId);
           },
-          onOpenWeb: (url: string) => {
-            this.onOpenExternalLink(url);
+          onOpenWeb: (url: string, title?: string) => {
+            this.openWebPage(url, title);
           },
           // 简介/网站里的链接:可能是站内帖子、他人主页,也可能是外站,交给搜索栈内的统一路由。
           onOpenLink: (url: string) => {
@@ -284,9 +292,26 @@ export struct SearchFlow {
         searchHost: true,
         onBack: () => { this.consumeBack(); },
         onOpenWeb: (url: string) => {
-          this.onOpenExternalLink(url);
+          this.openWebPage(url);
         }
       })
+    } else if (name === AppRouteName.WEB && isWebRouteParam(param)) {
+      WebDestination({
+        param: param as WebRouteParam,
+        onClose: () => { this.popWebPage(); },
+        onBackReady: (handler: () => boolean) => {
+          this.webBackRoute = param as WebRouteParam;
+          this.webBack = handler;
+        },
+        onOpenDoh: () => { this.navPathStack.pushPath(new NavPathInfo(AppRouteName.DOH_SETTINGS, buildDohSettingsRouteParam('web'))); }
+      })
+    } else if (name === AppRouteName.DOH_SETTINGS) {
+      NavDestination() {
+        DohSettingsPage({ onBack: () => { this.consumeBack(); }, onDohApplied: () => { this.onDohApplied(); } })
+      }
+      .hideTitleBar(true)
+      .onBackPressed(() => this.consumeBack())
+      .backgroundColor($r('app.color.page_bg'))
     } else {
       NavDestination() {
         Column() {
@@ -336,10 +361,21 @@ export struct SearchFlow {
       return true;
     }
     if (this.navPathStack.size() > 0) {
+      if (this.webBackRoute && this.navPathStack.getParamByIndex(this.navPathStack.size() - 1) === this.webBackRoute) {
+        if (this.webBack?.()) return true;
+        this.popWebPage();
+        return true;
+      }
       this.navPathStack.pop();
       return true;
     }
     return false;
+  }
+
+  private popWebPage(): void {
+    this.webBack = undefined;
+    this.webBackRoute = undefined;
+    this.navPathStack.pop();
   }
 
   private closeSearchFlow(): void {
@@ -379,7 +415,12 @@ export struct SearchFlow {
     if (target.url.length === 0) {
       return;
     }
-    this.onOpenExternalLink(target.url);
+    this.openWebPage(target.url);
+  }
+
+  private openWebPage(url: string, title: string = ''): void {
+    const param: WebRouteParam | undefined = buildWebRouteParam(url, title);
+    if (param) this.navPathStack.pushPath(new NavPathInfo(AppRouteName.WEB, param));
   }
 
   // 帖子详情里点头像也走站内 push,与「搜索结果点用户」一致:
