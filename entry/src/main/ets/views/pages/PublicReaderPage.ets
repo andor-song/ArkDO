@@ -91,6 +91,10 @@ export struct PublicReaderPage {
       this.message = result.error?.userReason || '无法加载话题列表。';
       return;
     }
+    // 304 仅确认首屏未变，不能把已翻页的列表和下一页游标重置为首屏。
+    if (reset && result.statusCode === 304 && this.topics.length > 0) {
+      return;
+    }
     const previous: PublicTopic[] = reset ? [] : this.topics;
     const seen: Set<number> = new Set<number>(previous.map((row: PublicTopic): number => row.id));
     const fresh: PublicTopic[] = result.data.topics.filter((row: PublicTopic): boolean => !seen.has(row.id));
@@ -110,6 +114,9 @@ export struct PublicReaderPage {
       }
       if (!detail.success || !detail.data) {
         this.message = detail.error?.userReason || '无法加载话题。';
+        return;
+      }
+      if (detail.statusCode === 304 && this.posts.length > 0) {
         return;
       }
       this.revision++;

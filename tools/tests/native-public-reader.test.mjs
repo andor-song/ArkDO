@@ -14,14 +14,15 @@ function fixture() {
     };
   } };
   const f = uiFixture({ http, LINUX_DO_HOST: 'linux.do', AppConstants: { BASE_URL: 'https://linux.do' } });
-  for (const path of ['network/NetworkTypes', 'network/NetworkResults', 'content/HtmlContentUtils', 'topic/PublicTopicReader']) {
+  for (const path of ['network/NetworkTypes', 'network/NetworkResults', 'content/HtmlContentUtils',
+    'topic/PublicPageValidator', 'topic/PublicTopicReader']) {
     f.load(`services/${path}`);
   }
   const Reader = f.run('PublicTopicReader');
   const settings = { dns: '' };
   const reader = new Reader(() => settings.dns);
-  const respond = (body, status = 200, type = 'application/json; charset=utf-8') => queue.push(() => ({
-    responseCode: status, header: { 'Content-Type': type }, result: typeof body === 'string' ? body : JSON.stringify(body)
+  const respond = (body, status = 200, type = 'application/json; charset=utf-8', headers = {}) => queue.push(() => ({
+    responseCode: status, header: { 'Content-Type': type, ...headers }, result: typeof body === 'string' ? body : JSON.stringify(body)
   }));
   return { f, requests, queue, reader, respond, settings };
 }
@@ -124,7 +125,7 @@ function pageFixture(topicId = 0) {
   const fx = fixture(), src = readEts('views/pages/PublicReaderPage');
   const Page = fx.f.run(`class Page { ${['load', 'loadList', 'loadDetail', 'aboutToDisappear'].map(name => method(src, name)).join('\n')} }; Page`);
   const page = Object.assign(new Page(), { topicId, reader: fx.reader, topics: [], posts: [], remaining: [],
-    searchTerm: '', loading: false, nextPage: 0, epoch: 0, more: false, message: '', title: '' });
+    searchTerm: '', loading: false, nextPage: 0, epoch: 0, revision: 0, more: false, message: '', title: '' });
   return { ...fx, page };
 }
 
@@ -201,4 +202,83 @@ test('search result pages retry the current 1-based page, dedupe and never mix i
   assert.deepEqual(requests.map(r => r.url.replace('https://linux.do', '')),
     ['/search.json?q=arkui', '/search.json?q=arkui&page=2', '/search.json?q=arkui&page=2']);
   respond({ topics: [] }); await page.load(true); assert.equal(page.topics.length, 0);
+});
+
+const validator = { ETag: 'W/"guest.v1"', 'Cache-Control': 'no-cache' };
+test('only the current public head page is revalidated; search and pagination never get its validator', async () => {
+  const { reader, respond, requests, settings } = fixture();
+  respond(latest, 200, undefined, validator); assert.ok((await reader.latest(0)).success);
+  respond(latest); await reader.latest(1);
+  respond(searchResponse, 200, undefined, validator); await reader.search('ArkUI', 1);
+  respond('', 304); assert.equal((await reader.search('ArkUI', 1)).success, false);
+  assert.ok(requests.every(r => !r.options.header['If-None-Match']));
+  respond('', 304); const result = await reader.latest(0);
+  assert.equal(requests.at(-1).options.header['If-None-Match'], validator.ETag);
+  assert.equal(result.statusCode, 304); assert.equal(result.data.topics[0].id, 42);
+  settings.dns = 'https://dns.test/dns-query'; respond('', 304);
+  assert.equal((await reader.latest(0)).success, false); assert.equal(requests.at(-1).options.header['If-None-Match'], undefined);
+});
+
+test('public detail validators are short-lived, bounded, page-local and discarded on denial', async () => {
+  const { f, reader, respond, requests } = fixture();
+  let now = 1000; f.context.Date = { now: () => now };
+  const detail = { ...topic, post_stream: { posts: [post], stream: [88, 89] } };
+  respond(detail, 200, undefined, validator); await reader.detail(42);
+  respond('', 304, undefined, validator); assert.equal((await reader.detail(42)).data.posts[0].floor, 1);
+  respond({}, 403); assert.equal((await reader.detail(42)).success, false);
+  respond('', 304); assert.equal((await reader.detail(42)).success, false);
+  assert.equal(requests.at(-1).options.header['If-None-Match'], undefined);
+  respond(detail, 200, undefined, validator); await reader.detail(42);
+  respond('', 304); assert.equal((await reader.detail(43)).success, false);
+  assert.equal(requests.at(-1).options.header['If-None-Match'], undefined);
+  respond(detail, 200, undefined, validator); await reader.detail(42); now += 301000;
+  respond('', 304); assert.equal((await reader.detail(42)).success, false);
+  assert.equal(requests.at(-1).options.header['If-None-Match'], undefined);
+  respond({ ...detail, title: 'a'.repeat(300000) }, 200, undefined, validator); await reader.detail(42);
+  respond('', 304); assert.equal((await reader.detail(42)).success, false);
+  assert.equal(requests.at(-1).options.header['If-None-Match'], undefined);
+});
+
+test('unsuitable response metadata cannot be stored or forwarded as conditional headers', async () => {
+  const { reader, respond, requests } = fixture();
+  for (const headers of [{ 'Cache-Control': 'max-age=0, private' }, { 'Cache-Control': 'No-Store' },
+    { 'Set-Cookie': 'x' }, { Vary: 'Cookie' }, { ETag: 'no-quotes' }, { ETag: '"ok"\r\n' }, { ETag: '"ok"\r\nTest: a' }]) {
+    respond(latest, 200, undefined, { ...validator, ...headers }); await reader.latest(0);
+    respond('', 304); assert.equal((await reader.latest(0)).success, false);
+    assert.equal(requests.at(-1).options.header['If-None-Match'], undefined);
+  }
+  respond(latest, 200, undefined, validator); await reader.latest(0);
+  respond('', 304, undefined, { ETag: '"other-version"' }); assert.equal((await reader.latest(0)).success, false);
+});
+
+test('not-modified refresh preserves loaded pages, row identity and reply cursor, while changed heads replace them', async () => {
+  const list = pageFixture();
+  list.respond(latest, 200, undefined, validator); await list.page.load(true);
+  list.respond({ topic_list: { topics: [{ ...topic, id: 43 }] } }); await list.page.load(false);
+  const rows = list.page.topics;
+  list.respond('', 304); await list.page.load(true);
+  assert.equal(list.page.topics, rows); assert.equal(list.page.revision, 1);
+  assert.equal(list.page.nextPage, 2); assert.equal(list.page.more, false);
+  list.respond(latest); await list.page.load(true);
+  assert.equal(list.page.topics.length, 1); assert.equal(list.page.nextPage, 1); assert.equal(list.page.revision, 2);
+  const detail = pageFixture(42);
+  detail.respond({ ...topic, post_stream: { posts: [post], stream: [88, 89] } }, 200, undefined, validator);
+  await detail.page.load(true);
+  detail.respond({ post_stream: { posts: [{ ...post, id: 89, post_number: 2 }] } }); await detail.page.load(false);
+  const posts = detail.page.posts;
+  detail.respond('', 304); await detail.page.load(true);
+  assert.equal(detail.page.posts, posts); assert.equal(detail.page.revision, 1);
+  assert.equal(detail.page.remaining.length, 0); assert.equal(detail.page.more, false);
+});
+
+test('conditional responses that arrive after expiry or change cache eligibility are discarded', async () => {
+  const { reader, f, respond, queue } = fixture();
+  let now = 1000; f.context.Date = { now: () => now };
+  for (const meta of [{ 'Set-Cookie': 'x' }, { 'Cache-Control': 'private' }, { Vary: '*' }, { ETag: ['invalid'] }]) {
+    respond(latest, 200, undefined, validator); await reader.latest(0);
+    respond('', 304, undefined, meta); assert.equal((await reader.latest(0)).success, false);
+  }
+  respond(latest, 200, undefined, validator); await reader.latest(0);
+  queue.push(() => { now += 300000; return { responseCode: 304, header: {} }; });
+  assert.equal((await reader.latest(0)).success, false);
 });

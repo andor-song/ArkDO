@@ -3,6 +3,7 @@ import { http } from '@kit.NetworkKit';
 import { AppConstants, LINUX_DO_HOST } from '../../common/constants/AppConstants';
 import { decodeHtmlEntities, htmlToPlainText } from '../content/HtmlContentUtils';
 import { ChallengeState, NetworkErrorCode, NetworkFailureKind, NetworkResult } from '../network/NetworkTypes';
+import { headerValue, PublicPageValidator } from './PublicPageValidator';
 import { unexpectedResponse } from '../network/NetworkResults';
 import {
   DiscourseLatestResponse, DiscoursePost, DiscourseSearchPost, DiscourseSearchResponse, DiscourseTopic,
@@ -75,14 +76,7 @@ function denied<T>(code: number): NetworkResult<T> {
 }
 
 function isJson(headers: Object): boolean {
-  const values: Record<string, string> = headers as Record<string, string>;
-  for (const key of Object.keys(values)) {
-    if (key.toLowerCase() === 'content-type') {
-      const value: string = values[key];
-      return typeof value === 'string' && value.split(';')[0].trim().toLowerCase() === 'application/json';
-    }
-  }
-  return false;
+  return headerValue(headers, 'content-type').split(';')[0].trim().toLowerCase() === 'application/json';
 }
 
 function mapTopics(source?: DiscourseTopic[]): PublicTopic[] | undefined {
@@ -164,6 +158,8 @@ function mapPosts(topicId: number, source?: DiscoursePost[], requested?: number[
 // 每个页面独立持有一个实例，不实现可写的 JsonNetworkClient，也不接受外部 URL。
 export class PublicTopicReader {
   private active?: http.HttpRequest;
+  private listHead = new PublicPageValidator<PublicList>();
+  private detailHead = new PublicPageValidator<PublicDetail>();
   private dns: () => string | undefined;
 
   constructor(dns: () => string | undefined) {
@@ -189,7 +185,7 @@ export class PublicTopicReader {
       }
       // more_topics_url 只表示是否还有下一页，绝不作为请求地址。
       return { topics, hasMore: topics.length > 0 && typeof list.more_topics_url === 'string' && !!list.more_topics_url };
-    });
+    }, page === 0 ? this.listHead : undefined);
   }
 
   async search(term: string, page: number): Promise<NetworkResult<PublicList>> {
@@ -231,7 +227,7 @@ export class PublicTopicReader {
         }
       }
       return { title: decodeHtmlEntities(topic.title), posts, remaining };
-    });
+    }, this.detailHead);
   }
 
   async replies(topicId: number, ids: number[]): Promise<NetworkResult<PublicPost[]>> {
@@ -250,7 +246,8 @@ export class PublicTopicReader {
       });
   }
 
-  private async read<T>(path: string, parse: (raw: string) => T | undefined): Promise<NetworkResult<T>> {
+  private async read<T>(path: string, parse: (raw: string) => T | undefined,
+    validator?: PublicPageValidator<T>): Promise<NetworkResult<T>> {
     const dns: string | undefined = this.dns();
     if (dns === undefined || (dns !== '' && !/^https:\/\/[^/\s@?#]+(?:\/[^\s#]*)?$/.test(dns))) {
       return stopped<T>('当前 DNS 配置不支持公开阅读。为避免降级，未发起请求。');
@@ -263,8 +260,13 @@ export class PublicTopicReader {
       request = http.createHttp();
       this.active = request;
       request.enableAutoCookie(false);
+      const header: Record<string, string> = { 'Accept': 'application/json' };
+      const previous = validator?.take(path, dns);
+      if (previous) {
+        header['If-None-Match'] = previous.etag;
+      }
       const options: http.HttpRequestOptions = {
-        method: http.RequestMethod.GET, header: { 'Accept': 'application/json' },
+        method: http.RequestMethod.GET, header,
         connectTimeout: 8000, readTimeout: 15000, usingCache: false, reuseConnections: true,
         maxRedirects: 0, maxLimit: 5 * 1024 * 1024, expectDataType: http.HttpDataType.STRING
       };
@@ -275,6 +277,9 @@ export class PublicTopicReader {
       if (this.active !== request || AppConstants.BASE_URL !== ORIGIN || this.dns() !== dns) {
         return stopped<T>('连接配置已变更，请重新加载。');
       }
+      if (response.responseCode === 304 && previous && validator && validator.confirm(previous, response.header)) {
+        return { success: true, statusCode: 304, challengeState: ChallengeState.NONE, data: previous.data };
+      }
       if (response.responseCode !== 200 || typeof response.result !== 'string' || !isJson(response.header)) {
         return denied<T>(response.responseCode);
       }
@@ -283,6 +288,7 @@ export class PublicTopicReader {
         if (data === undefined) {
           return denied<T>(200);
         }
+        validator?.remember(path, dns, response.header, response.result.length, data);
         return { success: true, statusCode: 200, challengeState: ChallengeState.NONE, data };
       } catch (_) {
         return denied<T>(200);
