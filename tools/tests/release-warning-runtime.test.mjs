@@ -80,6 +80,7 @@ for (const [file, symbol, action, expected] of [
 ]) {
   test(`${symbol}.${action} keeps its caller-side storage failure fallback`, () => {
     const f = uiFixture({ preferences: { getPreferencesSync() { throw new Error('storage unavailable'); } }, Log: { e() {} } });
+    if (symbol === 'DohManager') f.load('services/network/DohProfiles');
     f.load(file);
     const value = f.run(`${symbol}.${action}({})`);
     if (expected !== null) assert.equal(JSON.stringify(value), expected);

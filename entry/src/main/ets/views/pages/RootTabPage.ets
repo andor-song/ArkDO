@@ -36,7 +36,8 @@ import { isPushRelayConfigured, PushRelayConfig, resolvePushRelayConfig } from '
 import { ArkWebNetworkBridge } from '../../services/network/ArkWebNetworkBridge';
 import { AvatarImageCache } from '../../services/network/AvatarImageCache';
 import { ContentImageCache } from '../../services/network/ContentImageCache';
-import { DohManager, DohResolveMode } from '../../services/network/DohManager';
+import { DohManager } from '../../services/network/DohManager';
+import { DohResolveMode } from '../../services/network/DohProfiles';
 import { NetworkResult, NetworkErrorCode, ChallengeState } from '../../services/network/NetworkTypes';
 import { AppStateEventBus } from '../../services/session/AppStateEventBus';
 import { IdentitySnapshotData, identitySnapshotKey, parseIdentity, serializeIdentity } from '../../services/session/IdentitySnapshot';

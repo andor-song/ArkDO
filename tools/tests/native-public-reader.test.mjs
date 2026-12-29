@@ -101,11 +101,21 @@ test('strict or unavailable resolver blocks before send, auto uses NetworkKit Do
 test('native DNS policy reads the persisted mode and fails closed on settings errors', () => {
   const prefs = new Map();
   const f = uiFixture({ preferences: { getPreferencesSync: () => ({ getSync: (k, d) => prefs.get(k) ?? d }) } });
-  f.load('services/network/DohManager');
-  const dns = () => f.run('DohManager.publicReadDns({})');
+  f.load('services/network/DohProfiles');
+  const dns = () => f.run('DohProfiles.publicReadDns({})');
   assert.equal(dns(), ''); prefs.set('doh_enabled', true); assert.equal(dns(), undefined);
   prefs.set('doh_mode', 'auto'); prefs.set('doh_active_id', 'builtin-ali');
+  for (const raw of ['', '[', '{}', '[]', '[null]', '[{"id":"builtin-ali"}]']) {
+    prefs.set('doh_servers', raw); assert.equal(dns(), undefined, `invalid stored list: ${raw}`);
+  }
+  prefs.set('doh_servers', f.run('JSON.stringify(DohProfiles.builtinServers())'));
   assert.equal(dns(), 'https://dns.alidns.com/dns-query');
+  prefs.delete('doh_active_id'); assert.equal(dns(), undefined);
+  prefs.set('doh_active_id', 'custom-7'); assert.equal(dns(), undefined);
+  const custom = { id: 'custom-7', url: 'https://dns.example/dns-query', name: 'test', builtin: false };
+  prefs.set('doh_servers', JSON.stringify([custom])); assert.equal(dns(), custom.url);
+  prefs.set('doh_servers', JSON.stringify([custom, custom])); assert.equal(dns(), undefined);
+  prefs.set('doh_mode', 'secure_only'); assert.equal(dns(), undefined);
   f.context.preferences.getPreferencesSync = () => { throw new Error(); };
   assert.equal(dns(), undefined);
 });

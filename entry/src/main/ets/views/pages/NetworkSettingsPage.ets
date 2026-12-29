@@ -1,7 +1,8 @@
 import { DEFAULT_ACCENT, THEME_ACCENT_KEY, ThemeAccent } from '../../common/theme/ThemeAccent';
 import { common } from '@kit.AbilityKit';
 import { HdsNavigation, HdsNavigationTitleMode } from '@kit.UIDesignKit';
-import { DohManager, DohServer } from '../../services/network/DohManager';
+import { DohManager } from '../../services/network/DohManager';
+import { DohServer } from '../../services/network/DohProfiles';
 import { ChallengeShortcutPrefs } from '../../services/challenge/ChallengeShortcutPrefs';
 import { SYS_TOP_INSET_KEY } from '../../common/utils/ImmersiveWindow';
 import { SETTINGS_DOH_TICK } from '../../common/constants/StorageKeys';

@@ -1,7 +1,8 @@
 import { common } from '@kit.AbilityKit';
 import { http } from '@kit.NetworkKit';
 import { AppConstants } from '../../common/constants/AppConstants';
-import { DohManager, DohServer } from '../network/DohManager';
+import { DohManager } from '../network/DohManager';
+import { DohServer } from '../network/DohProfiles';
 import { WebSessionManager } from '../web/WebSessionManager';
 import { AuthTokenStore, AuthTokenSnapshot } from '../session/AuthTokenStore';
 import { FileLogger } from '../logging/FileLogger';

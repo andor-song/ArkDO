@@ -9,7 +9,7 @@ import {
   ImmersiveLightArea, requiresHdsComponentSafeArea, requiresHdsLayoutSafeAreaAvoidance
 } from '../../common/ui/ImmersiveLightMaterial';
 import { buildImmersiveTitleBarStyle } from '../../common/ui/ImmersiveTitleBarStyle';
-import { DohManager } from '../../services/network/DohManager';
+import { DohProfiles } from '../../services/network/DohProfiles';
 import { NetworkResult } from '../../services/network/NetworkTypes';
 import {
   PUBLIC_POST_BATCH, PublicDetail, PublicList, PublicPost, PublicTopic, PublicTopicReader
@@ -40,7 +40,7 @@ export struct PublicReaderPage {
 
   aboutToAppear(): void {
     const context = this.getUIContext().getHostContext();
-    this.reader = new PublicTopicReader(() => context ? DohManager.publicReadDns(context) : undefined);
+    this.reader = new PublicTopicReader(() => context ? DohProfiles.publicReadDns(context) : undefined);
     this.load(true);
   }
 

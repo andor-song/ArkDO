@@ -23,6 +23,10 @@
     {
       "name": "shortcut_notifications",
       "value": "消息"
+    },
+    {
+      "name": "shortcut_public_reader",
+      "value": "公开阅读"
     }
   ]
 }

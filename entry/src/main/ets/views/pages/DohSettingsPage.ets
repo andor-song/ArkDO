@@ -2,7 +2,8 @@ import { DEFAULT_ACCENT, THEME_ACCENT_KEY, ThemeAccent } from '../../common/them
 import { Log } from '../../services/logging/Log';
 import { common } from '@kit.AbilityKit';
 import { HdsNavigation, HdsNavigationTitleMode } from '@kit.UIDesignKit';
-import { DohManager, DohResolveMode, DohServer } from '../../services/network/DohManager';
+import { DohManager } from '../../services/network/DohManager';
+import { DohResolveMode, DohServer } from '../../services/network/DohProfiles';
 import { DohSpeedTester, DohTestResult } from '../../services/network/DohSpeedTester';
 import { SYS_TOP_INSET_KEY } from '../../common/utils/ImmersiveWindow';
 import { showToast as promptToast } from '../../common/utils/Toast';

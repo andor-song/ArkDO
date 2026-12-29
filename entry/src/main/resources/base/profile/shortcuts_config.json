@@ -41,6 +41,17 @@
           }
         }
       ]
+    },
+    {
+      "shortcutId": "public_reader",
+      "label": "$string:shortcut_public_reader",
+      "wants": [
+        {
+          "bundleName": "com.kavin.linux.do",
+          "moduleName": "entry",
+          "abilityName": "PublicReaderAbility"
+        }
+      ]
     }
   ]
 }
