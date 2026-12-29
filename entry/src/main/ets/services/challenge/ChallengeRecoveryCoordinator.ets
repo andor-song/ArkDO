@@ -1,6 +1,5 @@
 import { Log } from '../logging/Log';
-import { ArkWebNetworkBridge } from '../network/ArkWebNetworkBridge';
-import { WebSessionManager } from '../web/WebSessionManager';
+import { JsonNetworkClient } from '../network/NetworkTypes';
 import { ChallengeResolutionProbe } from './ChallengeResolutionProbe';
 import { ChallengeRecoveryEventBus, ChallengeRecoveryState } from './ChallengeRecoveryEventBus';
 
@@ -24,7 +23,7 @@ const DISMISS_HOLDOFF_MS: number = 60000;
 // 用接口探测判定是否放行;两次重载仍不通才升级到交互弹窗。状态机吞掉恢复中/冷却中的重复信号。
 export class ChallengeRecoveryCoordinator {
   private state: ChallengeRecoveryState = ChallengeRecoveryState.IDLE;
-  private bridge: ArkWebNetworkBridge;
+  private reloadTransport: () => boolean;
   private probe: ChallengeResolutionProbe;
   // 静默恢复成功/弹窗解决后调用:广播会话刷新(重载 host、复查登录态、刷新列表)。
   private onRecovered: () => void;
@@ -39,11 +38,13 @@ export class ChallengeRecoveryCoordinator {
   private cooldownTimer: number = -1;
   private pollCount: number = 0;
   private probing: boolean = false;
+  private recoveryRound: number = 0;
 
-  constructor(bridge: ArkWebNetworkBridge, onRecovered: () => void, onEscalateToSheet: () => void,
+  constructor(client: JsonNetworkClient, reloadTransport: () => boolean,
+    onRecovered: () => void, onEscalateToSheet: () => void,
     onWindowBegin?: () => void, onWindowEnd?: () => void) {
-    this.bridge = bridge;
-    this.probe = new ChallengeResolutionProbe(bridge);
+    this.reloadTransport = reloadTransport;
+    this.probe = new ChallengeResolutionProbe(client);
     this.onRecovered = onRecovered;
     this.onEscalateToSheet = onEscalateToSheet;
     this.onWindowBegin = onWindowBegin;
@@ -161,7 +162,7 @@ export class ChallengeRecoveryCoordinator {
   }
 
   private reloadHost(label: string): void {
-    const ok: boolean = this.bridge.reloadHost();
+    const ok: boolean = this.reloadTransport();
     Log.i(`${DIAG_TAG} stage=recoveryReloadHost label=${label} ok=${ok}`);
   }
 
@@ -178,13 +179,15 @@ export class ChallengeRecoveryCoordinator {
     }
     this.pollCount++;
     this.probing = true;
+    const round: number = this.recoveryRound;
     const resolved: boolean = await this.probe.canAccessLatestJson();
+    if (round !== this.recoveryRound) return;
     this.probing = false;
     // await 期间状态可能已被 sheet/dismiss 改变,重新校验。
     if (this.state !== ChallengeRecoveryState.RESOLVING) {
       return;
     }
-    Log.i(`${DIAG_TAG} stage=recoveryProbe attempt=${this.pollCount}/${MAX_POLL} resolved=${resolved} cfClearanceCookieVisible=${WebSessionManager.isCfClearanceVisible()}`);
+    Log.i(`${DIAG_TAG} stage=recoveryProbe attempt=${this.pollCount}/${MAX_POLL} resolved=${resolved}`);
     if (resolved) {
       this.resolvedSilently();
       return;
@@ -230,6 +233,8 @@ export class ChallengeRecoveryCoordinator {
   }
 
   private reset(): void {
+    this.recoveryRound++;
+    this.probing = false;
     // 放弃/关闭/销毁也算窗口结束:还原持久化 DoH 模式,避免 AUTO 泄漏到正常浏览期。
     this.endWindow();
     this.clearPollTimer();

@@ -130,7 +130,7 @@ test('main guest avatar and body never reuse account pixels or fall back to a UR
   const avatar = f.run(`new class Avatar { ${method(readEts('views/components/UserAvatar'), 'avatarRoute')}
     currentAvatarUrl() { return 'https://elsewhere.test/untrusted'; } }()`);
   assert.equal(avatar.avatarRoute(), 'bridge'); avatar.triedBridge = true; assert.equal(avatar.avatarRoute(), 'none');
-  bridge.setPublicClient(undefined); assert.equal(cache.getCached('private'), 'secret');
+  bridge.setPublicClient(undefined); assert.equal(cache.getCached('private'), undefined);
 });
 
 test('guest article pictures use the lazy retryable viewer, external images and inline tokens use text', () => {

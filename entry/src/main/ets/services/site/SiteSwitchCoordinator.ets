@@ -1,4 +1,3 @@
-import { ArkWebNetworkBridge } from '../network/ArkWebNetworkBridge';
 import { CategoryIndex } from './CategoryIndex';
 import { CurrentSite } from './CurrentSite';
 import { DohManager } from '../network/DohManager';
@@ -32,10 +31,9 @@ const LOG_TAG: string = '[ArkDO][SiteSwitch]';
 export class SiteSwitchCoordinator {
   /**
    * 执行切站善后。调用方需在 CurrentSite 已切换之后调用(即在其订阅回调里)。
-   * bridge 未就绪(冷启动尚未 attachController)时跳过重载 —— 那种情况下宿主本来
-   * 就还没建起来,首次建立时读的已经是新地址。
+   * 重载回调可在传输未就绪时直接返回 false。
    */
-  static afterSwitch(context: common.Context, bridge: ArkWebNetworkBridge): void {
+  static afterSwitch(context: common.Context, reloadTransport: () => boolean): void {
     const target: string = CurrentSite.baseUrl;
     Log.i(`${LOG_TAG} begin target=${target} epoch=${CurrentSite.epoch}`);
 
@@ -59,7 +57,7 @@ export class SiteSwitchCoordinator {
       return;
     }
     // reloadHost 内部已 markHostLoadIssued(关门闩 + 记一笔在途重载),不必在外面再关一次。
-    const ok: boolean = bridge.reloadHost();
+    const ok: boolean = reloadTransport();
     Log.i(`${LOG_TAG} host reload issued ok=${ok}`);
   }
 }

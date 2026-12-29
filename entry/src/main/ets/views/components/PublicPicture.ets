@@ -1,11 +1,11 @@
 import { image } from '@kit.ImageKit';
-import { PublicImageLoader } from '../../services/topic/PublicImageLoader';
+import { PublicImageSource } from '../../services/network/MediaTransferClient';
 
 // Image 只接收已解码的本地像素，不让 ArkUI 另行联网。离屏只保留固定大小的占位。
 @Component
 export struct PublicPicture {
-  loader?: PublicImageLoader;
-  loaderProvider?: () => PublicImageLoader | undefined;
+  loader?: PublicImageSource;
+  loaderProvider?: () => PublicImageSource | undefined;
   url: string = '';
   label: string = '';
   avatar: boolean = false;

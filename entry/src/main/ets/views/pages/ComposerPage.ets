@@ -11,7 +11,7 @@ import window from '@ohos.window';
 import { inputMethod } from '@kit.IMEKit';
 import { Log } from '../../services/logging/Log';
 import { SYS_BOTTOM_INSET_KEY, SYS_TOP_INSET_KEY } from '../../common/utils/ImmersiveWindow';
-import { JsonNetworkClient } from '../../services/network/NetworkTypes';
+import { ComposerClient } from '../../services/network/MediaTransferClient';
 import { MAX_PICK_FILES, MAX_PICK_IMAGES, UploadedFile, UploadOutcome, UploadService } from '../../services/upload/UploadService';
 import { VideoTranscodeHooks, VideoTranscodePlan } from '../../services/upload/VideoTranscoder';
 import { SiteSettingsService, SiteUploadSettings } from '../../services/site/SiteSettingsService';
@@ -107,17 +107,9 @@ export struct ComposerPage {
   // 沉浸式全屏下 TYPE_SYSTEM 底部为 0,须用按 TYPE_NAVIGATION_INDICATOR 算的底部 inset)。
   @StorageProp(SYS_TOP_INSET_KEY) private sysTopInset: number = 0;
   @StorageProp(SYS_BOTTOM_INSET_KEY) private sysBottomInset: number = 0;
-  bridge: JsonNetworkClient | undefined = undefined;
+  bridge: ComposerClient | undefined = undefined;
   isArkWebReady: boolean = false;
-  /**
-   * 预览里音视频的取流委托。必须由上层注入,不能自己从 bridge 拿:
-   * downloadMedia 挂在具体的 ArkWebNetworkBridge 上,而本页只持有 JsonNetworkClient 接口
-   * ——那个接口有 9 个测试 FakeBridge 实现,为一次 UI 接线往接口上加方法不划算。
-   *
-   * 不接的后果:站内音视频(/uploads/… 被 CF 挡且 302 到跨源 CDN,只有宿主 webview 的下载
-   * 委托能拿到字节,见 MediaSource)在预览里一律播不了,而发出去之后在详情页却是好的
-   * —— 差别只在详情页接了这个回调。
-   */
+  // 预览所需的音视频由页面提供下载委托。
   onResolveMedia: (url: string) => Promise<string> = () => Promise.reject(new Error('媒体下载未接入'));
   // 顶栏标题(回复/发帖)。
   headerTitle: string = '回复';

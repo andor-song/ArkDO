@@ -1,8 +1,7 @@
 import { Log } from '../logging/Log';
 import { LinuxDoConstants } from '../../common/constants/AppConstants';
 import { LdcDailyStat, LdcUserInfo } from '../../models/LdcCredit';
-import { ArkWebNetworkBridge } from '../network/ArkWebNetworkBridge';
-import { ChallengeState, HttpHeaderEntry, NetworkErrorCode, NetworkFailureKind, NetworkResult } from '../network/NetworkTypes';
+import { ChallengeState, HttpHeaderEntry, JsonRequestOptions, NetworkErrorCode, NetworkFailureKind, NetworkResult } from '../network/NetworkTypes';
 import { LdcCreditParser } from './LdcCreditParser';
 
 const LOG_TAG: string = '[ArkDO][Ldc]';
@@ -15,14 +14,17 @@ const CREDIT_HEADERS: HttpHeaderEntry[] = [
 
 const DAILY_STATS_PATH: string = '/api/v1/dashboard/stats/daily';
 
-/**
- * LINUX DO Credit 服务。持有的 bridge 必须是挂在 **credit.linux.do 同源文档** 上的那一个
- * (见 LdcCreditWebHost):接口不回 CORS 头,从 linux.do 的 host webview 发跨源 fetch 会被浏览器挡。
- */
-export class LdcCreditService {
-  private bridge: ArkWebNetworkBridge;
+// 独立的 Credit 账号只读接口，不能交给论坛或匿名阅读通道。
+export interface CreditAccountClient {
+  getCreditSession(): Promise<NetworkResult<string>>;
+  getJsonWithHeaders(path: string, headers: HttpHeaderEntry[], referrer: string,
+    options?: JsonRequestOptions): Promise<NetworkResult<string>>;
+}
 
-  constructor(bridge: ArkWebNetworkBridge) {
+export class LdcCreditService {
+  private bridge: CreditAccountClient;
+
+  constructor(bridge: CreditAccountClient) {
     this.bridge = bridge;
   }
 

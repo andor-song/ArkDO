@@ -1,7 +1,7 @@
 import { Log } from '../logging/Log';
 import { User } from '../../models/User';
-import { ArkWebNetworkBridge } from '../network/ArkWebNetworkBridge';
 import { NetworkResult } from '../network/NetworkTypes';
+import { RealtimeChannelClient } from '../network/RealtimeStreamClient';
 import { MessageBusData, MessageBusEvent, MessageBusPresenceUser } from '../message/MessageBusEventBus';
 import { PresenceUplinkThrottle } from './PresenceUplinkThrottle';
 
@@ -16,6 +16,11 @@ interface PresenceGetState {
   count?: number;
 }
 
+export interface PresenceClient extends RealtimeChannelClient {
+  getJson(path: string): Promise<NetworkResult<string>>;
+  postForm(path: string, body: string): Promise<NetworkResult<string>>;
+}
+
 // 详情页"谁正在回复"下行(只读)服务：
 //   1) GET /presence/get 取初始在场用户 + last_message_id；
 //   2) 经长轮询循环订阅 MessageBus 频道 /presence/discourse-presence/reply/<id>，收 entering/leaving 增量；
@@ -23,7 +28,7 @@ interface PresenceGetState {
 // 上行(块 1，已实现)：setSelfPresent() 在用户进/出回复编辑态时向 POST /presence/update 上报
 // present_channels[] / leave_channels[]，让**别人**的「正在回复」里能看到我。
 export class TopicPresenceService {
-  private bridgeProvider: () => ArkWebNetworkBridge;
+  private bridgeProvider: () => PresenceClient;
   private currentUserId: () => number;
   private onChange: (users: User[]) => void;
   private topicId: number = 0;
@@ -39,7 +44,7 @@ export class TopicPresenceService {
   private uplinkThrottle: PresenceUplinkThrottle = new PresenceUplinkThrottle(3000);
   private selfPresent: boolean = false;
 
-  constructor(bridgeProvider: () => ArkWebNetworkBridge, currentUserId: () => number,
+  constructor(bridgeProvider: () => PresenceClient, currentUserId: () => number,
     onChange: (users: User[]) => void) {
     this.bridgeProvider = bridgeProvider;
     this.currentUserId = currentUserId;

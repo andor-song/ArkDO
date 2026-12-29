@@ -142,6 +142,7 @@ test('supported motion subscriptions and callbacks retain left/right behavior', 
 test('image upload reports file errors without reaching the network', async () => {
   let posts = 0;
   const f = uiFixture({ util: { Base64Helper: class {} }, IMAGE_EXTENSIONS: [],
+    CurrentSite: { epoch: 0 }, SessionEventBus: { getCurrentVersion: () => 1 },
     fs: { OpenMode: { READ_ONLY: 0 }, openSync() { throw new Error('file missing'); } }, Log: { i() {} } });
   f.load('services/upload/UploadService');
   const upload = new (f.run('UploadService'))({ post: async () => { posts++; } });

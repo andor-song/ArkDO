@@ -6,7 +6,10 @@ import { common } from '@kit.AbilityKit';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { Log } from '../logging/Log';
 import { AppConstants } from '../../common/constants/AppConstants';
-import { JsonNetworkClient, NetworkResult } from '../network/NetworkTypes';
+import { NetworkResult } from '../network/NetworkTypes';
+import { ComposerClient } from '../network/MediaTransferClient';
+import { SessionEventBus } from '../session/SessionEventBus';
+import { CurrentSite } from '../site/CurrentSite';
 import { discourseErrorMessage } from '../network/DiscourseErrors';
 import { IMAGE_EXTENSIONS, SiteSettingsService, SiteUploadSettings } from '../site/SiteSettingsService';
 import { VideoProbe, VideoSize, VideoTranscodeHooks, VideoTranscodeResult, VideoTranscoder } from './VideoTranscoder';
@@ -155,7 +158,9 @@ const MIME_BY_EXTENSION: Map<string, string> = new Map<string, string>([
  * (CookedHtmlParser 对 upload:// 原样返回、无法加载,故预览必须替换)。
  */
 export class UploadService {
-  private bridge: JsonNetworkClient;
+  private bridge: ComposerClient;
+  private readonly ownerEpoch: number = CurrentSite.epoch;
+  private readonly ownerSession: number = SessionEventBus.getCurrentVersion();
   private context?: common.Context;
   private base64Helper: util.Base64Helper = new util.Base64Helper();
   // short_url → 真实 url。上传成功即登记,预览渲染时据此替换短码。
@@ -165,9 +170,14 @@ export class UploadService {
 
   // context 只给 DocumentViewPicker 用(它要 UIAbilityContext);不传则「选文件」不可用,
   // 选图/选视频走相册 picker,不需要它。
-  constructor(bridge: JsonNetworkClient, context?: common.Context) {
+  constructor(bridge: ComposerClient, context?: common.Context) {
     this.bridge = bridge;
     this.context = context;
+  }
+
+  // 上传前可能已经等过选图、转码和站点配置。编辑器打开时的会话才是文件所有者。
+  private ownsSession(): boolean {
+    return this.ownerEpoch === CurrentSite.epoch && this.ownerSession === SessionEventBus.getCurrentVersion();
   }
 
   // ==================== 选择 ====================
@@ -419,9 +429,11 @@ export class UploadService {
 
   // 真正发请求并解析响应。三条入口最终都汇到这里。
   private async uploadEncoded(encoded: EncodedFile): Promise<UploadOutcome> {
+    if (!this.ownsSession()) return { error: '会话已变化，请重新打开编辑器后上传' };
     const referrer: string = `${AppConstants.BASE_URL}/`;
     const response: NetworkResult<string> = await this.bridge.uploadImage(
       encoded.base64, encoded.fileName, encoded.mimeType, { notifyChallenge: true, referrer: referrer });
+    if (!this.ownsSession()) return { error: '会话已变化，请核对上传结果' };
     if (!response.success || response.data === undefined) {
       Log.i(`[ArkDO][Upload] upload failed status=${response.statusCode}`);
       return { error: UploadService.failureMessage(response) };
@@ -480,7 +492,7 @@ export class UploadService {
 
   // 取某短码对应的真实直链(预览替换用);未登记返回 undefined。
   getRealUrl(shortUrl: string): string | undefined {
-    return this.shortUrlToRealUrl.get(shortUrl);
+    return this.ownsSession() ? this.shortUrlToRealUrl.get(shortUrl) : undefined;
   }
 
   // 预览用:把 markdown-it 编译出的 HTML 里 <img src="upload://…"> 的短码换成真实直链。
@@ -490,7 +502,7 @@ export class UploadService {
   // O(已上传条数 × 正文长度),传了十几张图之后每次预览渲染都要把全文扫十几遍。
   // 表里没有的短码原样留着(可能是别处传的),交给 prefetchShortUrls 去补。
   resolvePreviewHtml(html: string): string {
-    if (this.shortUrlToRealUrl.size === 0) {
+    if (!this.ownsSession() || this.shortUrlToRealUrl.size === 0) {
       return html;
     }
     return html.replace(SHORT_URL_PATTERN, (match: string): string => {
@@ -505,6 +517,7 @@ export class UploadService {
   // 那条会 302 到跨源 CDN 且被 CF 挡,见 MediaSource 的记录)。
   // 结果并进同一张映射表,后续 resolvePreviewHtml 原样受益;已解析过的不再请求。
   async prefetchShortUrls(raw: string): Promise<void> {
+    if (!this.ownsSession()) return;
     const pending: string[] = [];
     const pattern: RegExp = new RegExp('upload://[A-Za-z0-9]+\\.[A-Za-z0-9]+', 'g');
     let match: RegExpExecArray | null = pattern.exec(raw);
@@ -527,7 +540,7 @@ export class UploadService {
       notifyChallenge: false,
       referrer: `${AppConstants.BASE_URL}/`
     });
-    if (!response.success || response.data === undefined) {
+    if (!this.ownsSession() || !response.success || response.data === undefined) {
       // 解析失败不阻断预览:该图仍显示不出来,但正文与其余内容照常(发帖时服务端会自行解析短码)。
       return;
     }

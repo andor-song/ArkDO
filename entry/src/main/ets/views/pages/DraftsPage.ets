@@ -9,6 +9,7 @@ import { DraftService } from '../../services/draft/DraftService';
 import { CategoryIndex } from '../../services/site/CategoryIndex';
 import { CreateTopicOutcome, TagSuggestion, TopicService } from '../../services/topic/TopicService';
 import { JsonNetworkClient, NetworkResult } from '../../services/network/NetworkTypes';
+import { ComposerClient } from '../../services/network/MediaTransferClient';
 import { friendlyFailure, rawFailure } from '../../services/network/UserFacingError';
 import { LoadStateView } from '../components/LoadStateView';
 import { ComposerPage } from './ComposerPage';
@@ -42,12 +43,11 @@ export struct DraftsPage {
   @StorageProp(THEME_ACCENT_KEY) private accent: ThemeAccent = DEFAULT_ACCENT;
   // 窗口常驻全屏布局:根列自行避让状态栏(padding 在带背景的根列上,背景填满状态栏条)。
   @StorageProp(SYS_TOP_INSET_KEY) private sysTopInset: number = 0;
-  bridge: JsonNetworkClient | undefined = undefined;
+  bridge: ComposerClient | undefined = undefined;
   isArkWebReady: boolean = false;
   username: string = '';
   recoveryUserId: number = 0;
   // 纯透传给续写用的 ComposerPage:它的预览要靠这条委托才播得了站内音视频。
-  // 本页只持有 JsonNetworkClient 接口,拿不到 downloadMedia,故由 RootTabPage 注入。
   onResolveMedia: (url: string) => Promise<string> = () => Promise.reject(new Error('媒体下载未接入'));
   onBack: () => void = () => {};
   // 回帖草稿 → 进对应主题的原生详情页。

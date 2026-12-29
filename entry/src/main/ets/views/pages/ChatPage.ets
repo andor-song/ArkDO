@@ -6,7 +6,7 @@ import { HdsNavigation, HdsNavigationTitleMode } from '@kit.UIDesignKit';
 import { ChatMessage, ChatMessageReaction, ChatMessageUser } from '../../models/ChatMessage';
 import { User } from '../../models/User';
 import { RelativeTime } from '../../common/utils/RelativeTime';
-import { ArkWebNetworkBridge } from '../../services/network/ArkWebNetworkBridge';
+import { RealtimeForumClient } from '../../services/network/RealtimeStreamClient';
 import { friendlyFailure, rawFailure } from '../../services/network/UserFacingError';
 import {
   ChatMessageRaw,
@@ -40,12 +40,11 @@ const TIME_GROUP_GAP_MS: number = 5 * 60 * 1000;
 //   - 发送:POST /chat/{id}(乐观 UI:本地暂存→服务端确认 message_id→替换)
 //   - 实时收:MessageBus 订阅 /chat/{channel_id}(sent 事件带完整消息对象)
 //   - 已读:PUT /chat/api/channels/{id}/read?message_id=
-// 全部走现有 ArkWebHost 桥(带 cookie + CSRF,可过 Cloudflare)。
 @Component
 export struct ChatPage {
   @StorageProp(SYS_TOP_INSET_KEY) private sysTopInset: number = 0;
   @StorageProp(SYS_BOTTOM_INSET_KEY) private sysBottomInset: number = 0;
-  bridge: ArkWebNetworkBridge | undefined = undefined;
+  bridge: RealtimeForumClient | undefined = undefined;
   channelId: number = 0;
   title: string = '';
   // 当前登录用户:用于区分「自己/对方」气泡。由宿主(RootTabPage)注入。

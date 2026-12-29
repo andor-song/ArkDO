@@ -122,7 +122,7 @@ test('legacy snapshots across providers restores the proper DNS mode before host
   const f = fixture(); f.DohManager.init(f.device);
   f.DohManager.setEnabled(f.device, true);
   const bridge = { reloadHost() { f.events.push(`reload-${f.engine().mode}`); return true; } };
-  f.CurrentSite.subscribe(() => f.SiteSwitchCoordinator.afterSwitch(f.device, bridge));
+  f.CurrentSite.subscribe(() => f.SiteSwitchCoordinator.afterSwitch(f.device, () => bridge.reloadHost()));
   for (const selected of ['tang', 'discuz', 'meta', 'linux']) {
     f.events.length = 0;
     f.legacyActivate( allForums.find(forum => forum.id === selected));

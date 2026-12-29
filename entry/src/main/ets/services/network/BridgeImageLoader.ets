@@ -1,8 +1,7 @@
 import { Log } from '../logging/Log';
 import { image } from '@kit.ImageKit';
 import { util } from '@kit.ArkTS';
-import { ArkWebNetworkBridge, ImageFetchResult } from './ArkWebNetworkBridge';
-import { PublicImageLoader } from '../topic/PublicImageLoader';
+import { ForumImageClient, ImageFetchResult, PublicImageSource } from './MediaTransferClient';
 
 /** 图片缓存规模快照(存储设置页展示用)。 */
 export interface ImageCacheStats {
@@ -13,12 +12,7 @@ export interface ImageCacheStats {
 }
 
 /**
- * 经 host webview 取图字节并解码成 PixelMap 的通用引擎(头像与正文图共用)。
- *
- * 为什么必须有这条路:原生 Image 走系统 netstack,既会被 SNI 封锁(TLS 握手 RST),也完全吃不到
- * DoH —— DohManager 唯一的下发手段 webview.WebviewController.setHttpDns 只作用于 ArkWeb 内核。
- * 于是"接口能通、头像能出、正文图全白"就成了受限网络下的典型症状。这条路把 URL 交给 host 文档
- * fetch,与 API 请求同栈,DoH / 过盾 / Cookie 一并生效。
+ * 头像与正文图共用的解码、并发限制和缓存。网络与凭据由注入的客户端管理。
  *
  * 子类只提供参数:并发上限、已解码缓存条数上限、解码长边上限(头像天生小,正文大图要降采样)。
  */
@@ -32,7 +26,8 @@ export class BridgeImageLoader {
   private readonly maxCacheBytes: number;
   private readonly cacheLogStep: number = 20;
 
-  private bridge?: ArkWebNetworkBridge;
+  private client?: ForumImageClient;
+  private scope: string = '';
   private cache: Map<string, image.PixelMap> = new Map();
   // 与 cache 同键同生命周期:记每张图解码后占多少字节,用于维护 cacheBytes(PixelMap 被淘汰后
   // 就问不到尺寸了,必须在入缓存时记下来)。
@@ -52,18 +47,33 @@ export class BridgeImageLoader {
     this.maxCacheBytes = maxCacheBytes;
   }
 
-  /** 注入 host webview 的 bridge(唯一联通 host 文档的实例)。在 host 就绪处调用一次。 */
-  attachBridge(bridge: ArkWebNetworkBridge): void {
-    this.bridge = bridge;
+  attachBridge(client: ForumImageClient): void {
+    if (this.client === client) return;
+    this.client = client;
+    this.invalidateImages();
   }
 
-  publicImages(): PublicImageLoader | undefined {
-    return this.bridge?.publicImages();
+  publicImages(): PublicImageSource | undefined {
+    return this.client?.publicImages();
+  }
+
+  private invalidateImages(): void {
+    this.scope = this.client?.mediaScope() ?? '';
+    this.clear();
+    this.inflight.clear();
+  }
+
+  private syncScope(): void {
+    if (this.client && this.client.mediaScope() !== this.scope) this.invalidateImages();
+  }
+
+  private isCurrent(client: ForumImageClient, scope: string): boolean {
+    return this.client === client && client.mediaScope() === scope;
   }
 
   /** 桥是否已就绪:没就绪时调用方不必白等一次注定 undefined 的 load。 */
   isReady(): boolean {
-    return this.bridge !== undefined;
+    return this.client !== undefined;
   }
 
   /**
@@ -71,10 +81,13 @@ export class BridgeImageLoader {
    * PixelMap,故单开这条口子。桥未就绪或取不到时返回空串。
    */
   async fetchBase64(url: string): Promise<string> {
-    if (!this.bridge || url.length === 0) {
+    const client = this.client;
+    if (!client || url.length === 0) {
       return '';
     }
-    const result: ImageFetchResult = await this.bridge.getImageBase64(url);
+    const scope = client.mediaScope();
+    const result: ImageFetchResult = await client.getImageBase64(url);
+    if (!this.isCurrent(client, scope)) return '';
     if (!result.ok) {
       Log.i(`${this.logTag} bridge bytes failed url=${url}`);
       return '';
@@ -84,6 +97,7 @@ export class BridgeImageLoader {
 
   /** 同步命中已解码缓存(供首帧直接显示,避免闪烁)。 */
   getCached(url: string): image.PixelMap | undefined {
+    this.syncScope();
     if (this.publicImages()) return undefined;
     return this.cache.get(url);
   }
@@ -97,6 +111,7 @@ export class BridgeImageLoader {
 
   /** 缓存规模快照。存储设置页展示用,不暴露内部 Map。 */
   stats(): ImageCacheStats {
+    this.syncScope();
     return {
       entries: this.cache.size,
       bytes: this.totalCacheBytes,
@@ -122,13 +137,16 @@ export class BridgeImageLoader {
 
   /** 取图 PixelMap:命中缓存直接返回;否则经 host webview 取字节并解码。失败返回 undefined。 */
   async load(url: string): Promise<image.PixelMap | undefined> {
-    if (url.length === 0) {
+    const client = this.client;
+    if (!client || url.length === 0) {
       return undefined;
     }
-    const guest = this.publicImages();
+    this.syncScope();
+    const scope = this.scope;
+    const guest = client.publicImages();
     if (guest) {
       const pixels = await guest.load(url);
-      return guest === this.publicImages() ? pixels : undefined;
+      return this.isCurrent(client, scope) && guest === this.publicImages() ? pixels : undefined;
     }
     const cached: image.PixelMap | undefined = this.cache.get(url);
     if (cached) {
@@ -138,24 +156,22 @@ export class BridgeImageLoader {
     if (pending) {
       return pending;
     }
-    const task: Promise<image.PixelMap | undefined> = this.fetchAndDecode(url);
+    const task: Promise<image.PixelMap | undefined> = this.fetchAndDecode(client, scope, url);
     this.inflight.set(url, task);
     try {
-      return await task;
+      const pixelMap = await task;
+      return this.isCurrent(client, scope) ? pixelMap : undefined;
     } finally {
-      this.inflight.delete(url);
+      if (this.inflight.get(url) === task) this.inflight.delete(url);
     }
   }
 
-  private async fetchAndDecode(url: string): Promise<image.PixelMap | undefined> {
-    if (!this.bridge) {
-      return undefined;
-    }
+  private async fetchAndDecode(client: ForumImageClient, scope: string, url: string): Promise<image.PixelMap | undefined> {
     await this.acquire();
     try {
-      // 直接把绝对 URL 交给 host 文档 fetch:同源(/user_avatar 等)与跨源 CDN(cdn/s3.ldstatic.com,
-      // 回 ACAO=linux.do)都能读到字节,跨源分支在 bridge 脚本里用 credentials:'omit' 过 CORS。
-      const result: ImageFetchResult = await this.bridge.getImageBase64(url);
+      if (!this.isCurrent(client, scope)) return undefined;
+      const result: ImageFetchResult = await client.getImageBase64(url);
+      if (!this.isCurrent(client, scope)) return undefined;
       if (!result.ok) {
         Log.i(`${this.logTag} bridge fetch failed url=${url}`);
         return undefined;
@@ -170,6 +186,7 @@ export class BridgeImageLoader {
       const source: image.ImageSource = image.createImageSource(buffer);
       try {
         const pixelMap: image.PixelMap = await this.decode(source);
+        if (!this.isCurrent(client, scope)) return undefined;
         this.put(url, pixelMap);
         return pixelMap;
       } finally {

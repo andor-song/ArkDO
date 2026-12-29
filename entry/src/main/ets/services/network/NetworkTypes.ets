@@ -83,7 +83,7 @@ export interface NetworkResult<T> {
   loggedOutByServer?: boolean;
 }
 
-// 注入式 fetch 的附加请求头。名与值都会被 JSON.stringify 后嵌进脚本字面量,调用方给原始字符串即可。
+// 附加请求头。调用方提供原始名称和值，由传输层负责编码。
 export interface HttpHeaderEntry {
   name: string;
   value: string;
@@ -91,7 +91,7 @@ export interface HttpHeaderEntry {
 
 export interface JsonRequestOptions {
   notifyChallenge?: boolean;
-  // POST 专用:把请求的 Referer 设成同源的某个页面(如帖子页),让请求更像浏览器真实发出的。
+  // 写请求可选的同源来源页（如帖子页）。
   referrer?: string;
 }
 
@@ -106,8 +106,4 @@ export interface JsonNetworkClient {
   putForm(path: string, body: string, options?: JsonRequestOptions): Promise<NetworkResult<string>>;
   // DELETE + application/x-www-form-urlencoded body(撤销投票 DELETE /polls/vote 用),CSRF/cookie 同源自动处理。
   deleteForm(path: string, body: string, options?: JsonRequestOptions): Promise<NetworkResult<string>>;
-  // 上传图片到 /uploads.json(multipart):base64 为压缩后图片字节的 base64,在 host webview 内还原成
-  // Blob 拼 FormData 提交(原生 netstack 会被 CF 挡,只有 webview fetch 能过盾并带会话 Cookie)。
-  // 返回 /uploads.json 的 JSON 响应文本(含 short_url 短码与真实 url),由上层解析。
-  uploadImage(base64: string, fileName: string, mimeType: string, options?: JsonRequestOptions): Promise<NetworkResult<string>>;
 }

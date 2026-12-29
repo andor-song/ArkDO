@@ -16,14 +16,13 @@ export class ChallengeResolutionProbe {
   }
 
   async canAccessLatestJson(): Promise<boolean> {
-    const result: NetworkResult<string> = await this.client.getJson('/latest.json', { notifyChallenge: false });
-    if (!result.success || result.statusCode !== 200 || result.challengeState !== ChallengeState.NONE || !result.data) {
-      return false;
-    }
-
     try {
+      const result: NetworkResult<string> = await this.client.getJson('/latest.json', { notifyChallenge: false });
+      if (!result.success || result.statusCode !== 200 || result.challengeState !== ChallengeState.NONE || !result.data) {
+        return false;
+      }
       const payload: LatestProbePayload = JSON.parse(result.data) as LatestProbePayload;
-      return !!payload.topic_list && !!payload.topic_list.topics;
+      return Array.isArray(payload.topic_list?.topics);
     } catch (error) {
       return false;
     }

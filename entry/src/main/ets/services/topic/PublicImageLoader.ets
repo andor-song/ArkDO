@@ -6,6 +6,7 @@ import { isPublicAvatar, publicPhoto, PUBLIC_ORIGIN } from './PublicMedia';
 import { DohResolver } from '../network/DohResolver';
 import { PublicDnsPolicy, publicDnsKey } from '../network/PublicDnsPolicy';
 import { StrictDohRequest, StrictHttpResponse } from '../network/StrictDohRequest';
+import { PublicImageSource } from '../network/MediaTransferClient';
 
 const DOWNLOAD_LIMIT: number = 4 * 1024 * 1024;
 const CACHE_LIMIT: number = 8 * 1024 * 1024;
@@ -42,7 +43,7 @@ function raster(data: ArrayBuffer, type: string): boolean {
 }
 
 // 只在当前访客窗口或阅读页共享，无磁盘缓存、无登录桥。离开后已失效的下载和解码不能回填。
-export class PublicImageLoader {
+export class PublicImageLoader implements PublicImageSource {
   private dns: () => PublicDnsPolicy;
   private resolver: DohResolver;
   private ownsResolver: boolean;

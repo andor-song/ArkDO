@@ -17,24 +17,20 @@ import { createCreditHistoryScript, createCreditSessionScript, createFetchScript
 import { RedEnvelopeLink } from '../credit/RedEnvelopeLink';
 import { RedEnvelopeNetworkClient } from '../credit/RedEnvelopeService';
 import { CreditHistoryTab, isCreditHistoryRequest } from '../../models/CreditHistory';
+import { CreditAccountClient } from '../credit/LdcCreditService';
+import { PresenceClient } from '../presence/TopicPresenceService';
 import { CreditHistoryClient } from '../credit/CreditHistoryService';
 import { unexpectedResponse } from './NetworkResults';
 import { NativeForumClient } from './NativeForumClient';
 import { PublicImageLoader } from '../topic/PublicImageLoader';
 import { extractMessageBusClientId, MessageBusEventBus, parseMessageBusEvent } from '../message/MessageBusEventBus';
 import { classifyCsrfFailure } from './CsrfFailurePolicy';
+import { ComposerClient, ImageFetchResult, MediaTransferClient } from './MediaTransferClient';
+import { RealtimeStreamClient, RealtimeForumClient } from './RealtimeStreamClient';
 
 const MEDIA_DOWNLOAD_TIMEOUT_MS: number = 120000;
-// 下载意图在队列里的最长存活时间。startDownload 成功返回不等于下载真的起得来(被 CF 拦、
-// 连接失败、用户从系统层取消),那种情况下 onBeforeDownload 永远不来,意图就永久留在队里 ——
-// 而队列是按 FIFO 认「这次回调是媒体还是附件」的,留一个死意图会让**此后所有**下载整体错位一格:
-// 媒体被存进附件目录、等待者只能等满 120s 超时,附件则被当成媒体吞掉、不再弹「已下载」。
-//
-// 这个值要对齐的是「startDownload 到 onBeforeDownload 的间隔」,**不是**整个下载耗时:
-// onBeforeDownload 是下载启动时的第一个回调,在任何字节传输之前就会到,正常只隔几百毫秒
-// (它的作用就是让我们指定保存路径)。所以取十几秒足够宽松。
-// 早先按媒体下载超时(120s+)来取是把两件事搞混了,后果是最常见的那条路径根本盖不住:
-// 下载起不来、用户立刻重试时,死意图才几秒大、不会被清掉,照样错位。
+// 只约束 startDownload 到 onBeforeDownload 的握手时间，不限制已开始的附件传输。
+// 某些连接失败不会来回调，到期后才允许重试相同的原始 URL。
 const DOWNLOAD_INTENT_TTL_MS: number = 15000;
 // 单个请求最多为「宿主重载」让路几轮。每轮各自带 HOST_RELOAD_READY_TIMEOUT_MS 超时,
 // 所以这也是等待时长的硬上限,防止连环重载把请求无限期压住。
@@ -124,18 +120,20 @@ class ExecutorFailure {
   }
 }
 
-// 一次下载意图:委托的 getUrl() 会被重写成跟随 302 后的 CDN 直链,无法按 URL 回认。
-// 故每次发起下载按顺序入队一个意图,onBeforeDownload 按序出队即可辨别当前下载是媒体还是附件、
-// 以及媒体对应的原始 URL(下载在单线程 native 队列中按发起顺序回调)。
+// 在 WebDownloadItem 提供 GUID 之前，用重定向前的原始地址匹配下载意图。
 class DownloadIntent {
   isMedia: boolean;
   url: string;
+  scope: string;
+  waiter?: MediaDownloadWaiter;
   // 入队时刻。onBeforeDownload 迟迟不来的意图会被当作「这次下载压根没起来」丢弃,见 pruneStaleIntents。
   queuedAt: number;
 
-  constructor(isMedia: boolean, url: string) {
+  constructor(isMedia: boolean, url: string, scope: string, waiter?: MediaDownloadWaiter) {
     this.isMedia = isMedia;
     this.url = url;
+    this.scope = scope;
+    this.waiter = waiter;
     this.queuedAt = Date.now();
   }
 }
@@ -181,6 +179,8 @@ class WebviewJsonExecutor implements ArkWebJsonExecutor, ArkWebResultReceiver {
   private hostGenerationProvider: () => number;
   // 长轮询客户端 id(由注入脚本生成、经 config-ready 上报;值本身不敏感,不进日志全文)。
   private messageBusClientId: string = '';
+  private messageBusSiteEpoch: number = -1;
+  private messageBusSessionVersion: number = -1;
   private requestSequence: number = 0;
 
   constructor(controller: webview.WebviewController, hostGenerationProvider: () => number) {
@@ -235,10 +235,12 @@ class WebviewJsonExecutor implements ArkWebJsonExecutor, ArkWebResultReceiver {
   }
 
   onBusEvent(payload: string): void {
-    // config-ready 里带了长轮询的 clientId:presence 上行必须用它(同一个客户端 id),
-    // 所以在这里顺手回捞一次。校验先做廉价字符串判定,避免每条消息都解析 JSON。
-    if (payload.indexOf('config-ready') >= 0) {
-      const clientId: string | undefined = extractMessageBusClientId(parseMessageBusEvent(payload));
+    const event = parseMessageBusEvent(payload);
+    if (!this.ownsMessageBus() || !event || event.siteEpoch !== this.messageBusSiteEpoch ||
+      event.sessionVersion !== this.messageBusSessionVersion) return;
+    // presence 上行必须使用当前轮询的同一个客户端 ID。
+    if (event.stage === 'config-ready') {
+      const clientId: string | undefined = extractMessageBusClientId(event);
       if (clientId !== undefined && clientId !== this.messageBusClientId) {
         this.messageBusClientId = clientId;
         logNetwork(`message bus clientId captured length=${clientId.length}`);
@@ -247,9 +249,27 @@ class WebviewJsonExecutor implements ArkWebJsonExecutor, ArkWebResultReceiver {
     MessageBusEventBus.publishPayload(payload);
   }
 
+  startMessageBusScope(): void {
+    if (this.ownsMessageBus()) return;
+    this.messageBusClientId = '';
+    this.messageBusSiteEpoch = CurrentSite.epoch;
+    this.messageBusSessionVersion = SessionEventBus.getCurrentVersion();
+  }
+
+  clearMessageBusScope(): void {
+    this.messageBusClientId = '';
+    this.messageBusSiteEpoch = -1;
+    this.messageBusSessionVersion = -1;
+  }
+
+  private ownsMessageBus(): boolean {
+    return this.messageBusSiteEpoch === CurrentSite.epoch &&
+      this.messageBusSessionVersion === SessionEventBus.getCurrentVersion();
+  }
+
   // 长轮询客户端的 id(未就绪返回空串)。presence 上行用它。
   getMessageBusClientId(): string {
-    return this.messageBusClientId;
+    return this.ownsMessageBus() ? this.messageBusClientId : '';
   }
 
   private rejectRequest(requestId: string, failure: ExecutorFailure): void {
@@ -269,20 +289,22 @@ class WebviewJsonExecutor implements ArkWebJsonExecutor, ArkWebResultReceiver {
   }
 }
 
-/** 经 host webview 取到的二进制资源(头像等):base64 是原始字节的 base64,失败时 ok=false。 */
-export interface ImageFetchResult {
-  ok: boolean;
-  base64: string;
-  contentType: string;
-}
-
-export class ArkWebNetworkBridge implements JsonNetworkClient, RedEnvelopeNetworkClient, CreditHistoryClient {
+export class ArkWebNetworkBridge implements JsonNetworkClient, RedEnvelopeNetworkClient, CreditHistoryClient,
+  CreditAccountClient, PresenceClient, MediaTransferClient, ComposerClient, RealtimeStreamClient, RealtimeForumClient {
   private publicClient?: NativeForumClient;
+  private mediaGeneration: number = 0;
 
   setPublicClient(client?: NativeForumClient): void {
     if (this.publicClient === client) return;
     this.publicClient?.dispose();
     this.publicClient = client;
+    this.mediaGeneration++;
+    if (client && this.webviewExecutor) this.stopMessageBus();
+    this.syncDownloadScope();
+  }
+
+  mediaScope(): string {
+    return `${CurrentSite.epoch}:${SessionEventBus.getCurrentVersion()}:${this.mediaGeneration}`;
   }
 
   publicImages(): PublicImageLoader | undefined {
@@ -314,12 +336,13 @@ export class ArkWebNetworkBridge implements JsonNetworkClient, RedEnvelopeNetwor
   private downloadDelegateReady: boolean = false;
   // 媒体下载(音视频)复用同一下载委托。CF 会对非浏览器客户端(fetch/http/AVPlayer)返回 403,
   // 唯有 host webview(Chromium)下载能过盾、跟 302、带 cookie。按 URL 缓存本地路径 + 并发去重;
-  // guid→url 用于在委托完成回调里把结果对回到正确的等待者(而非走附件的「用系统打开」通用流程)。
+  // GUID 对应原始下载意图和具体等待者，旧回调不能写到后来同 URL 的任务里。
   private mediaWaiters: Map<string, MediaDownloadWaiter> = new Map();
   private mediaInflight: Map<string, Promise<string>> = new Map();
-  private mediaGuidUrl: Map<string, string> = new Map();
+  private activeDownloads: Map<string, DownloadIntent> = new Map();
   private mediaCache: Map<string, string> = new Map();
-  // 下载意图 FIFO:按发起顺序入队,onBeforeDownload 出队辨别媒体/附件。
+  private downloadScope: string = '';
+  // 待启动的意图按原始 URL 匹配，回调顺序不保证与发起顺序一致。
   private downloadIntents: DownloadIntent[] = [];
 
   attachController(controller: webview.WebviewController): void {
@@ -365,18 +388,20 @@ export class ArkWebNetworkBridge implements JsonNetworkClient, RedEnvelopeNetwor
 
   // 触发一次附件下载。成功交给 host webview 的下载委托,结果经 DownloadEventBus 上抛。
   startDownload(url: string): boolean {
-    if (!this.controller) {
+    const controller = this.controller;
+    if (!controller || !this.downloadsReady()) {
       Log.i('[ArkDO][Network] startDownload skipped: controller not ready');
       return false;
     }
-    this.downloadIntents.push(new DownloadIntent(false, url));
+    this.pruneStaleIntents();
+    if (this.queuedIntentIndex(url) >= 0) return false;
+    const intent = new DownloadIntent(false, url, this.mediaScope());
+    this.downloadIntents.push(intent);
     try {
-      this.controller.startDownload(url);
+      controller.startDownload(url);
       return true;
     } catch (error) {
-      // 按 url 精确移除刚入队的意图。不能用 pop()：队里可能有更早留下的残留/其它在途下载，
-      // pop() 弹的是队尾，会把别人的意图弹掉，导致后续 onBeforeDownload 按 FIFO 错位。
-      this.removeQueuedIntent(url, false);
+      this.removeQueuedIntent(intent);
       const err: BusinessError = error as BusinessError;
       Log.i(`[ArkDO][Network] startDownload failed code=${err.code}`);
       return false;
@@ -386,6 +411,9 @@ export class ArkWebNetworkBridge implements JsonNetworkClient, RedEnvelopeNetwor
   // 触发一次媒体下载(音视频),返回下到沙箱后的本地文件路径。走 host webview 下载委托过 CF。
   // 已下过的直接命中缓存;进行中的复用同一 Promise(去重),避免重复播放重复下载。
   downloadMedia(url: string): Promise<string> {
+    this.syncDownloadScope();
+    const controller = this.controller;
+    if (!controller || !this.downloadsReady()) return Promise.reject(new Error('媒体下载尚未就绪'));
     const cached: string | undefined = this.mediaCache.get(url);
     if (cached !== undefined) {
       return Promise.resolve(cached);
@@ -394,9 +422,10 @@ export class ArkWebNetworkBridge implements JsonNetworkClient, RedEnvelopeNetwor
     if (pending !== undefined) {
       return pending;
     }
-    if (!this.controller) {
-      return Promise.reject(new Error('宿主尚未就绪'));
-    }
+    this.pruneStaleIntents();
+    // SDK 启动前没有 GUID。不能同时启动两个 URL 相同、归属可能不同的下载。
+    if (this.queuedIntentIndex(url) >= 0) return Promise.reject(new Error('相同地址的下载正在启动，请稍后重试'));
+    const scope = this.downloadScope;
     const promise: Promise<string> = new Promise<string>((resolve: (path: string) => void, reject: (reason: Object) => void) => {
       const timeoutId: number = setTimeout(() => {
         this.settleMediaFailure(url, new Error('媒体下载超时'));
@@ -404,11 +433,12 @@ export class ArkWebNetworkBridge implements JsonNetworkClient, RedEnvelopeNetwor
       this.mediaWaiters.set(url, new MediaDownloadWaiter(resolve, reject, timeoutId));
     });
     this.mediaInflight.set(url, promise);
-    this.downloadIntents.push(new DownloadIntent(true, url));
+    const intent = new DownloadIntent(true, url, scope, this.mediaWaiters.get(url));
+    this.downloadIntents.push(intent);
     try {
-      this.controller.startDownload(url);
+      controller.startDownload(url);
     } catch (error) {
-      this.removeQueuedIntent(url, true);
+      this.removeQueuedIntent(intent);
       const err: BusinessError = error as BusinessError;
       Log.i(`[ArkDO][Network] downloadMedia start failed code=${err.code}`);
       this.settleMediaFailure(url, new Error('媒体下载启动失败'));
@@ -416,16 +446,32 @@ export class ArkWebNetworkBridge implements JsonNetworkClient, RedEnvelopeNetwor
     return promise;
   }
 
-  // 按 url（+isMedia）从队尾移除意图。入队时记录的 url 是原始值，startDownload 抛异常时能精确
-  // 认领刚 push 的那条；配合消费侧 FIFO shift，避免 pop() 误弹他人意图造成媒体/附件错位。
-  private removeQueuedIntent(url: string, isMedia: boolean): void {
-    for (let index: number = this.downloadIntents.length - 1; index >= 0; index--) {
-      const intent: DownloadIntent = this.downloadIntents[index];
-      if (intent.url === url && intent.isMedia === isMedia) {
-        this.downloadIntents.splice(index, 1);
-        return;
-      }
-    }
+  private downloadsReady(): boolean {
+    return this.controller !== undefined && this.downloadDelegateReady && !this.publicClient &&
+      this.executor !== undefined && !this.reloading;
+  }
+
+  private syncDownloadScope(): void {
+    const scope = this.mediaScope();
+    if (this.downloadScope === scope) return;
+    this.downloadScope = scope;
+    this.mediaWaiters.forEach((waiter: MediaDownloadWaiter) => {
+      clearTimeout(waiter.timeoutId);
+      waiter.reject(new Error('媒体下载所属会话已变化'));
+    });
+    this.mediaWaiters.clear();
+    this.mediaInflight.clear();
+    // 已交给播放器的文件不抢删；冷启动清理目录。不同下载使用不同 GUID 文件名。
+    this.mediaCache.clear();
+  }
+
+  private queuedIntentIndex(url: string): number {
+    return this.downloadIntents.findIndex((intent: DownloadIntent): boolean => intent.url === url);
+  }
+
+  private removeQueuedIntent(intent: DownloadIntent): void {
+    const index: number = this.downloadIntents.indexOf(intent);
+    if (index >= 0) this.downloadIntents.splice(index, 1);
   }
 
   // 丢掉队首那些早就该被消费掉的意图。只从队首扫(队列按入队时间有序),遇到还新鲜的就停。
@@ -454,14 +500,7 @@ export class ArkWebNetworkBridge implements JsonNetworkClient, RedEnvelopeNetwor
 
   private settleMediaFailure(url: string, reason: Object): void {
     this.mediaInflight.delete(url);
-    // 刻意**保留** guid→url 映射,即使这次是超时失败。
-    //
-    // 那条映射是迟到的下载回调唯一的身份凭据:120s 超时先响之后,字节仍可能在 130s 到达,
-    // 此时若映射已被清掉,onDownloadFinish 认不出它是媒体 —— 会落进附件分支,
-    // 给一个只是想播放视频的用户弹「已下载:xxx.mp4」,而且 settleMediaSuccess 不跑、
-    // mediaCache 不写,文件明明已经躺在 media_cache 里,再点播放还要从头重下一遍。
-    // 保留映射则相反:迟到的完成回调照常写缓存,用户重试直接命中。
-    // 代价只是「既不完成也不失败」的下载会留下一条几十字节的记录,随进程消亡,可以接受。
+    // 保留委托中的下载身份，防止超时后的旧回调错认成新任务或附件。
     const waiter: MediaDownloadWaiter | undefined = this.mediaWaiters.get(url);
     if (waiter) {
       this.mediaWaiters.delete(url);
@@ -482,11 +521,18 @@ export class ArkWebNetworkBridge implements JsonNetworkClient, RedEnvelopeNetwor
     try {
       const delegate: webview.WebDownloadDelegate = new webview.WebDownloadDelegate();
       delegate.onBeforeDownload((item: webview.WebDownloadItem) => {
-        // 先按发起顺序出队意图:委托的 getUrl() 已是 CDN 直链,无法回认,故靠 FIFO 顺序辨别媒体/附件。
-        // 出队前先清掉过期意图,避免一次「起不来的下载」把队列永久错开一格(见 DOWNLOAD_INTENT_TTL_MS)。
+        // getUrl() 可能是 302 后的 CDN 地址。不存在明确的原始地址匹配时，不认领其它任务。
         this.pruneStaleIntents();
-        const intent: DownloadIntent | undefined = this.downloadIntents.shift();
-        const isMedia: boolean = intent !== undefined && intent.isMedia;
+        const index: number = this.queuedIntentIndex(item.getOriginalUrl());
+        const intent: DownloadIntent | undefined = index >= 0 ? this.downloadIntents.splice(index, 1)[0] : undefined;
+        this.syncDownloadScope();
+        if (!intent || intent.scope !== this.downloadScope ||
+          (intent.isMedia && this.mediaWaiters.get(intent.url) !== intent.waiter)) {
+          item.cancel();
+          return;
+        }
+        const isMedia: boolean = intent.isMedia;
+        this.activeDownloads.set(item.getGuid(), intent);
         // 媒体下到独立目录(便于整目录清理、不误删用户附件);附件仍到 download。
         const dir: string = isMedia ? mediaDir : attachmentDir;
         try {
@@ -499,34 +545,52 @@ export class ArkWebNetworkBridge implements JsonNetworkClient, RedEnvelopeNetwor
         }
         const suggested: string = item.getSuggestedFileName();
         const fileName: string = suggested && suggested.length > 0 ? suggested : `download_${item.getGuid()}`;
-        item.start(`${dir}/${fileName}`);
-        // 媒体:用 guid 记住它对应的原始 URL(media 等待者以原始 URL 为键)。
-        if (isMedia && intent) {
-          this.mediaGuidUrl.set(item.getGuid(), intent.url);
-        }
-      });
-      delegate.onDownloadFinish((item: webview.WebDownloadItem) => {
-        const fullPath: string = item.getFullPath();
-        const guid: string = item.getGuid();
-        const mediaUrl: string | undefined = this.mediaGuidUrl.get(guid);
-        if (mediaUrl !== undefined) {
-          this.mediaGuidUrl.delete(guid);
-          Log.i(`[ArkDO][Network] media download finished`);
-          this.settleMediaSuccess(mediaUrl, fullPath);
+        if (isMedia) {
+          item.start(`${dir}/${item.getGuid()}_${fileName}`);
           return;
         }
+        item.start(`${dir}/${fileName}`);
+      });
+      delegate.onDownloadFinish((item: webview.WebDownloadItem) => {
+        const guid: string = item.getGuid();
+        const intent = this.activeDownloads.get(guid);
+        this.activeDownloads.delete(guid);
+        if (!intent) return;
+        const fullPath: string = item.getFullPath();
+        if (intent.isMedia) {
+          Log.i(`[ArkDO][Network] media download finished`);
+          this.syncDownloadScope();
+          if (intent.scope === this.downloadScope && intent.waiter &&
+            this.mediaWaiters.get(intent.url) === intent.waiter) {
+            this.settleMediaSuccess(intent.url, fullPath);
+          } else {
+            try {
+              fs.unlinkSync(fullPath);
+            } catch (_) {
+              // 冷启动仍会清理 media_cache 中的残留。
+            }
+          }
+          return;
+        }
+        if (intent.scope !== this.mediaScope()) return;
         const fileName: string = fullPath.substring(fullPath.lastIndexOf('/') + 1);
         DownloadEventBus.notify({ success: true, fileName, filePath: fullPath, message: `已下载：${fileName}` });
       });
       delegate.onDownloadFailed((item: webview.WebDownloadItem) => {
         const guid: string = item.getGuid();
-        const mediaUrl: string | undefined = this.mediaGuidUrl.get(guid);
-        if (mediaUrl !== undefined) {
-          this.mediaGuidUrl.delete(guid);
+        const intent = this.activeDownloads.get(guid);
+        this.activeDownloads.delete(guid);
+        if (!intent) return;
+        if (intent.isMedia) {
           Log.i('[ArkDO][Network] media download failed');
-          this.settleMediaFailure(mediaUrl, new Error('媒体下载失败'));
+          this.syncDownloadScope();
+          if (intent.scope === this.downloadScope && intent.waiter &&
+            this.mediaWaiters.get(intent.url) === intent.waiter) {
+            this.settleMediaFailure(intent.url, new Error('媒体下载失败'));
+          }
           return;
         }
+        if (intent.scope !== this.mediaScope()) return;
         const suggested: string = item.getSuggestedFileName();
         DownloadEventBus.notify({ success: false, fileName: suggested, filePath: '', message: '下载失败' });
       });
@@ -644,7 +708,7 @@ export class ArkWebNetworkBridge implements JsonNetworkClient, RedEnvelopeNetwor
   }
 
   startMessageBus(): void {
-    if (this.messageBusSuspendedEpoch === CurrentSite.epoch) {
+    if (this.publicClient || this.messageBusSuspendedEpoch === CurrentSite.epoch) {
       return;
     }
     // Root 等直接调用者同样遵守文档边界;保留 controller 不代表当前文档仍可请求。
@@ -653,6 +717,7 @@ export class ArkWebNetworkBridge implements JsonNetworkClient, RedEnvelopeNetwor
       return;
     }
     try {
+      this.webviewExecutor?.startMessageBusScope();
       this.controller.runJavaScript(buildMessageBusScript(CurrentSite.epoch, SessionEventBus.getCurrentVersion())).catch(() => {
         logNetwork('MessageBus script injection failed');
       });
@@ -674,6 +739,7 @@ export class ArkWebNetworkBridge implements JsonNetworkClient, RedEnvelopeNetwor
   // 与 startMessageBus 对称：取消在途读取与计时器,并作废代次以丢弃可能已在回调队列中的旧响应。
   // controller 未就绪时 no-op——此时本就没有注入过循环。
   stopMessageBus(): void {
+    this.webviewExecutor?.clearMessageBusScope();
     if (!this.controller) {
       logNetwork('MessageBus stop skipped: controller not ready');
       return;
@@ -853,9 +919,8 @@ export class ArkWebNetworkBridge implements JsonNetworkClient, RedEnvelopeNetwor
     }
 
     const siteEpoch: number = CurrentSite.epoch;
-    const sessionVersion: number = SessionEventBus.getCurrentVersion();
-    const isCurrent = (): boolean => !requireActiveSite ||
-      (siteEpoch === CurrentSite.epoch && sessionVersion === SessionEventBus.getCurrentVersion());
+    const scope: string = this.mediaScope();
+    const isCurrent = (): boolean => !requireActiveSite || scope === this.mediaScope();
     await this.whenHostReady();
     if (!isCurrent()) return this.staleRequestFailure();
 
@@ -963,14 +1028,15 @@ export class ArkWebNetworkBridge implements JsonNetworkClient, RedEnvelopeNetwor
    */
   async getImageBase64(target: string): Promise<ImageFetchResult> {
     if (this.publicClient) return { ok: false, base64: '', contentType: '' };
-    const siteEpoch: number = CurrentSite.epoch;
+    const scope: string = this.mediaScope();
     await this.whenHostReady();
     const executor: ArkWebJsonExecutor | undefined = this.executor;
-    if (!executor || this.reloading || siteEpoch !== CurrentSite.epoch) {
+    if (!executor || this.reloading || scope !== this.mediaScope()) {
       return { ok: false, base64: '', contentType: '' };
     }
     try {
       const rawResult: string = await executor.run(createImageFetchScript(target));
+      if (scope !== this.mediaScope()) return { ok: false, base64: '', contentType: '' };
       const envelope: WebFetchEnvelope = JSON.parse(rawResult) as WebFetchEnvelope;
       const status: number = envelope.statusCode ? envelope.statusCode : 0;
       const body: string = envelope.body ? envelope.body : '';

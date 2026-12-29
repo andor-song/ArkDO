@@ -330,6 +330,7 @@ export struct RootTabPage {
     if (!this.challengeRecovery) {
       this.challengeRecovery = new ChallengeRecoveryCoordinator(
         this.bridge,
+        (): boolean => this.bridge.reloadHost(),
         () => {
           // 恢复成功:广播会话刷新——重载 host、复查登录态、刷新列表。
           //
@@ -3079,7 +3080,7 @@ export struct RootTabPage {
     this.navPathStack.clear();
     // 表情表是站点级数据(各站自定义表情组不同):先丢掉旧站那份,新站的随后重新拉。
     EmojiCatalogService.onSiteChanged();
-    SiteSwitchCoordinator.afterSwitch(this.hostContext(), this.bridge);
+    SiteSwitchCoordinator.afterSwitch(this.hostContext(), (): boolean => this.bridge.reloadHost());
     // 旧状态不是规范的 Linux.DO 地址时，不启动会话或列表请求。
     if (!CurrentSite.isLinuxDo) {
       this.activeRoot = false;

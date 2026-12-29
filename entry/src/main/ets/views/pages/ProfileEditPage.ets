@@ -5,7 +5,7 @@ import { HdsNavigation, HdsNavigationTitleMode } from '@kit.UIDesignKit';
 import { ProfileEditableData, UserProfileDetail } from '../../models/UserProfile';
 import { UserProfileService } from '../../services/user/UserProfileService';
 import { UserProfileCache } from '../../services/user/UserProfileCache';
-import { ArkWebNetworkBridge } from '../../services/network/ArkWebNetworkBridge';
+import { ComposerClient } from '../../services/network/MediaTransferClient';
 import { UploadOutcome, UploadService } from '../../services/upload/UploadService';
 import { NetworkResult } from '../../services/network/NetworkTypes';
 import { friendlyFailure } from '../../services/network/UserFacingError';
@@ -29,7 +29,7 @@ export struct ProfileEditPage {
   @StorageProp(THEME_ACCENT_KEY) private accent: ThemeAccent = DEFAULT_ACCENT;
   // 窗口常驻全屏布局:内容层自行避让状态栏(背景层已天然铺满整屏,含状态栏条)。
   @StorageProp(SYS_TOP_INSET_KEY) private sysTopInset: number = 0;
-  bridge: ArkWebNetworkBridge = new ArkWebNetworkBridge();
+  bridge?: ComposerClient;
   username: string = '';
   onBack: () => void = () => {};
   // 保存成功后由 RootTabPage 接住:刷新会话/缓存,再 pop。
@@ -102,6 +102,11 @@ export struct ProfileEditPage {
   }
 
   private async loadEditable(): Promise<void> {
+    if (!this.bridge) {
+      this.loading = false;
+      this.loadFailed = true;
+      return;
+    }
     if (!this.isEditorCurrent(this.pageEpoch) || this.saving || this.avatarUploading) {
       return;
     }
@@ -145,7 +150,7 @@ export struct ProfileEditPage {
 
   // 从打开系统选图开始即占用忙态，离页/换号后不得继续上传或改变预览。
   private async pickAvatar(): Promise<void> {
-    if (!this.canSave()) {
+    if (!this.bridge || !this.canSave()) {
       return;
     }
     const epoch: number = this.pageEpoch;
@@ -178,7 +183,7 @@ export struct ProfileEditPage {
   }
 
   private async save(): Promise<void> {
-    if (!this.canSave()) {
+    if (!this.bridge || !this.canSave()) {
       return;
     }
     const epoch: number = this.pageEpoch;
