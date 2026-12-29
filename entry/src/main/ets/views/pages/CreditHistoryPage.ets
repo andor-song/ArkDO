@@ -1,3 +1,4 @@
+import { DEFAULT_ACCENT, THEME_ACCENT_KEY, ThemeAccent } from '../../common/theme/ThemeAccent';
 import { common } from '@kit.AbilityKit';
 import { LinuxDoConstants } from '../../common/constants/AppConstants';
 import { SYS_TOP_INSET_KEY, SYS_BOTTOM_INSET_KEY } from '../../common/utils/ImmersiveWindow';
@@ -18,6 +19,7 @@ import { LdcCreditWebHost } from '../components/LdcCreditWebHost';
 /** 历史页只读。发放由官网完成，不接受支付密码、不创建红包、不自动领取。 */
 @Component
 export struct CreditHistoryPage {
+  @StorageProp(THEME_ACCENT_KEY) private accent: ThemeAccent = DEFAULT_ACCENT;
   onBack: () => void = () => {};
   onLogin: () => void = () => {};
   onOpenEnvelope: (id: string) => void = () => {};
@@ -110,7 +112,7 @@ export struct CreditHistoryPage {
             }
             if (this.checking || this.hostLoading || this.loading) {
               Row({ space: 10 }) {
-                LoadingProgress().width(22).height(22).color($r('app.color.ld_accent'))
+                LoadingProgress().width(22).height(22).color(this.accent.color)
                 Text('正在读取红包记录').fontSize(14).fontColor($r('app.color.text_secondary'))
               }.padding(20)
             } else if (this.serviceDisabled) {
@@ -122,7 +124,7 @@ export struct CreditHistoryPage {
                 this.HistoryNotice('暂无记录', '')
               } else if (this.hasMore) {
                 Button('加载更多', { type: ButtonType.Normal })
-                  .fontColor($r('app.color.ld_accent')).backgroundColor(Color.Transparent)
+                  .fontColor(this.accent.color).backgroundColor(Color.Transparent)
                   .height(44).onClick(() => this.flow?.load())
               } else {
                 Text('已显示全部记录').fontSize(12).fontColor($r('app.color.text_secondary')).padding(12)
@@ -160,7 +162,7 @@ export struct CreditHistoryPage {
       Text('红包中心').fontSize(18).fontWeight(FontWeight.Bold)
         .fontColor($r('app.color.text_primary')).layoutWeight(1)
       Button('刷新', { type: ButtonType.Normal })
-        .height(44).fontColor($r('app.color.ld_accent')).backgroundColor(Color.Transparent)
+        .height(44).fontColor(this.accent.color).backgroundColor(Color.Transparent)
         .enabled(!this.checking && !this.hostLoading && !this.loading).onClick(() => this.refresh())
     }
     .width('100%').height(56).padding({ right: 12 }).backgroundColor($r('app.color.page_bg'))
@@ -177,7 +179,7 @@ export struct CreditHistoryPage {
       }
       if (!this.serviceDisabled && this.error.length > 0) {
         Button(this.needsLogin || this.needsVerification ? '登录 / 完成验证' : '重试')
-          .height(44).fontSize(15).fontColor(Color.White).backgroundColor($r('app.color.ld_accent'))
+          .height(44).fontSize(15).fontColor(Color.White).backgroundColor(this.accent.fill)
           .padding({ left: 28, right: 28 }).margin({ top: 6 })
           .onClick(() => this.needsLogin || this.needsVerification ? this.onLogin() : this.retry())
       }
@@ -190,7 +192,7 @@ export struct CreditHistoryPage {
   private OfficialEntry() {
     Column({ space: 8 }) {
       Button('前往官网发红包', { type: ButtonType.Normal })
-        .width('100%').height(44).fontColor($r('app.color.ld_accent'))
+        .width('100%').height(44).fontColor(this.accent.color)
         .backgroundColor(Color.Transparent).onClick(() => this.openOfficialTrade())
       Text('在外部浏览器或关联应用中打开，需单独登录。')
         .fontSize(12).lineHeight(20).fontColor($r('app.color.text_secondary')).width('100%')
@@ -218,7 +220,7 @@ export struct CreditHistoryPage {
     Button(label, { type: ButtonType.Normal })
       .layoutWeight(1).height(44).borderRadius(12).fontSize(14)
       .fontColor(this.tab === tab ? Color.White : $r('app.color.text_primary'))
-      .backgroundColor(this.tab === tab ? $r('app.color.ld_accent') : $r('app.color.surface_card'))
+      .backgroundColor(this.tab === tab ? this.accent.fill : $r('app.color.surface_card'))
       .accessibilitySelected(this.tab === tab)
       .enabled(!this.checking && !this.hostLoading && this.flow?.hasVerifiedOwner() === true)
       .onClick(() => {
@@ -246,7 +248,7 @@ export struct CreditHistoryPage {
         .fontSize(12).fontColor($r('app.color.text_secondary'))
       if (this.tab === CreditHistoryTab.RECEIVED) {
         Text('本人到账金额请查看红包详情')
-          .fontSize(12).fontColor($r('app.color.ld_accent'))
+          .fontSize(12).fontColor(this.accent.color)
       }
     }
     .alignItems(HorizontalAlign.Start).width('100%').padding(CARD_PADDING)

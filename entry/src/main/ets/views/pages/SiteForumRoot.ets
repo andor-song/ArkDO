@@ -7,7 +7,6 @@ import { ImageViewer, ViewerImage } from '../components/ImageViewer';
 import { NexusSitePage } from './NexusSitePage';
 import { WebViewPage } from './WebViewPage';
 import { SettingsPage } from './SettingsPage';
-import { ForumsPage } from './ForumsPage';
 import { NetworkSettingsPage } from './NetworkSettingsPage';
 import { StorageSettingsPage } from './StorageSettingsPage';
 import { ReadingFontSizeSettingsPage } from './ReadingFontSizeSettingsPage';
@@ -161,12 +160,9 @@ export struct SiteForumRoot {
         SettingsPage({ siteReader: true, onBack: () => { this.navStack.pop(); },
           onOpenReadingFontSize: () => { this.navStack.pushPath({ name: 'reading-style' }); },
           onOpenTopicListStyle: () => { this.navStack.pushPath({ name: 'list-style' }); },
-          onOpenForums: () => { this.navStack.pushPath({ name: 'forums' }); },
           onOpenNetwork: () => { this.navStack.pushPath({ name: 'network' }); },
           onOpenStorage: () => { this.navStack.pushPath({ name: 'storage' }); }
         })
-      } else if (name === 'forums') {
-        ForumsPage({ onBack: () => { this.navStack.pop(); } })
       } else if (name === 'network') {
         NetworkSettingsPage({ siteReader: true, onBack: () => { this.navStack.pop(); },
           onOpenDoh: () => { this.navStack.pushPath({ name: 'doh' }); } })

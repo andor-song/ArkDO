@@ -1,3 +1,4 @@
+import { DEFAULT_ACCENT, THEME_ACCENT_KEY, ThemeAccent } from '../../common/theme/ThemeAccent';
 import { User } from '../../models/User';
 import { JsonNetworkClient, NetworkResult } from '../../services/network/NetworkTypes';
 import { friendlyFailure, rawFailure } from '../../services/network/UserFacingError';
@@ -22,6 +23,7 @@ const LOG_TAG: string = '[ArkDO][UserCard]';
  */
 @Component
 export struct UserCardOverlay {
+  @StorageProp(THEME_ACCENT_KEY) private accent: ThemeAccent = DEFAULT_ACCENT;
   @StorageProp(SYS_BOTTOM_INSET_KEY) private sysBottomInset: number = 0;
   bridge: JsonNetworkClient | undefined = undefined;
   username: string = '';
@@ -100,7 +102,7 @@ export struct UserCardOverlay {
       username: card.username, name: card.name, avatarTemplate: card.avatarTemplate,
       bioExcerpt: card.bioExcerpt, postCount: card.postCount, topicCount: card.topicCount,
       likesReceived: card.likesReceived,
-      totalFollowers: Math.max(0, card.totalFollowers + (next ? 1 : -1)),
+      totalFollowers: card.totalFollowers === undefined ? undefined : Math.max(0, card.totalFollowers + (next ? 1 : -1)),
       totalFollowing: card.totalFollowing,
       canFollow: card.canFollow, isFollowed: next, canSendPrivateMessage: card.canSendPrivateMessage
     };
@@ -140,7 +142,7 @@ export struct UserCardOverlay {
 
         if (this.loading) {
           Row() {
-            LoadingProgress().width(18).height(18).color($r('app.color.ld_accent'))
+            LoadingProgress().width(18).height(18).color(this.accent.color)
           }
           .padding({ top: 16 })
         } else if (this.error.length > 0) {
@@ -159,14 +161,17 @@ export struct UserCardOverlay {
               .width('100%')
               .padding({ left: 20, right: 20, top: 12 })
           }
-          Row() {
-            this.StatCell('帖子', this.card.postCount)
-            this.StatCell('主题', this.card.topicCount)
-            this.StatCell('获赞', this.card.likesReceived)
-            this.StatCell('关注者', this.card.totalFollowers)
+          if (this.card.postCount !== undefined || this.card.topicCount !== undefined ||
+            this.card.likesReceived !== undefined || this.card.totalFollowers !== undefined) {
+            Row() {
+              this.StatCell('帖子', this.card.postCount)
+              this.StatCell('主题', this.card.topicCount)
+              this.StatCell('获赞', this.card.likesReceived)
+              this.StatCell('关注者', this.card.totalFollowers)
+            }
+            .width('100%')
+            .padding({ left: 20, right: 20, top: 14 })
           }
-          .width('100%')
-          .padding({ left: 20, right: 20, top: 14 })
         }
 
         Row() {
@@ -186,7 +191,7 @@ export struct UserCardOverlay {
               .height(40)
               .fontSize(15)
               .fontColor(this.card.isFollowed ? $r('app.color.text_secondary') : Color.White)
-              .backgroundColor(this.card.isFollowed ? $r('app.color.surface_muted') : $r('app.color.brand'))
+              .backgroundColor(this.card.isFollowed ? $r('app.color.surface_muted') : this.accent.fill)
               .borderRadius(20)
               .layoutWeight(1)
               .margin({ left: 10 })
@@ -212,10 +217,13 @@ export struct UserCardOverlay {
   }
 
   @Builder
-  private StatCell(label: string, value: number) {
+  private StatCell(label: string, value: number | undefined) {
     Column() {
-      Text(`${value}`)
+      Text(value === undefined ? '—' : `${value}`)
         .fontSize(15)
+        .minFontSize(11)
+        .maxFontSize(15)
+        .maxLines(1)
         .fontWeight(FontWeight.Medium)
         .fontColor($r('app.color.text_primary'))
       Text(label)

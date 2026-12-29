@@ -1,3 +1,4 @@
+import { DEFAULT_ACCENT, THEME_ACCENT_KEY, ThemeAccent } from '../../common/theme/ThemeAccent';
 import { Log } from '../../services/logging/Log';
 import webview from '@ohos.web.webview';
 import { HdsNavigation, HdsNavigationTitleMode } from '@kit.UIDesignKit';
@@ -56,6 +57,7 @@ enum LoadPhase {
  */
 @Component
 export struct LevelProgressPage {
+  @StorageProp(THEME_ACCENT_KEY) private accent: ThemeAccent = DEFAULT_ACCENT;
   // 窗口常驻全屏布局:内容层自行避让状态栏(背景层已天然铺满整屏,含状态栏条)。
   @StorageProp(SYS_TOP_INSET_KEY) private sysTopInset: number = 0;
   @Prop isLoggedIn: boolean = false;
@@ -68,7 +70,8 @@ export struct LevelProgressPage {
   private controller: webview.WebviewController = new webview.WebviewController();
   @State private phase: LoadPhase = LoadPhase.LOADING;
   @State private data?: ConnectLevelData = undefined;
-  private settled: boolean = false;
+  private settled: boolean = true;
+  private loadId: number = 0;
   private timers: number[] = [];
   // 主框架加载失败(DoH 偶发解析失败/连接被 RST)时自动重载的已用次数,超上限才提示失败。
   private reloadCount: number = 0;
@@ -79,10 +82,12 @@ export struct LevelProgressPage {
       this.phase = LoadPhase.ANON;
       return;
     }
-    this.startTimeout();
+    this.startLoad();
   }
 
   aboutToDisappear(): void {
+    this.settled = true;
+    this.loadId++;
     this.clearTimers();
   }
 
@@ -101,11 +106,7 @@ export struct LevelProgressPage {
           .onControllerAttached(() => {
             WebSessionManager.applyUserAgent(this.controller, 'LevelProgress');
           })
-          .onPageBegin((event: OnPageBeginEvent) => {
-            Log.i(`${LOG_TAG} pageBegin url=${event.url}`);
-          })
-          .onPageEnd((event: OnPageEndEvent) => {
-            Log.i(`${LOG_TAG} pageEnd url=${event.url}`);
+          .onPageEnd(() => {
             this.onConnectPageEnd();
           })
           .onErrorReceive((event: OnErrorReceiveEvent) => {
@@ -113,11 +114,11 @@ export struct LevelProgressPage {
             // / ERR_TIMED_OUT 等):DNS 没解析、TLS 被 RST(需 ECH)或纯超时。DoH 偶发抽风时
             // 重连一次多能成,故主框架错误自动重载兜底,超上限才快速进错误态(不必干等 20s)。
             const isMainFrame: boolean = event.request.isMainFrame();
-            Log.i(`${LOG_TAG} errorReceive isMainFrame=${isMainFrame} url=${event.request.getRequestUrl()} code=${event.error.getErrorCode()} info=${event.error.getErrorInfo()}`);
+            Log.i(`${LOG_TAG} errorReceive isMainFrame=${isMainFrame} code=${event.error.getErrorCode()}`);
             this.onMainFrameError(isMainFrame);
           })
           .onHttpErrorReceive((event: OnHttpErrorReceiveEvent) => {
-            Log.i(`${LOG_TAG} httpError url=${event.request.getRequestUrl()} status=${event.response.getResponseCode()}`);
+            Log.i(`${LOG_TAG} httpError status=${event.response.getResponseCode()}`);
           })
           .width('100%')
           .height('100%')
@@ -541,7 +542,7 @@ export struct LevelProgressPage {
       LoadingProgress()
         .width(32)
         .height(32)
-        .color($r('app.color.ld_accent'))
+        .color(this.accent.color)
       Text('正在加载等级数据')
         .fontSize(14)
         .fontColor($r('app.color.text_secondary'))
@@ -575,7 +576,7 @@ export struct LevelProgressPage {
           Button('重试')
             .fontSize(15)
             .fontColor(Color.White)
-            .backgroundColor($r('app.color.ld_accent'))
+            .backgroundColor(this.accent.fill)
             .height(42)
             .padding({ left: 28, right: 28 })
             .borderRadius(21)
@@ -584,7 +585,7 @@ export struct LevelProgressPage {
             })
           Button('浏览器打开')
             .fontSize(15)
-            .fontColor($r('app.color.ld_accent'))
+            .fontColor(this.accent.color)
             .backgroundColor($r('app.color.surface_card'))
             .height(42)
             .padding({ left: 20, right: 20 })
@@ -610,61 +611,42 @@ export struct LevelProgressPage {
     // 服务端渲染,onPageEnd 时数值多已在 DOM;SSO/挑战跳转会各自再触发 onPageEnd。
     // 立即尝试一次,再补两次延迟兜底(应对偶发晚到)。
     this.attemptExtract();
-    this.timers.push(setTimeout(() => {
-      this.attemptExtract();
-    }, 600));
-    this.timers.push(setTimeout(() => {
-      this.attemptExtract();
-    }, 1500));
+    this.schedule(600, () => this.attemptExtract());
+    this.schedule(1500, () => this.attemptExtract());
   }
 
-  private attemptExtract(): void {
+  private schedule(delay: number, action: () => void): void {
+    const loadId: number = this.loadId;
+    this.timers.push(setTimeout(() => {
+      if (!this.settled && loadId === this.loadId) {
+        action();
+      }
+    }, delay));
+  }
+
+  private async attemptExtract(): Promise<void> {
     if (this.settled) {
       return;
     }
-    this.controller.runJavaScript(CONNECT_EXTRACT_SCRIPT)
-      .then((raw: string) => {
-        if (this.settled) {
-          return;
-        }
-        const parsed: ConnectLevelData | null = ConnectLevelParser.parse(raw);
-        if (parsed) {
-          this.settled = true;
-          this.data = parsed;
-          this.phase = LoadPhase.READY;
-          this.clearTimers();
-          Log.i(`${LOG_TAG} parsed rings=${parsed.rings.length} bars=${parsed.bars.length}`);
-        } else {
-          // 未解析出卡片:抓当前文档快照(在哪个页面/有没有卡片/正文多大),判定是 SSO/CF/空白/被拦。
-          Log.i(`${LOG_TAG} extract not ready rawLen=${raw ? raw.length : 0}`);
-          this.logDiag('afterExtract');
-        }
-      })
-      .catch((error: Object) => {
-        Log.i(`${LOG_TAG} runJavaScript failed: ${JSON.stringify(error)}`);
-      });
-  }
-
-  // 文档快照诊断:href/title/是否有升级要求卡/正文长度/是否像 CF 挑战页。定位隐藏 Web 卡在哪一步。
-  private logDiag(tag: string): void {
-    const script: string = `(function(){try{
-      var b=document.body?document.body.innerText:'';
-      return JSON.stringify({
-        href: location.href,
-        title: document.title||'',
-        hasCard: !!document.querySelector('.tl3-rings'),
-        bodyLen: b.length,
-        cf: /just a moment|checking your browser|cloudflare|attention required/i.test(b),
-        head: b.slice(0,120)
-      });
-    }catch(e){return '';}})();`;
-    this.controller.runJavaScript(script)
-      .then((raw: string) => {
-        Log.i(`${LOG_TAG} diag(${tag}) ${raw}`);
-      })
-      .catch(() => {
-        Log.i(`${LOG_TAG} diag(${tag}) runJavaScript failed`);
-      });
+    const loadId: number = this.loadId;
+    try {
+      const raw: string = await this.controller.runJavaScript(CONNECT_EXTRACT_SCRIPT);
+      if (this.settled || loadId !== this.loadId) {
+        return;
+      }
+      const parsed: ConnectLevelData | null = ConnectLevelParser.parse(raw);
+      if (parsed) {
+        this.settled = true;
+        this.data = parsed;
+        this.phase = LoadPhase.READY;
+        this.clearTimers();
+        Log.i(`${LOG_TAG} parsed rings=${parsed.rings.length} bars=${parsed.bars.length}`);
+      } else {
+        Log.i(`${LOG_TAG} extract not ready`);
+      }
+    } catch (error) {
+      Log.i(`${LOG_TAG} extract failed`);
+    }
   }
 
   // 主框架加载失败:自动重载兜底。上限内延迟重载(给 DoH/网络一个恢复窗口);超上限则立即进
@@ -674,45 +656,43 @@ export struct LevelProgressPage {
       return;
     }
     if (this.reloadCount >= 2) {
-      if (!this.settled) {
-        this.phase = LoadPhase.ERROR;
-        this.clearTimers();
-        Log.i(`${LOG_TAG} main frame error, auto-reload exhausted`);
-      }
+      this.failLoad();
+      Log.i(`${LOG_TAG} main frame error, auto-reload exhausted`);
       return;
     }
     this.reloadCount++;
     const attempt: number = this.reloadCount;
-    this.timers.push(setTimeout(() => {
-      if (this.settled) {
-        return;
-      }
+    this.schedule(1200, () => {
       Log.i(`${LOG_TAG} auto-reload attempt=${attempt}`);
       try {
         this.controller.loadUrl(LinuxDoConstants.CONNECT_URL);
       } catch (error) {
         Log.i(`${LOG_TAG} auto-reload loadUrl failed: ${JSON.stringify(error)}`);
       }
-    }, 1200));
+    });
   }
 
-  private startTimeout(): void {
-    this.timers.push(setTimeout(() => {
-      if (!this.settled) {
-        this.phase = LoadPhase.ERROR;
-        Log.i(`${LOG_TAG} ready timeout`);
-        this.logDiag('timeout');
-      }
-    }, READY_TIMEOUT_MS));
+  private failLoad(): void {
+    this.settled = true;
+    this.phase = LoadPhase.ERROR;
+    this.clearTimers();
   }
 
-  private retry(): void {
+  private startLoad(): void {
+    this.loadId++;
+    this.clearTimers();
     this.settled = false;
     this.data = undefined;
     this.phase = LoadPhase.LOADING;
     this.reloadCount = 0;
-    this.clearTimers();
-    this.startTimeout();
+    this.schedule(READY_TIMEOUT_MS, () => {
+      this.failLoad();
+      Log.i(`${LOG_TAG} ready timeout`);
+    });
+  }
+
+  private retry(): void {
+    this.startLoad();
     try {
       this.controller.loadUrl(LinuxDoConstants.CONNECT_URL);
     } catch (error) {

@@ -1,3 +1,4 @@
+import { DEFAULT_ACCENT, THEME_ACCENT_KEY, ThemeAccent } from '../../common/theme/ThemeAccent';
 import { NotificationItem } from '../../models/Notification';
 import { User } from '../../models/User';
 import { RelativeTime } from '../../common/utils/RelativeTime';
@@ -17,6 +18,7 @@ const BADGE_FG_READ: string = '#222222';
 // 右侧动作文案(发起人加粗)+ 帖子标题两行、相对时间;未读整行淡蓝底 + 蓝点。
 @Component
 export struct NotificationListItem {
+  @StorageProp(THEME_ACCENT_KEY) private accent: ThemeAccent = DEFAULT_ACCENT;
   item: NotificationItem = {
     id: 0, type: 0, read: true, createdAt: '', actorName: '', actorUsername: '',
     actionText: '', title: '', iconId: 'bell', iconColor: '#9CA3AF'
@@ -66,7 +68,7 @@ export struct NotificationListItem {
           .fontSize(12)
           .fontColor($r('app.color.text_secondary'))
         if (!this.item.read) {
-          Circle({ width: 9, height: 9 }).fill($r('app.color.brand'))
+          Circle({ width: 9, height: 9 }).fill(this.accent.color)
         }
       }
       .alignItems(HorizontalAlign.End)
@@ -78,8 +80,8 @@ export struct NotificationListItem {
     .padding({ left: this.cardMode ? 12 : 16, right: this.cardMode ? 12 : 16, top: this.cardMode ? 9 : 13, bottom: this.cardMode ? 9 : 13 })
     // 卡片模式:已读=白卡底;未读=淡蓝卡底(未读高亮不能被吃掉)。平面模式沿用原逻辑。
     .backgroundColor(this.cardMode
-      ? (this.item.read ? $r('app.color.card_bg') : $r('app.color.info_soft_bg'))
-      : (this.item.read ? $r('app.color.page_bg') : $r('app.color.info_soft_bg')))
+      ? (this.item.read ? $r('app.color.card_bg') : this.accent.surface)
+      : (this.item.read ? $r('app.color.page_bg') : this.accent.surface))
     .borderRadius(this.cardMode ? CARD_RADIUS : 0)
     // 卡缝取中间档:上下各 3vp(两卡拼出 6vp 整缝),比首页帖卡缝松一些、比原 6/12 紧凑。
     .margin({ top: this.cardMode ? 3 : 0, bottom: this.cardMode ? 3 : 0 })

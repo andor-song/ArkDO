@@ -168,7 +168,7 @@ export function friendlyFailure<T>(response: NetworkResult<T>, copy: FailureCopy
     case FailureCause.USER_REASON:
       return reason.length > 0 ? reason : `${subject}${action}失败，请稍后重试`;
     case FailureCause.NO_ACTIVE_SITE:
-      return '还没有选择论坛，请先添加论坛';
+      return 'Linux.DO 尚未就绪，请稍后重试';
     case FailureCause.HOST_NOT_READY:
       // 请求环境（那台常驻隐藏 WebView）还在初始化。对用户它是「正在准备」，不是「坏了」。
       return '正在准备请求环境，请稍后重试';

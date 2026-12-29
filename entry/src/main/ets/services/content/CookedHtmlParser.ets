@@ -15,6 +15,13 @@ import { cssVar, decodeHtmlEntities, extractCodeLanguage, extractElementInner, f
 // 宽或高超过它的独立 <img>(或动图)视为整幅内容图,提升为 IMAGE 块,不再压成 18px 行内图。
 const INLINE_IMAGE_MAX: number = 48;
 
+// 帖子中已确认的第三方分享页地址；不把 iframe 的任意 URL 或领取接口提升成红包卡片。
+const COMMUNITY_ENVELOPE_SHARE: RegExp = /^https:\/\/hb\.unsnow\.org\/hb\/[a-z0-9_-]{32}$/i;
+
+
+// 积分乐园还有一种独立分享图：地址是两段不透明路径，仅配合带红包说明的 picture 识别。
+// 原样交给内置网页，不解码路径、不加载预览、不把 iframe 或通用接口当成分享链接。
+const LAFI_ENVELOPE_PICTURE: RegExp = /^https:\/\/hb\.lafi\.sh\/[a-z0-9._~%+=-]{8,32}\/[a-z0-9._~%+=-]{64,512}$/i;
 
 // callout 类型别名 → 归一类型(与 discourse-quote-callouts settings.yml 的 alias 一致)。
 const CALLOUT_ALIASES: Map<string, string> = ((): Map<string, string> => {
@@ -170,6 +177,28 @@ export class CookedHtmlParser {
         continue;
       }
 
+      // 裸露在块之间的剧透 span 也必须完整交给行内解析，不能把内部图片单独提升。
+      if (tagName === 'span' && CookedHtmlParser.isSpoilerTag(openTag)) {
+        const spanEnd: number = CookedHtmlParser.elementEnd(html, tagEnd, tagName);
+        pendingInlineHtml = `${pendingInlineHtml}${html.substring(nextTagStart, spanEnd)}`;
+        index = spanEnd;
+        continue;
+      }
+
+      // 无段落包裹时必须在 img 被单独切出之前处理整张分享图；有些图片只提供 source.srcset。
+      if (tagName === 'a' && /^\s*<picture[\s>]/i.test(html.slice(tagEnd + 1, tagEnd + 65))) {
+        const end: number = findClosingTag(html, tagEnd + 1, 'a');
+        if (end >= 0) {
+          const picture: RichBlock | undefined = CookedHtmlParser.communityEnvelopePicture(html.slice(nextTagStart, end + 4));
+          if (picture) {
+            flushPendingInline();
+            blocks.push(picture);
+            index = end + 4;
+            continue;
+          }
+        }
+      }
+
       if (!isBlockTag(tagName)) {
         pendingInlineHtml = `${pendingInlineHtml}${openTag}`;
         index = tagEnd + 1;
@@ -207,6 +236,24 @@ export class CookedHtmlParser {
       }
 
       const innerHtml: string = html.substring(tagEnd + 1, closeStart);
+      // Discourse 会用站内 iframe + 紧邻的独立链接图提供红包预览和降级入口。合为一张卡，
+      // 仅打开降级分享地址，既不加载 iframe，也不把预览图误作可放大的正文图片。
+      if (tagName === 'iframe' && innerHtml.trim().length === 0 &&
+        /^(?:https:\/\/linux\.do)?\/(?![/\\])[^\\\s]*$/i.test(extractAttr(openTag, 'src'))) {
+        const next: number = closeEnd + 1 + html.substring(closeEnd + 1).search(/\S|$/);
+        const pEnd: number = findOpenTag(html, 'p', next) === next ? findTagEnd(html, next) : -1;
+        const pClose: number = pEnd >= 0 ? findClosingTag(html, pEnd + 1, 'p') : -1;
+        const pCloseEnd: number = pClose >= 0 ? findTagEnd(html, pClose) : -1;
+        if (pCloseEnd >= 0 && !CookedHtmlParser.isSpoilerTag(html.substring(next, pEnd + 1))) {
+          const envelope: RichBlock | undefined = CookedHtmlParser.communityEnvelopePicture(
+            html.substring(pEnd + 1, pClose));
+          if (envelope) {
+            blocks.push(envelope);
+            index = pCloseEnd + 1;
+            continue;
+          }
+        }
+      }
       blocks.push(...CookedHtmlParser.blockFromElement(tagName, openTag, innerHtml));
       index = closeEnd + 1;
     }
@@ -217,6 +264,11 @@ export class CookedHtmlParser {
 
   private static blockFromElement(tagName: string, openTag: string, innerHtml: string): RichBlock[] {
     if (tagName === 'p') {
+      const envelope: RichBlock | undefined = CookedHtmlParser.isSpoilerTag(openTag)
+        ? undefined : CookedHtmlParser.communityEnvelopePicture(innerHtml);
+      if (envelope) {
+        return [envelope];
+      }
       // 只有 emoji 的段落也必须走 ImageSpan；否则会被下面的“单图段落”快路径提升为大图块。
       if (CookedHtmlParser.isEmojiOnlyParagraph(innerHtml)) {
         return CookedHtmlParser.paragraphBlocks(innerHtml);
@@ -307,8 +359,7 @@ export class CookedHtmlParser {
 
     // discourse-spoiler-alert 块级剧透:<div class="spoiler">(web 端揭示后变 spoiled)。
     // 内部照常递归解析,遮蔽交给渲染层,避免旧「待实现」占位把明文泄出来。
-    if (hasClassContaining(openTag, 'spoiler') ||
-      hasClassContaining(openTag, 'spoiled')) {
+    if (CookedHtmlParser.isSpoilerTag(openTag)) {
       const spoilerBlocks: RichBlock[] = CookedHtmlParser.parseBlocks(innerHtml);
       return [{
         type: RichBlockType.SPOILER,
@@ -323,6 +374,13 @@ export class CookedHtmlParser {
       }
     }
 
+    if (tagName === 'iframe') {
+      const envelope: RichBlock | undefined = CookedHtmlParser.communityEnvelopeFromFrame(openTag, innerHtml);
+      if (envelope) {
+        return [envelope];
+      }
+    }
+
     // discourse-math 块级公式:<div class="math">裸 LaTeX</div>。API 只给源码,排版交渲染层的
     // 离屏引擎;这里只抽出 LaTeX 存进 MATH 块的 text。须在 detectUnsupportedKind 之前拦截。
     if (hasClass(openTag, 'math')) {
@@ -330,12 +388,17 @@ export class CookedHtmlParser {
       return latex.length > 0 ? [{ type: RichBlockType.MATH, text: latex }] : [];
     }
 
-    // Markdown 表格:<table> 直挂或裹在 <div class="md-table"> 里都在此拦截,抽成结构化块。
-    // 须在 detectUnsupportedKind 之前(否则会落回「待实现:表格」占位)。解析失败(无有效行)返回
-    // undefined,自然退回下方占位兜底。
-    const tableBlock: RichBlock | undefined = CookedHtmlParser.tableBlockFrom(tagName, innerHtml);
-    if (tableBlock) {
-      return [tableBlock];
+    // 普通容器按子块顺序解析。不能直接抽出后代中的第一张表，否则会吞掉兄弟节点，甚至绕过剧透层。
+    // 纯图片容器仍走下方的灯箱解析，保留原图链接、忽略 meta 文字。
+    if ((tagName === 'div' || tagName === 'figure') &&
+      /<(?:p|h[1-6]|blockquote|aside|pre|ul|ol|hr|figure|table|details|audio|video|iframe)\b/i.test(innerHtml)) {
+      return CookedHtmlParser.parseBlocks(innerHtml);
+    }
+    if (tagName === 'table') {
+      const rows: RichTableRow[] = CookedHtmlParser.tableRowsFromHtml(innerHtml);
+      if (rows.length > 0) {
+        return [{ type: RichBlockType.TABLE, tableRows: rows }];
+      }
     }
 
     const unsupportedKind: string = CookedHtmlParser.detectUnsupportedKind(tagName, openTag, innerHtml);
@@ -344,12 +407,14 @@ export class CookedHtmlParser {
     }
 
     if (tagName === 'figure' || tagName === 'div') {
+      const envelope: RichBlock | undefined = CookedHtmlParser.communityEnvelopePicture(innerHtml);
+      if (envelope) return [envelope];
       const imageBlocks: RichBlock[] = CookedHtmlParser.imageContainerBlocks(innerHtml);
       if (imageBlocks.length > 0) {
         return imageBlocks;
       }
       const text: string = htmlToPlainText(innerHtml);
-      if (text.length > 0) {
+      if (text.length > 0 || /<img\b/i.test(innerHtml)) {
         return CookedHtmlParser.mixedBlocks(innerHtml);
       }
     }
@@ -628,7 +693,7 @@ export class CookedHtmlParser {
 
     return {
       type: RichBlockType.CODE,
-      text: decodeHtmlEntities(stripTagsKeepingLines(codeHtml)).trim(),
+      text: stripTagsKeepingLines(codeHtml),
       language: extractCodeLanguage(codeOpenTag)
     };
   }
@@ -671,29 +736,6 @@ export class CookedHtmlParser {
       type: RichBlockType.LIST,
       ordered,
       items
-    };
-  }
-
-  // 从 <table>(或含 <table> 的包裹元素,如 <div class="md-table">)抽出结构化表格块。
-  // 无有效行时返回 undefined,交由调用方回退到占位。
-  private static tableBlockFrom(tagName: string, innerHtml: string): RichBlock | undefined {
-    let tableInner: string = '';
-    if (tagName === 'table') {
-      tableInner = innerHtml;
-    } else if (innerHtml.toLowerCase().indexOf('<table') >= 0) {
-      tableInner = extractElementInner(innerHtml, 'table');
-    }
-    if (tableInner.length === 0) {
-      return undefined;
-    }
-
-    const rows: RichTableRow[] = CookedHtmlParser.tableRowsFromHtml(tableInner);
-    if (rows.length === 0) {
-      return undefined;
-    }
-    return {
-      type: RichBlockType.TABLE,
-      tableRows: rows
     };
   }
 
@@ -833,6 +875,49 @@ export class CookedHtmlParser {
     return block;
   }
 
+  private static communityEnvelopeFromFrame(openTag: string, innerHtml: string): RichBlock | undefined {
+    // Discourse 的嵌入代理地址不是领取页。优先使用 iframe 内的公开降级链接，不执行或改写嵌入内容。
+    const anchorStart: number = findOpenTag(innerHtml, 'a', 0);
+    const anchorEnd: number = anchorStart >= 0 ? findTagEnd(innerHtml, anchorStart) : -1;
+    const fallback: string = anchorEnd >= 0
+      ? decodeHtmlEntities(extractAttr(innerHtml.substring(anchorStart, anchorEnd + 1), 'href')).trim() : '';
+    const src: string = decodeHtmlEntities(extractAttr(openTag, 'src')).trim();
+    return CookedHtmlParser.communityEnvelopeCard(COMMUNITY_ENVELOPE_SHARE.test(fallback) ? fallback : src);
+  }
+
+  private static communityEnvelopePicture(innerHtml: string): RichBlock | undefined {
+    const body: string = innerHtml.trim();
+    if (findOpenTag(body, 'a', 0) !== 0 || !body.toLowerCase().endsWith('</a>')) {
+      return undefined;
+    }
+    const end: number = findTagEnd(body, 0);
+    if (end < 0) return undefined;
+    const anchor: string = body.substring(0, end + 1);
+    const picture: RegExpMatchArray | null = body.substring(end + 1, body.length - 4).trim()
+      .match(/^(<picture\b[^>]*>)\s*(?:<source\b[^>]*>\s*)*(<img\b[^>]*>)\s*<\/picture>$/i);
+    if (!picture || CookedHtmlParser.isSpoilerTag(anchor) || CookedHtmlParser.isSpoilerTag(picture[1]) ||
+      CookedHtmlParser.isSpoilerTag(picture[2])) {
+      return undefined;
+    }
+    const href: string = decodeHtmlEntities(extractAttr(anchor, 'href')).trim();
+    const alt: string = decodeHtmlEntities(extractAttr(picture[2], 'alt'));
+    return CookedHtmlParser.communityEnvelopeCard(href, alt.includes('红包'));
+  }
+
+  private static communityEnvelopeCard(href: string, labelledPicture: boolean = false): RichBlock | undefined {
+    const lafi: boolean = labelledPicture && LAFI_ENVELOPE_PICTURE.test(href);
+    if (!lafi && !COMMUNITY_ENVELOPE_SHARE.test(href)) {
+      return undefined;
+    }
+    return {
+      type: RichBlockType.ONEBOX,
+      href,
+      domain: lafi ? 'hb.lafi.sh' : 'hb.unsnow.org',
+      title: '积分红包 · 打开红包',
+      description: '第三方红包，打开网页查看状态并手动拆开。'
+    };
+  }
+
   private static extractSummary(innerHtml: string): SummaryInfo {
     const openMatch: RegExpMatchArray | null = innerHtml.match(/<summary\b[^>]*>/i);
     if (!openMatch) {
@@ -934,11 +1019,25 @@ export class CookedHtmlParser {
     return residual.length === 0;
   }
 
+  private static isSpoilerTag(tag: string): boolean {
+    return hasClassContaining(tag, 'spoiler') || hasClassContaining(tag, 'spoiled');
+  }
+
+  private static elementEnd(html: string, openEnd: number, name: string): number {
+    const close: number = findClosingTag(html, openEnd + 1, name);
+    const end: number = close >= 0 ? findTagEnd(html, close) : -1;
+    return end >= 0 ? end + 1 : html.length;
+  }
+
   private static imageContainerBlocks(innerHtml: string): RichBlock[] {
     // Discourse 上传图片会包成 <div class="lightbox-wrapper"><a class="lightbox" href="原图">
     // <img src="优化图"><div class="meta">文件名/尺寸/大小</div></a></div>。
     // 去掉 meta 元信息与图标后若无实质文字，则视为纯图片容器，逐张渲染为图片块，
     // 忽略文件名与尺寸文字（否则会退化成一个 18px 小图标 + 蓝色链接）。
+    // 含剧透标记的容器交给混排处理，不能用纯图快路径越过遮盖。
+    if (/spoiler|spoiled/i.test(innerHtml)) {
+      return [];
+    }
     const withoutMeta: string = innerHtml
       .replace(/<div\b[^>]*class\s*=\s*["'][^"']*meta[^"']*["'][^>]*>[\s\S]*?<\/div>/gi, '')
       .replace(/<svg\b[^>]*>[\s\S]*?<\/svg>/gi, '');
@@ -996,9 +1095,7 @@ export class CookedHtmlParser {
         result.push(...CookedHtmlParser.paragraphBlocks(rest));
         break;
       }
-      if (htmlToPlainText(unit.before).length > 0) {
-        result.push(...CookedHtmlParser.paragraphBlocks(unit.before));
-      }
+      result.push(...CookedHtmlParser.paragraphBlocks(unit.before));
       result.push(...CookedHtmlParser.collectImageBlocks(unit.html));
       rest = unit.after;
     }
@@ -1022,6 +1119,10 @@ export class CookedHtmlParser {
       }
       const tag: string = html.substring(tagStart, tagEnd + 1);
       const name: string = getTagName(tag);
+      if ((name === 'span' || name === 'div') && !isClosingTag(tag) && CookedHtmlParser.isSpoilerTag(tag)) {
+        cursor = CookedHtmlParser.elementEnd(html, tagEnd, name);
+        continue;
+      }
       if ((name === 'div' || name === 'a') && !isClosingTag(tag) &&
         hasClassContaining(tag, 'lightbox')) {
         const closeStart: number = findClosingTag(html, tagEnd + 1, name);

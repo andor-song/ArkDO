@@ -1,8 +1,9 @@
+import { GuestLoginCard } from '../components/GuestLoginCard';
 import { HdsNavigation, HdsNavigationTitleMode } from '@kit.UIDesignKit';
 import { APP_IS_WIDE_STORAGE_KEY } from '../../common/utils/BreakpointManager';
 import { SYS_TOP_INSET_KEY, SYS_BOTTOM_INSET_KEY } from '../../common/utils/ImmersiveWindow';
 import { MESSAGE_CENTER_HOST_TICK } from '../../common/constants/StorageKeys';
-import { BOTTOM_TAB_BAR_HEIGHT } from '../../common/theme/Metrics';
+import { BOTTOM_TAB_BAR_HEIGHT, PAGE_MARGIN } from '../../common/theme/Metrics';
 import { immersiveTitleBarContentTopSpacer } from '../../common/ui/ImmersiveTitleBarLayout';
 import {
   ImmersiveLightArea, requiresHdsComponentSafeArea, requiresHdsLayoutSafeAreaAvoidance
@@ -10,6 +11,7 @@ import {
 import { buildImmersiveTitleBarStyle } from '../../common/ui/ImmersiveTitleBarStyle';
 import { User } from '../../models/User';
 import { JsonNetworkClient } from '../../services/network/NetworkTypes';
+import { NotificationEventBus, NotificationSnapshot } from '../../services/notification/NotificationEventBus';
 import { LoginGate } from '../../services/session/LoginGate';
 import { ChoiceChip } from '../components/ChoiceChip';
 import { LoadStateView } from '../components/LoadStateView';
@@ -46,7 +48,7 @@ export struct MessageCenterPage {
   @Prop sessionCheckFailed: boolean = false;
   @Prop isArkWebReady: boolean = false;
   @Prop hostReadyEpoch: number = 0;
-  initialSection: MessageCenterSection = MessageCenterSection.REMINDERS;
+  showBackButton: boolean = true;
   readHostState?: () => MessageCenterHostState = undefined;
   onBack: () => void = () => {};
   onOpenTopic: (id: number, slug: string | undefined, title: string, postNumber?: number) => void = () => {};
@@ -62,11 +64,26 @@ export struct MessageCenterPage {
   @StorageProp(MESSAGE_CENTER_HOST_TICK) @Watch('syncHostState') private hostTick: number = 0;
   @State private activeSection: MessageCenterSection = MessageCenterSection.REMINDERS;
   @State private refreshVersion: number = 0;
+  @State private markAllVersion: number = 0;
+  @State private unreadReminders: number = 0;
+  private unsubscribeUnread?: () => void = undefined;
 
   aboutToAppear(): void {
-    this.activeSection = this.initialSection;
     // @Watch 不对初值触发,首次挂载也须读一次权威状态。
     this.syncHostState();
+    this.unreadReminders = NotificationEventBus.current().unread;
+    if (!this.unsubscribeUnread) {
+      this.unsubscribeUnread = NotificationEventBus.subscribe((snapshot: NotificationSnapshot) => {
+        this.unreadReminders = snapshot.unread;
+      });
+    }
+  }
+
+  aboutToDisappear(): void {
+    if (this.unsubscribeUnread) {
+      this.unsubscribeUnread();
+      this.unsubscribeUnread = undefined;
+    }
   }
 
   private syncHostState(): void {
@@ -103,7 +120,7 @@ export struct MessageCenterPage {
           if (!this.isArkWebReady || this.isCheckingSession || !this.hasCheckedSession) {
             LoadStateView({ isLoading: true, loadingText: '正在确认会话…' })
           } else if (this.sessionCheckFailed) {
-            LoadStateView({ message: '暂时无法确认账号,请重试', showRetry: true,
+            LoadStateView({ message: '暂时无法确认账号，请重试', showRetry: true,
               onRetry: () => { this.onRetrySession(); } })
           } else if (!this.isLoggedIn) {
             this.LoginGuide()
@@ -151,7 +168,7 @@ export struct MessageCenterPage {
     .padding(4)
     .borderRadius(16)
     .backgroundColor($r('app.color.surface_card'))
-    .margin({ left: 12, right: 12, bottom: 8 })
+    .margin({ left: PAGE_MARGIN, right: PAGE_MARGIN, bottom: 8 })
   }
 
   @Builder
@@ -160,6 +177,7 @@ export struct MessageCenterPage {
       NotificationPage({
         embedded: true, bridge: this.bridge, isArkWebReady: this.isArkWebReady, username: this.username,
         refreshVersion: this.refreshVersion,
+        markAllVersion: this.markAllVersion,
         onOpenTopic: (id: number, slug: string | undefined, title: string, postNumber?: number) => {
           this.onOpenTopic(id, slug, title, postNumber);
         },
@@ -195,8 +213,13 @@ export struct MessageCenterPage {
       style: buildImmersiveTitleBarStyle(),
       content: {
         title: { mainTitle: '消息' },
-        backIcon: { icon: $r('sys.symbol.chevron_left'), label: '返回', action: () => { this.onBack(); } },
-        menu: this.canRead() && this.activeSection === MessageCenterSection.PRIVATE ? {
+        backIcon: this.showBackButton ? { icon: $r('sys.symbol.chevron_left'), label: '返回', action: () => { this.onBack(); } } : undefined,
+        menu: this.canRead() && this.activeSection === MessageCenterSection.REMINDERS && this.unreadReminders > 0 ? {
+          value: [{ content: { icon: $r('sys.symbol.checkmark'), label: '全部已读', isEnabled: true,
+            action: () => { this.markAllVersion++; } } },
+            { content: { icon: $r('sys.symbol.arrow_clockwise'), label: '刷新消息', isEnabled: true,
+              action: () => { this.refreshVersion++; } } }]
+        } : this.canRead() && this.activeSection === MessageCenterSection.PRIVATE ? {
           value: [{ content: { icon: $r('sys.symbol.plus'), label: '新建私信', isEnabled: true,
             action: () => { this.onComposePrivateMessage(); } } },
             { content: { icon: $r('sys.symbol.arrow_clockwise'), label: '刷新消息', isEnabled: true,
@@ -214,6 +237,7 @@ export struct MessageCenterPage {
     })
     .titleMode(HdsNavigationTitleMode.MINI)
     .mode(NavigationMode.Stack)
+    .hideBackButton(!this.showBackButton)
     .ignoreLayoutSafeArea([LayoutSafeAreaType.SYSTEM], [LayoutSafeAreaEdge.TOP, LayoutSafeAreaEdge.BOTTOM])
     .width('100%')
     .height('100%')
@@ -223,27 +247,21 @@ export struct MessageCenterPage {
 
   @Builder
   private LoginGuide() {
-    Column({ space: 12 }) {
-      SymbolGlyph($r('sys.symbol.message'))
-        .fontSize(36)
-        .fontColor([$r('app.color.text_faint')])
-      Text('登录后查看消息')
-        .fontSize(19)
-        .fontWeight(FontWeight.Medium)
-        .fontColor($r('app.color.text_primary'))
-      Text('回复与提及、私信、聊天和你关注的佬友都在这里')
-        .fontSize(13)
-        .fontColor($r('app.color.text_secondary'))
-        .textAlign(TextAlign.Center)
-      Button('立即登录')
-        .fontColor(Color.White)
-        .backgroundColor($r('app.color.ld_accent'))
-        .margin({ top: 8 })
-        .onClick(() => { LoginGate.requestLogin(); })
+    Scroll() {
+      Column() {
+        GuestLoginCard({
+          icon: $r('sys.symbol.message'),
+          title: '登录后查看消息',
+          subtitle: '查看回复、提及和私信，参与聊天，了解你关注的佬友动态。',
+          onLogin: () => { LoginGate.requestLogin(); }
+        })
+      }
+      .width('100%')
+      .padding({ left: PAGE_MARGIN, right: PAGE_MARGIN, bottom: PAGE_MARGIN })
     }
     .width('100%')
     .height('100%')
-    .padding(24)
-    .justifyContent(FlexAlign.Center)
+    .align(Alignment.Top)
+    .scrollBar(BarState.Off)
   }
 }

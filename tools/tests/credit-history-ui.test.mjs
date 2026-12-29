@@ -11,7 +11,8 @@ function fixture(names) {
   const Page=f.run(`class Page {${names.map(n=>lower(method(source,n))).join('\n')}}; Page`);
   // These are isolated method tests on an explicitly visible destination. Full
   // mount/StorageProp/navigation behavior is exercised by credit-page-lifecycle-runtime.
-  const page=new Page();page.lifecycle=f.run('new CreditReadLifecycle()');
+  f.load('common/theme/ThemeAccent');
+  const page=Object.assign(new Page(), { accent: f.run('DEFAULT_ACCENT') });page.lifecycle=f.run('new CreditReadLifecycle()');
   page.lifecycle.start(()=>{},()=>{});page.lifecycle.setShown(true);page.hostReady=true;
   return {...f,page};
 }
@@ -19,7 +20,8 @@ test('Credit balance content provides an explicit red-envelope center entry',()=
  const f=uiFixture({immersiveTitleBarContentTopSpacer:()=>56,PAGE_MARGIN:16,CARD_RADIUS:16,CARD_GAP:12});
  const source=readEts('views/pages/LdcCreditPage'),phases=source.match(/enum LdcPhase \{[\s\S]*?\n\}/)[0];
  const Page=f.run(`${phases}\nclass Page {${lower(method(source,'ScrollableContent'))}${lower(method(source,'HistoryEntry'))}}; Page`);
- let clicks=0;const page=Object.assign(new Page(),{phase:f.run('LdcPhase.READY'),info:{},BalanceCard(){},RefreshNotice(){},DailyCard(){},PoweredByFooter(){},onOpenHistory(){clicks++;}});
+ f.load('common/theme/ThemeAccent');
+ let clicks=0;const page=Object.assign(new Page(),{accent:f.run('DEFAULT_ACCENT'),phase:f.run('LdcPhase.READY'),info:{},BalanceCard(){},RefreshNotice(){},DailyCard(){},PoweredByFooter(){},onOpenHistory(){clicks++;}});
  page.ScrollableContent();const button=f.nodes.find(n=>n.name==='Button'&&n.args[0]==='红包中心');assert.ok(button);button.props.onClick();assert.equal(clicks,1);
 });
 test('root routes the center and only valid envelope IDs open details',()=>{

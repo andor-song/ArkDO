@@ -1,3 +1,4 @@
+import { LengthMetrics } from '@ohos.arkui.node';
 import { TopicCategory, TopicTag } from '../../models/Topic';
 import { TopicCategoryBadge } from './TopicCategoryBadge';
 import { TopicTagBadge } from './TopicTagBadge';
@@ -58,6 +59,7 @@ export struct TopicMetadataBadges {
       })
     }
     .scrollable(ScrollDirection.Horizontal)
+    .fadingEdge(this.contentWidth - this.viewportWidth > OVERFLOW_EPSILON, { fadingEdgeLength: LengthMetrics.vp(14) })
     .scrollBar(BarState.Off)
     .width('100%')
     .height(20)

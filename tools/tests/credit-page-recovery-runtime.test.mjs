@@ -29,6 +29,44 @@ test('Credit OAuth verification challenge does not become login success or logou
   assert.match(f.page.errorMessage, /验证/);
 });
 
+test('opening Credit before authorization keeps the login page interactive through a 401 and verifies the return', async () => {
+  let result = creditFailure(401);
+  const f = creditPageFixture('LdcCreditPage', { cookie: false, userInfo: () => result });
+  f.page.startLogin = true;
+  f.mount(); f.ready(); await flushCredit();
+  assert.equal(f.page.phase, f.phase.LOGGING_IN);
+  assert.equal(f.Session.getVerifiedUsername(), '');
+  assert.equal(f.saves(), 0);
+  assert.equal(f.timers.size, 1);
+  f.nodes.length = 0; f.page.build();
+  const host = f.nodes.find(n => n.name === 'LdcCreditWebHost').args[0];
+  assert.equal(host.interactive, true);
+  host.onPageStarted();
+  result = creditOk(creditUser('bob'));
+  host.onReady(); await flushCredit();
+  assert.equal(f.page.phase, f.phase.READY);
+  assert.equal(f.Session.getVerifiedUsername(), 'bob');
+  assert.equal(f.saves(), 1);
+  assert.equal(f.timers.size, 0);
+});
+
+test('a stale Credit identity is cleared while login remains cancellable on repeated unauthorized checks', async () => {
+  const f = creditPageFixture('LdcCreditPage', { userInfo: () => creditFailure(401) });
+  f.Session.setCachedInfo(creditUser());
+  f.mount(); f.page.beginLogin(); f.ready(); await flushCredit();
+  assert.equal(f.Session.getVerifiedUsername(), '');
+  assert.equal(f.page.info, undefined);
+  assert.equal(f.page.phase, f.phase.LOGGING_IN);
+  const version = f.Session.getVersion();
+  [...f.timers.values()][0].fn(); await flushCredit();
+  assert.equal(f.reads(), 2);
+  assert.equal(f.Session.getVersion(), version);
+  f.page.cancelLogin();
+  assert.equal(f.page.phase, f.phase.ANON);
+  assert.equal(f.timers.size, 0);
+  assert.equal(f.saves(), 0);
+});
+
 test('Credit 401 without a challenge clears identity, but transport failure preserves a stale balance', async () => {
   for (const status of [401, 503]) {
     const f = creditPageFixture('LdcCreditPage', { userInfo: () => creditFailure(status) });

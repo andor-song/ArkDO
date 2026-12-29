@@ -1,3 +1,5 @@
+import { DEFAULT_ACCENT, THEME_ACCENT_KEY, ThemeAccent } from '../../common/theme/ThemeAccent';
+import { safeResourceColor } from '../../common/ui/SafeColorMetrics';
 import {
   ActionBarButton,
   ActionBarStyle,
@@ -27,7 +29,7 @@ import { collectPostImageUrls } from '../../services/content/PostImageUrls';
 import { UserCardOverlay } from '../components/UserCardOverlay';
 import { UserProfileService } from '../../services/user/UserProfileService';
 import { TopicMetadataUpdate } from '../../services/topic/TopicApiTypes';
-import { parseTagInput, sameTagNames } from '../../services/topic/TopicMetadata';
+import { parseTagInput, sameTagNames, topicReplyTotal } from '../../services/topic/TopicMetadata';
 import { TopicMetadataEventBus } from '../../services/session/TopicMetadataEventBus';
 import {
   NOTIFICATION_LEVEL_REGULAR,
@@ -39,9 +41,10 @@ import { extractTopicPostChange,
   TopicPostChange, MessageBusEvent, MessageBusEventBus } from '../../services/message/MessageBusEventBus';
 import { REALTIME_POSTS_ENABLED_STORAGE_KEY } from '../../services/realtime/RealtimePostsPrefs';
 import { TopicPresenceService } from '../../services/presence/TopicPresenceService';
-import { DraftService } from '../../services/draft/DraftService';
+import { DraftService, SaveTopicDraftInput } from '../../services/draft/DraftService';
 import { DraftEventBus } from '../../services/draft/DraftEventBus';
 import { TopicDraftOwner, TopicDraftRecovery, TopicDraftSnapshot, TopicDraftState } from '../../services/draft/TopicDraftRecovery';
+import { DraftRecoveryMetadata, DraftRecoveryOwner, DraftRecoveryStore, StoredDraftRecovery } from '../../services/draft/DraftRecoveryStore';
 import { ChallengeShortcutEventBus } from '../../services/challenge/ChallengeShortcutEventBus';
 import { ChallengeShortcutPrefs } from '../../services/challenge/ChallengeShortcutPrefs';
 import { BookmarkToggleResult, PostActions } from '../../services/topic/PostActions';
@@ -67,7 +70,7 @@ import { PendingPostCard } from '../components/PendingPostCard';
 import { TopicPostItem } from '../components/TopicPostItem';
 import { REPLYING_PRESENCE_BAR_HEIGHT, ReplyingPresenceBar } from '../components/ReplyingPresenceBar';
 import { ViewerImage } from '../components/ImageViewer';
-import { CommentInputBar, NO_MAX_CHARS, REPLY_BLUE } from '../components/CommentInputBar';
+import { CommentInputBar, NO_MAX_CHARS } from '../components/CommentInputBar';
 import { ComposerPage, COMPOSER_ANIM_MS } from './ComposerPage';
 import { COMPOSER_OVERLAY_BACK_TICK_KEY, COMPOSER_OVERLAY_VISIBLE_KEY } from '../../common/constants/StorageKeys';
 import { TopicScrubber } from '../components/TopicScrubber';
@@ -92,6 +95,7 @@ import {
   IMMERSIVE_ACTION_BAR_BLUR_DISABLED
 } from '../../common/ui/ImmersiveActionBarStyle';
 import {
+  FAB_GLASS_ENABLED_DEFAULT,
   FAB_GLASS_ENABLED_STORAGE_KEY,
   FAB_GLASS_RADIUS_DEFAULT,
   FAB_GLASS_RADIUS_STORAGE_KEY
@@ -143,16 +147,15 @@ const SUCCESS_TOAST_DELAY_MS: number = 350;
 const BOOST_MAX_CHARS: number = 16;
 // 回帖草稿自动存防抖:停止输入这么久才真发一次(与发新主题同节奏)。
 const REPLY_DRAFT_SAVE_DEBOUNCE_MS: number = 2000;
-// 末尾加载行已有 54vp；再补这段空白与底部安全区，让最后一楼操作区完全越过 52vp 悬浮回复按钮。
+// 末尾加载行已有 54vp；再补这段空白与底部安全区，让最后一楼操作区越过右下角悬浮回复按钮。
 const POST_LIST_BOTTOM_SPACER: number = 28;
 // 实时新楼(MessageBus /topic created)去抖窗口:合并 ~400ms 内连着来的多条 created,一次批量拉。
 const INCOMING_POST_DEBOUNCE_MS: number = 400;
+const INCOMING_POST_RETRY_MS: number = 1500;
 // "N 条新回复"提示条高度。必须写死而非由 padding 撑开:它要与 52vp 悬浮回复按钮垂直居中对齐,
 // 对齐算式需要确切的半高;交给内容撑高就只能用百分比锚点,而那条路已经证明会把胶囊顶出屏幕。
 const INCOMING_BANNER_HEIGHT: number = 34;
-// 提示条在"与悬浮回复按钮垂直居中"这个基准位之上再抬高多少。抬高的理由不是观感而是占位:
-// 底部那一行要留给后续的「正在回复」头像区(它会与回复按钮垂直对齐),提示条得让开、浮在其上方。
-// 实测值——基准位(抬高 0)确认过就是与按钮正中对齐,这 24 是在其上额外让出的余量。
+// 提示条在"与悬浮回复按钮垂直居中"基准位之上再抬高余量,把底部一行留给「正在回复」头像区。
 const INCOMING_BANNER_LIFT: number = 24;
 // 离开详情页后延迟这么久再去长轮询循环里删掉本帖频道。该操作要经 ArkWeb 桥 runJavaScript,
 // 压在 pop 那一帧上会掉帧;推迟到转场动画结束之后再做。与 TopicReadController 的 DETACH_DEFER_MS 同理。
@@ -181,6 +184,7 @@ interface MetaCategoryRowParams {
 
 @Component({ freezeWhenInactive: true })
 export struct TopicDetailPage {
+  @StorageProp(THEME_ACCENT_KEY) private accent: ThemeAccent = DEFAULT_ACCENT;
   // 窗口常驻全屏布局:主内容列自行避让状态栏(padding 在带背景的列上,背景填满状态栏条);
   // 评论浮层/遮罩留在根 Stack 层不加避让,天然盖满整屏。
   @StorageProp(SYS_TOP_INSET_KEY) private sysTopInset: number = 0;
@@ -188,7 +192,7 @@ export struct TopicDetailPage {
   @StorageProp(SMART_REACH_LEFT_HAND_STORAGE_KEY) @Watch('onSmartReachSideChanged')
   private smartReachLeftHanded: boolean = false;
   // 「悬浮按钮玻璃效果」开关(设置页-外观):开⇒模糊材质背板;关⇒当前透明样式。默认关。
-  @StorageProp(FAB_GLASS_ENABLED_STORAGE_KEY) private fabGlassEnabled: boolean = false;
+  @StorageProp(FAB_GLASS_ENABLED_STORAGE_KEY) private fabGlassEnabled: boolean = FAB_GLASS_ENABLED_DEFAULT;
   // 磨砂半径(设置页-外观的滑块)。与首页 FAB 共用同一个键,两处始终一致。
   @StorageProp(FAB_GLASS_RADIUS_STORAGE_KEY) private fabGlassRadius: number = FAB_GLASS_RADIUS_DEFAULT;
   @State private replyFabAlignRules: AlignRuleOption = smartReachBottomAlignRules(false);
@@ -342,6 +346,7 @@ export struct TopicDetailPage {
   private draftCloseInFlight: boolean = false;
   private draftPageActive: boolean = true;
   private draftInputRevision: number = 0;
+  private localDraftWarningShown: boolean = false;
   // 开始编辑时绑定的身份；页面退出期间站点/账号变化不会改变这份正文的归属。
   private draftOwner: TopicDraftOwner | undefined = undefined;
   // 输入框占位文字:回复话题「回复当前话题」/回复某楼「回复<昵称>」/发 boost「发一个 boost…」。
@@ -408,6 +413,10 @@ export struct TopicDetailPage {
   // created 只带 post id，无 cooked：收集待拉 id，去抖后一次 loadMorePosts 批量拉。
   private pendingCreatedPostIds: number[] = [];
   private createdFetchTimer: number = -1;
+  private createdFetchInProgress: boolean = false;
+  private createdFetchGeneration: number = 0;
+  private createdFetchRetried: boolean = false;
+  @State private createdPostRefreshNeeded: boolean = false;
   // "N 条新回复"提示条：用户不在列表底部时累计，点按跳到首条新楼；在底部则直接追加不计数。
   @State private incomingNewPostCount: number = 0;
   // 整帖刷新提示(上游 reload_topic)：没有楼号，不能走按楼号跳转的提示条，单独一位标记。
@@ -548,10 +557,8 @@ export struct TopicDetailPage {
     } else {
       this.presence.stop();
     }
-    if (this.createdFetchTimer !== -1) {
-      clearTimeout(this.createdFetchTimer);
-      this.createdFetchTimer = -1;
-    }
+    this.resetCreatedPostFetch();
+    this.createdPostRefreshNeeded = false;
 
     // 最后输入已在上面捕获并排队；这里不再让防抖回调读取已卸载页面。
     if (this.replyDraftTimer !== -1) {
@@ -792,6 +799,10 @@ export struct TopicDetailPage {
         this.prefetchEarlierPosts();
       }
     })
+    .onScrollStop(() => {
+      // 短距离滚动可能只让一楼进入标题栏背后，物理可见范围没变，onScrollIndex 不会触发。
+      this.updateScrubberFromScroll(this.currentStartListIndex, this.currentEndListIndex);
+    })
     .onReachStart(() => {
       // 兜底:飞速甩到顶时立即并入已预取楼层，并继续拉取上一页。
       this.tryFlushEarlierPosts(this.currentStartListIndex);
@@ -961,7 +972,7 @@ export struct TopicDetailPage {
     // 右缘楼层 scrubber:话题够长(最高楼 > 1)且浮层未展开时挂载,拖动直接跳楼。
     // 覆盖层自身透明、只在右缘 Slider 处拦截触摸,不影响正文滚动。
     if (this.detail && this.getHighestPostNumber() > 1 && this.listScrollable
-      && !this.showComposer) {
+      && !this.showComposer && !this.showFullComposer) {
       TopicScrubber({
         currentPostNumber: this.currentPostNumber,
         highestPostNumber: this.getHighestPostNumber(),
@@ -973,7 +984,7 @@ export struct TopicDetailPage {
 
     // 右下角悬浮回复按钮:仅在帖子已加载且浮层未展开时显示。
     // 窗口常驻全屏布局后不再有临时切换,按钮锚点全程稳定,无需再绑全屏标志防"闪回"。
-    if (this.detail && !this.showComposer) {
+    if (this.detail && !this.showComposer && !this.showFullComposer) {
       RelativeContainer() {
         // 玻璃材质与光边都做在 primaryButton 上(见 replyFabButton 的 buttonModifier),外层 ActionBar 只
         // 承载位置/阴影/交互,背景模糊始终 DISABLE,避免与按钮材质叠成双层磨砂。
@@ -1031,6 +1042,7 @@ export struct TopicDetailPage {
             .width(SCROLL_NAV_BUTTON_SIZE)
             .height(SCROLL_NAV_BUTTON_SIZE)
         }
+        .id('readingNavigation')
         // 跟随智感握姿:与回复 FAB 同边(右手贴右、左手贴左),保证整组悬浮控件同侧。
         .alignRules(smartReachBottomAlignRules(this.smartReachLeftHanded))
         .margin({
@@ -1054,7 +1066,7 @@ export struct TopicDetailPage {
         LoadingProgress()
           .width(14)
           .height(14)
-          .color($r('app.color.brand'))
+          .color(this.accent.color)
           .margin({ right: 6 })
         Text(this.isRewindowing ? (this.rewindowingToTop ? '正在回到一楼' : '正在定位楼层') : '正在加载更早的回复')
           .fontSize(12)
@@ -1075,18 +1087,18 @@ export struct TopicDetailPage {
     // position('100%') + markAnchor('50%') + offset 那一套：算式上两者中心该重合，实测胶囊却沉到
     // 屏幕外只露出顶部一条——百分比锚点作用在由内容撑开的组件上并不可靠。
     // 底距 = FAB 底距 + FAB 半高 26 − 胶囊半高（此式即与按钮垂直居中，已实测确认）再加让位余量。
-    if ((this.incomingNewPostCount > 0 || this.topicReloadPending) && !this.showComposer) {
+    if ((this.incomingNewPostCount > 0 || this.topicReloadPending || this.createdPostRefreshNeeded) && !this.showComposer) {
       Column() {
         Row() {
           Text('↓')
             .fontSize(13)
-            .fontColor($r('app.color.brand'))
+            .fontColor(this.accent.color)
             .margin({ right: 6 })
-          Text(this.topicReloadPending && this.incomingNewPostCount === 0
-            ? '帖子已更新，点击刷新'
-            : `${this.incomingNewPostCount} 条新回复`)
+          Text(this.createdPostRefreshNeeded ? '有新回复未加载，点击刷新'
+            : (this.topicReloadPending && this.incomingNewPostCount === 0
+              ? '帖子已更新，点击刷新' : `${this.incomingNewPostCount} 条新回复`))
             .fontSize(13)
-            .fontColor($r('app.color.brand'))
+            .fontColor(this.accent.color)
         }
         .height(INCOMING_BANNER_HEIGHT)
         .padding({ left: 14, right: 14 })
@@ -1100,7 +1112,7 @@ export struct TopicDetailPage {
         .shadow({ radius: 8, color: SHADOW_SOFT, offsetX: 0, offsetY: 2 })
         .onClick(() => {
           // 整帖刷新优先:openIncomingPosts 会清掉整帖刷新提示,两者同时挂着时先前的实现会把它静默吞掉。
-          if (this.topicReloadPending) {
+          if (this.topicReloadPending || this.createdPostRefreshNeeded) {
             this.reloadTopicFromBus();
             return;
           }
@@ -1120,7 +1132,8 @@ export struct TopicDetailPage {
       .transition(TransitionEffect.OPACITY.animation({ duration: 150 }))
     }
 
-    // 底部"正在回复"悬浮条：真实 Presence 数据驱动。定位与"N 条新回复"一致(满屏容器 + 底距)，// 与右下角悬浮回复按钮垂直居中。
+    // 底部"正在回复"悬浮条：真实 Presence 数据驱动。定位与"N 条新回复"一致(满屏容器 + 底距)，
+    // 与右下角悬浮回复按钮垂直居中。
     if (this.detail && this.presenceUsers.length > 0 && !this.showComposer) {
       Column() {
         ReplyingPresenceBar({ users: this.presenceUsers })
@@ -1130,9 +1143,8 @@ export struct TopicDetailPage {
       .justifyContent(FlexAlign.End)
       .alignItems(HorizontalAlign.Center)
       .padding({
-        // 与右下角回复按钮垂直居中(FAB 底距 + FAB 半高 26 − 胶囊半高)；FAB 走 HdsActionBar 内部已处理
-        // 底部安全区，本条是普通 Column 会把安全区多算一次，故再扣掉 sysBottomInset。
-        bottom: floatingActionBottomMargin(this.sysBottomInset) - this.sysBottomInset
+        // 与回复按钮使用相同底距；操作栏内部边距已归零，不再抵消安全区。
+        bottom: floatingActionBottomMargin(this.sysBottomInset)
           + 26 - REPLYING_PRESENCE_BAR_HEIGHT / 2
       })
       .hitTestBehavior(HitTestMode.Transparent)
@@ -1211,6 +1223,7 @@ export struct TopicDetailPage {
     if (this.showFullComposer) {
       ComposerPage({
         bridge: this.bridge,
+        draftOwnerUserId: this.currentUser.id,
         isArkWebReady: this.isArkWebReady,
         // 与楼层用同一条下载委托,预览里的音视频才播得动(见 ComposerPage.onResolveMedia)。
         onResolveMedia: (url: string): Promise<string> => {
@@ -1268,7 +1281,7 @@ export struct TopicDetailPage {
               LoadingProgress()
                 .width(18)
                 .height(18)
-                .color($r('app.color.ld_accent'))
+                .color(this.accent.color)
             }
           }
           .width('100%')
@@ -1349,7 +1362,7 @@ export struct TopicDetailPage {
               .fontSize(15)
               .fontWeight(FontWeight.Medium)
               .fontColor(Color.White)
-              .backgroundColor($r('app.color.brand'))
+              .backgroundColor(this.accent.fill)
               .borderRadius(22)
               .enabled(!this.metaSaving)
               .onClick(() => {
@@ -1442,7 +1455,7 @@ export struct TopicDetailPage {
               LoadingProgress()
                 .width(18)
                 .height(18)
-                .color($r('app.color.ld_accent'))
+                .color(this.accent.color)
             }
           }
           .width('100%')
@@ -1464,7 +1477,7 @@ export struct TopicDetailPage {
                 .height(36)
                 .fontSize(14)
                 .fontColor(Color.White)
-                .backgroundColor($r('app.color.brand'))
+                .backgroundColor(this.accent.fill)
                 .borderRadius(18)
                 .margin({ left: 8 })
                 .onClick(() => {
@@ -1488,7 +1501,7 @@ export struct TopicDetailPage {
                 .height(36)
                 .fontSize(14)
                 .fontColor(Color.White)
-                .backgroundColor($r('app.color.brand'))
+                .backgroundColor(this.accent.fill)
                 .borderRadius(18)
                 .margin({ left: 8 })
                 .onClick(() => {
@@ -1523,7 +1536,7 @@ export struct TopicDetailPage {
                     Row() {
                       Text(`#${hit.postNumber}`)
                         .fontSize(12)
-                        .fontColor($r('app.color.brand'))
+                        .fontColor(this.accent.color)
                       if (hit.username.length > 0) {
                         Text(` @${hit.username}`)
                           .fontSize(12)
@@ -1798,12 +1811,14 @@ export struct TopicDetailPage {
       this.showComposerToast('会话已更新或正在提交，请稍后重试', 2000);
       return false;
     }
+    const revision: number = this.draftInputRevision;
     const publishing: TopicDraftSnapshot | undefined = this.captureDraftSnapshot(true);
     state.guard.beginPublish();
     if (publishing !== undefined) {
       publishing.reply = text;
       publishing.generation = state.guard.getGeneration();
       TopicDraftRecovery.keep(publishing);
+      this.storeLocalReplySnapshot(publishing);
     }
     state.publishPending = true;
     try {
@@ -1817,7 +1832,10 @@ export struct TopicDetailPage {
       }
       if (result.success && result.data) {
         // 发布结果已确定，草稿清理失败也不能把这份已发布的正文重新恢复。
-        TopicDraftRecovery.clear(owner.recoveryKey);
+        if (publishing) {
+          TopicDraftRecovery.releasePublished(publishing);
+          this.clearLocalReplySnapshot(publishing);
+        }
         this.applyEditedPost(result.data);
         // 已经存进服务端的编辑草稿要删掉,否则改完发出去了草稿列表里还挂着一条。
         if (this.editDraftTimer !== -1) {
@@ -1831,11 +1849,8 @@ export struct TopicDetailPage {
         } catch (err) {
           Log.i(`${LOG_TAG} published draft cleanup interrupted`);
         }
-        this.pendingEditText = '';
-        // 保留编辑模式直到 closeComposer 收尾，不能把另一份暂存回复当成本次提交后的输入。
-        this.editingOriginalRaw = '';
+        this.finishPublishedDraft(state, publishing, revision, text, true);
         this.showToastAfterComposerClose('已保存', 2000);
-        TopicDraftRecovery.clear(owner.recoveryKey);
         return true;
       }
       if (result.statusCode === 409) {
@@ -1932,10 +1947,12 @@ export struct TopicDetailPage {
     if (!state.publishPending && this.pendingEditText.trim().length > 0) {
       state.guard.noteUserEdit();
     }
+    if (!state.publishPending) this.persistLocalReplyRecovery(true);
     if (state.publishPending) {
       const snapshot: TopicDraftSnapshot | undefined = this.captureDraftSnapshot(true, true);
       if (snapshot !== undefined) {
         TopicDraftRecovery.keep(snapshot);
+        if (this.isDraftOwnerCurrent(snapshot.owner)) this.storeLocalReplySnapshot(snapshot);
       }
     }
     this.editDraftTimer = setTimeout(() => {
@@ -1957,10 +1974,12 @@ export struct TopicDetailPage {
     if (!state.publishPending && this.pendingReplyText.trim().length > 0) {
       state.guard.noteUserEdit();
     }
+    if (!state.publishPending) this.persistLocalReplyRecovery(false);
     if (state.publishPending) {
       const snapshot: TopicDraftSnapshot | undefined = this.captureDraftSnapshot(false, true);
       if (snapshot !== undefined) {
         TopicDraftRecovery.keep(snapshot);
+        if (this.isDraftOwnerCurrent(snapshot.owner)) this.storeLocalReplySnapshot(snapshot);
       }
     }
     this.replyDraftTimer = setTimeout(() => {
@@ -1971,6 +1990,49 @@ export struct TopicDetailPage {
 
   private saveReplyDraftNow(): Promise<boolean> {
     return this.queueDraftSnapshot(this.captureDraftSnapshot(false));
+  }
+
+  private localReplyRecoveryOwner(owner: TopicDraftOwner): DraftRecoveryOwner {
+    return { baseUrl: owner.baseUrl, userId: owner.userId, draftKey: owner.draftKey };
+  }
+
+  private persistLocalReplyRecovery(edit: boolean): void {
+    const owner: TopicDraftOwner = this.bindDraftOwner();
+    if (!this.isDraftOwnerCurrent(owner) || this.boostTargetPostId > 0) return;
+    const localOwner: DraftRecoveryOwner = this.localReplyRecoveryOwner(owner);
+    const snapshot: TopicDraftSnapshot | undefined = this.captureDraftSnapshot(edit);
+    if (snapshot) {
+      this.storeLocalReplySnapshot(snapshot);
+      TopicDraftRecovery.keep(snapshot);
+      return;
+    }
+    const previous: StoredDraftRecovery | undefined = DraftRecoveryStore.readStored(localOwner);
+    if (previous && (edit ? previous.postId === this.editingPostId : previous.postId === 0)) {
+      DraftRecoveryStore.clear(localOwner, previous.input, previous);
+    }
+    const memory: TopicDraftSnapshot | undefined = TopicDraftRecovery.get(owner.recoveryKey);
+    if (memory && (edit ? memory.postId === this.editingPostId : memory.postId === 0)) TopicDraftRecovery.release(memory);
+  }
+
+  private storeLocalReplySnapshot(snapshot: TopicDraftSnapshot): void {
+    const saved = DraftRecoveryStore.save(this.localReplyRecoveryOwner(snapshot.owner), this.localRecoveryInput(snapshot), this.localRecoveryMetadata(snapshot));
+    if (!saved && this.draftPageActive && !this.localDraftWarningShown) {
+      this.localDraftWarningShown = true;
+      this.showComposerToast('本机草稿保存失败，请先保留编辑器中的内容', 2200);
+    }
+  }
+
+  private localRecoveryMetadata(snapshot: TopicDraftSnapshot): DraftRecoveryMetadata {
+    return { postId: snapshot.postId, originalText: snapshot.originalText, replyToPostNumber: snapshot.replyToPostNumber };
+  }
+
+  private clearLocalReplySnapshot(snapshot: TopicDraftSnapshot): void {
+    DraftRecoveryStore.clear(this.localReplyRecoveryOwner(snapshot.owner), this.localRecoveryInput(snapshot), this.localRecoveryMetadata(snapshot));
+  }
+
+  private localRecoveryInput(snapshot: TopicDraftSnapshot): SaveTopicDraftInput {
+    return { draftKey: snapshot.draftKey, sequence: snapshot.sequence, categoryId: snapshot.categoryId,
+      title: '', tags: [], reply: snapshot.reply, composerTimeMs: 0, typingTimeMs: 0 };
   }
 
   private currentDraftRecoveryKey(): string {
@@ -2048,6 +2110,7 @@ export struct TopicDetailPage {
       return Promise.resolve(true);
     }
     const state: TopicDraftState = TopicDraftRecovery.state(snapshot.recoveryKey, snapshot.sequence);
+    if (this.isDraftOwnerCurrent(snapshot.owner)) this.storeLocalReplySnapshot(snapshot);
     TopicDraftRecovery.keep(snapshot);
     const previous: Promise<boolean> | null = state.inFlight;
     const next: Promise<boolean> = this.persistDraftSnapshot(snapshot, previous, state);
@@ -2096,6 +2159,7 @@ export struct TopicDetailPage {
         }
         if (this.isDraftOwnerCurrent(snapshot.owner)) {
           TopicDraftRecovery.release(snapshot);
+          if (!state.guard.isLateSave(snapshot.generation)) this.clearLocalReplySnapshot(snapshot);
         }
         return true;
       }
@@ -2120,6 +2184,34 @@ export struct TopicDetailPage {
     if (this.editDraftTimer !== -1) {
       clearTimeout(this.editDraftTimer);
       this.editDraftTimer = -1;
+    }
+  }
+
+  // 提交和删除草稿都可能耗时。只清理送出的版本；后续输入应使用清理后的序号和最新编辑基线。
+  private finishPublishedDraft(state: TopicDraftState, published: TopicDraftSnapshot | undefined,
+    revision: number, text: string, edit: boolean): void {
+    if (published) TopicDraftRecovery.releasePublished(published);
+    const current: string = edit ? this.pendingEditText : this.pendingReplyText;
+    if (revision !== this.draftInputRevision && current.trim() !== text.trim()) {
+      state.publishPending = false;
+      state.guard.noteUserEdit();
+      if (edit) this.editingOriginalRaw = text;
+      if (!this.draftPageActive) {
+        this.persistLocalReplyRecovery(edit);
+      } else if (edit) {
+        this.scheduleEditDraftSave();
+      } else {
+        this.scheduleReplyDraftSave();
+      }
+      return;
+    }
+    if (edit) {
+      this.pendingEditText = '';
+      this.editingOriginalRaw = '';
+    } else {
+      this.pendingReplyText = '';
+      this.replyTargetPostNumber = 0;
+      this.pendingReplyTargetPostNumber = 0;
     }
   }
 
@@ -2148,13 +2240,31 @@ export struct TopicDetailPage {
   }
 
   private restoreRecoverableDraft(): boolean {
-    const snapshot: TopicDraftSnapshot | undefined = TopicDraftRecovery.get(this.currentDraftRecoveryKey());
+    const recoveryKey: string = this.currentDraftRecoveryKey();
+    let snapshot: TopicDraftSnapshot | undefined = TopicDraftRecovery.get(recoveryKey);
+    if (!snapshot && this.detail && this.currentUser.id > 0) {
+      const draftKey: string = `topic_${this.detail.id}`;
+      const owner: TopicDraftOwner = { recoveryKey, draftKey, baseUrl: AppConstants.BASE_URL,
+        userId: this.currentUser.id, sessionVersion: SessionEventBus.getCurrentVersion(), siteEpoch: CurrentSite.epoch };
+      if (TopicDraftRecovery.state(recoveryKey, this.replyDraftSequence).publishPending) return false;
+      const stored: StoredDraftRecovery | undefined = DraftRecoveryStore.readStored(this.localReplyRecoveryOwner(owner));
+      if (stored) {
+        const sequence: number = stored.input.sequence;
+        snapshot = { owner, recoveryKey: owner.recoveryKey, draftKey: stored.input.draftKey, sequence,
+          categoryId: stored.input.categoryId, reply: stored.input.reply, postId: stored.postId ?? 0,
+          originalText: stored.originalText ?? '', replyToPostNumber: stored.replyToPostNumber ?? 0,
+          generation: TopicDraftRecovery.state(recoveryKey, sequence).guard.getGeneration() };
+        TopicDraftRecovery.keep(snapshot);
+      }
+    }
     if (snapshot === undefined) {
       return false;
     }
     this.beginDraftComposer();
     this.resetComposerModes();
     this.replyDraftSequence = snapshot.sequence;
+    const state: TopicDraftState = this.draftState();
+    if (state.inFlight === null) state.sequence = snapshot.sequence;
     if (snapshot.postId > 0) {
       this.editingPostId = snapshot.postId;
       this.editingOriginalRaw = snapshot.originalText;
@@ -2399,12 +2509,14 @@ export struct TopicDetailPage {
       this.showComposerToast('会话已更新或正在提交，请稍后重试', 2000);
       return false;
     }
+    const revision: number = this.draftInputRevision;
     const publishing: TopicDraftSnapshot | undefined = this.captureDraftSnapshot(false);
     state.guard.beginPublish();
     if (publishing !== undefined) {
       publishing.reply = text;
       publishing.generation = state.guard.getGeneration();
       TopicDraftRecovery.keep(publishing);
+      this.storeLocalReplySnapshot(publishing);
     }
     state.publishPending = true;
     try {
@@ -2420,9 +2532,10 @@ export struct TopicDetailPage {
 
       if (result.success && result.data) {
         // 发布结果已确定，草稿清理失败也不能把这份已发布的正文重新恢复。
-        TopicDraftRecovery.clear(owner.recoveryKey);
-        this.replyTargetPostNumber = 0;
-        this.pendingReplyTargetPostNumber = 0;
+        if (publishing) {
+          TopicDraftRecovery.releasePublished(publishing);
+          this.clearLocalReplySnapshot(publishing);
+        }
         if (result.data.pending) {
           // 进入审核队列:不会成为楼层,但服务端把待审帖快照(id/raw/created_at)随响应回带了,
           // 直接乐观追加到底部待审区,不等下次刷新 topic.json。老站点/异常响应没这个快照时只提示。
@@ -2436,9 +2549,7 @@ export struct TopicDetailPage {
           this.postCount = this.dataSource.totalCount();
           this.showToastAfterComposerClose('评论已发表', 1500);
         }
-        // 发表成功:清掉未发出内容的暂存 + 停掉待发的草稿保存,再删服务端草稿——
-        // 否则已发出的回帖还会以草稿身份留在草稿列表里。
-        this.pendingReplyText = '';
+        // 先停掉待发保存，删除服务端草稿后再判断等待期间是否有新输入。
         if (this.replyDraftTimer !== -1) {
           clearTimeout(this.replyDraftTimer);
           this.replyDraftTimer = -1;
@@ -2453,7 +2564,7 @@ export struct TopicDetailPage {
         } catch (err) {
           Log.i(`${LOG_TAG} published draft cleanup interrupted`);
         }
-        TopicDraftRecovery.clear(owner.recoveryKey);
+        this.finishPublishedDraft(state, publishing, revision, text, false);
         return true;
       }
 
@@ -2567,11 +2678,8 @@ export struct TopicDetailPage {
     } else if (this.detail) {
       this.bridge.unsubscribeTopicChannel(this.detail.id);
       this.presence.stop();
-      this.pendingCreatedPostIds = [];
-      if (this.createdFetchTimer !== -1) {
-        clearTimeout(this.createdFetchTimer);
-        this.createdFetchTimer = -1;
-      }
+      this.resetCreatedPostFetch();
+      this.createdPostRefreshNeeded = false;
       this.clearIncomingBanner();
     }
   }
@@ -2633,13 +2741,28 @@ export struct TopicDetailPage {
       return;
     }
     this.pendingCreatedPostIds.push(postId);
-    if (this.createdFetchTimer !== -1) {
-      return; // 去抖：已排定一次批量拉，合并本次
+    this.scheduleCreatedPostFetch(INCOMING_POST_DEBOUNCE_MS);
+  }
+
+  private scheduleCreatedPostFetch(delay: number): void {
+    if (this.createdFetchTimer !== -1 || this.createdFetchInProgress) {
+      return;
     }
     this.createdFetchTimer = setTimeout(() => {
       this.createdFetchTimer = -1;
       this.flushCreatedPosts();
-    }, INCOMING_POST_DEBOUNCE_MS);
+    }, delay);
+  }
+
+  private resetCreatedPostFetch(): void {
+    this.createdFetchGeneration++;
+    this.createdFetchInProgress = false;
+    this.createdFetchRetried = false;
+    this.pendingCreatedPostIds = [];
+    if (this.createdFetchTimer !== -1) {
+      clearTimeout(this.createdFetchTimer);
+      this.createdFetchTimer = -1;
+    }
   }
 
   // 楼层被修订：只处理**已在列表里**的楼(绝不把不存在的楼插进来)；单楼重取后原地更新,
@@ -2692,42 +2815,92 @@ export struct TopicDetailPage {
     this.loadTopicDetail();
   }
 
-  // 去抖到点：批量拉收集到的新楼，追加到列表尾；在底部则滚动揭示，否则累计提示条。
+  // 仅移除已加载的 ID；失败批次重试一次，无进展时提示手动刷新。
   private async flushCreatedPosts(): Promise<void> {
-    const topicId: number | undefined = this.detail?.id;
-    const ids: number[] = this.pendingCreatedPostIds.filter((id: number) =>
+    const detail: TopicDetail | undefined = this.detail;
+    if (!this.draftPageActive || !this.realtimePostsEnabled || !detail || this.createdFetchInProgress) {
+      return;
+    }
+    this.pendingCreatedPostIds = this.pendingCreatedPostIds.filter((id: number) =>
       PostStreamPager.findById(this.dataSource.getAll(), id) === undefined);
-    this.pendingCreatedPostIds = [];
-    if (topicId === undefined || ids.length === 0 || this.hasMorePosts) {
+    const ids: number[] = this.pendingCreatedPostIds.slice();
+    if (ids.length === 0) {
+      this.createdFetchRetried = false;
       return;
     }
-    const result: NetworkResult<TopicPost[]> = await new TopicService(this.bridge).loadMorePosts(topicId, ids);
-    // 拉取期间可能发生换窗(rewindowToPost 跳到中段)：此时 hasMorePosts 变真，末尾追加会造成楼号跳断，// 或 detail/topic 已切换——一律放弃本次追加。
-    if (!result.success || !result.data || result.data.length === 0 ||
-      !this.detail || this.detail.id !== topicId || this.hasMorePosts) {
+    if (this.hasMorePosts || this.isLoading || this.isRewindowing) {
+      this.resetCreatedPostFetch();
+      this.createdPostRefreshNeeded = true;
       return;
     }
-    const before: number = this.dataSource.totalCount();
-    const added: number = this.dataSource.appendPosts(result.data);
-    if (added <= 0) {
-      return; // 全被去重(期间已由其它路径插入)
-    }
-    this.postCount = this.dataSource.totalCount();
-    const firstNewPostNumber: number = this.dataSource.getData(before).postNumber;
-    Log.i(`${LOG_TAG} realtime created topicId=${topicId} ids=${ids.length} added=${added} atEnd=${this.atListEnd}`);
-    if (this.atListEnd) {
-      // 在底部：只追加，不发滚动命令。新楼正好补进末尾"加载态行 + 底部留白"腾出的那段位置
-      // (54 + POST_LIST_BOTTOM_SPACER + 底部安全区 ≈ 116vp)，顶部自然露出来就够提示了；// maintainVisibleContentPosition 保证已经在屏上的楼层原地不动。
-      // 此前这里发 scrollEdge(Edge.Bottom)，无动画瞬跳，正在读的内容会被整块顶走。
-      // 注意：追加后末项被挤出视口，onScrollIndex 会把 atListEnd 置回 false——人确实不在
-      // 真正的底部了，所以再来的新楼改走下面的提示条分支，这是预期行为。
-      this.clearIncomingBanner();
-    } else {
-      // 不在底部：累计提示条，记住首条新楼楼号供点按跳转。
-      if (this.incomingNewPostCount === 0) {
-        this.incomingFirstNewPostNumber = firstNewPostNumber;
+    const generation: number = this.createdFetchGeneration;
+    const epoch: number = this.topicRequestEpoch;
+    this.createdFetchInProgress = true;
+    let fetched: TopicPost[] = [];
+    try {
+      const result: NetworkResult<TopicPost[]> = await new TopicService(this.bridge).loadMorePosts(detail.id, ids);
+      if (result.success && result.data) {
+        fetched = result.data;
       }
-      this.incomingNewPostCount += added;
+    } catch (_) {
+      // 与空响应一样保留未加载的 ID，交给下方重试。
+    }
+    if (generation !== this.createdFetchGeneration) {
+      return;
+    }
+    this.createdFetchInProgress = false;
+    if (!this.draftPageActive || !this.realtimePostsEnabled || this.detail?.id !== detail.id) {
+      this.resetCreatedPostFetch();
+      return;
+    }
+    if (this.topicRequestEpoch !== epoch || this.hasMorePosts) {
+      // 跳楼/刷新后的窗口不能直接追加旧请求的结果。
+      const missing: boolean = this.pendingCreatedPostIds.some((id: number) =>
+        PostStreamPager.findById(this.dataSource.getAll(), id) === undefined);
+      this.resetCreatedPostFetch();
+      if (missing) {
+        this.createdPostRefreshNeeded = true;
+      }
+      return;
+    }
+    const existing: TopicPost[] = this.dataSource.getAll();
+    const requestedIds: Set<number> = new Set<number>(ids);
+    const fresh: TopicPost[] = fetched.filter((post: TopicPost) =>
+      requestedIds.has(post.id) && PostStreamPager.findById(existing, post.id) === undefined);
+    const atEnd: boolean = this.atListEnd;
+    const added: number = this.dataSource.appendPosts(fresh);
+    if (added > 0) {
+      let first: number = fresh[0].postNumber;
+      let highest: number = this.detail.highestPostNumber ?? 0;
+      for (const post of fresh) {
+        first = Math.min(first, post.postNumber);
+        highest = Math.max(highest, post.postNumber);
+      }
+      this.detail.highestPostNumber = highest;
+      this.postCount = this.dataSource.totalCount();
+      // 钉在底部时追加即可，保留当前正在读的位置。
+      if (!atEnd) {
+        if (this.incomingFirstNewPostNumber <= 0 || first < this.incomingFirstNewPostNumber) {
+          this.incomingFirstNewPostNumber = first;
+        }
+        this.incomingNewPostCount += added;
+      }
+    }
+    const loaded: TopicPost[] = this.dataSource.getAll();
+    this.pendingCreatedPostIds = this.pendingCreatedPostIds.filter((id: number) =>
+      PostStreamPager.findById(loaded, id) === undefined);
+    const missingBatch: boolean = this.pendingCreatedPostIds.some((id: number) => requestedIds.has(id));
+    if (!missingBatch || added > 0) {
+      this.createdFetchRetried = false;
+    } else if (this.createdFetchRetried) {
+      this.pendingCreatedPostIds = this.pendingCreatedPostIds.filter((id: number) => !requestedIds.has(id));
+      this.createdFetchRetried = false;
+      this.createdPostRefreshNeeded = true;
+    } else {
+      this.createdFetchRetried = true;
+    }
+    if (this.pendingCreatedPostIds.length > 0) {
+      this.scheduleCreatedPostFetch(missingBatch ? INCOMING_POST_RETRY_MS : INCOMING_POST_DEBOUNCE_MS);
     }
   }
 
@@ -3172,71 +3345,96 @@ export struct TopicDetailPage {
     });
   }
 
-  // 整主题书签 toggle:对 1 楼复用 addBookmark/removeBookmark,联动标题右钮与摘要卡。
-  // 取消时要用 1 楼的 bookmarkId;万一没解析到(个别帖服务端不给),退回整体重拉详情让服务端状态回正,
-  // 不瞎改本地态。成功后即时改写本地态并在 1 楼对象上同步(用户再点楼层书签不会前后不一致)。
+  // 标题图标显示主题内是否有书签，但按钮只可写 1 楼。补查首屏时不要替换阅读窗口。
   private async toggleTopicBookmark(): Promise<void> {
-    if (this.topicBookmarkLoading || !this.detail) {
+    if (this.topicBookmarkLoading || !this.detail || !this.draftPageActive || this.isRewindowing || this.isLoading) {
       return;
     }
     if (!LoginGate.ensureLoggedIn()) {
       return;
     }
-    const firstPost: TopicPost | undefined = this.dataSource.firstPost();
-    if (firstPost === undefined) {
-      return;
-    }
-    this.topicBookmarkLoading = true;
-    const topicId: number = this.detail.id;
+    const detail: TopicDetail = this.detail;
+    const topicId: number = detail.id;
+    const epoch: number = this.topicRequestEpoch;
+    const session: number = SessionEventBus.getCurrentVersion();
+    const current = (): boolean => this.draftPageActive && this.topicRequestEpoch === epoch &&
+      this.detail === detail && SessionEventBus.getCurrentVersion() === session;
+    const removing: boolean = this.topicBookmarked;
     const service: TopicService = new TopicService(this.bridge);
-    if (this.topicBookmarked) {
-      const bookmarkId: number | undefined = firstPost.bookmarkId;
-      if (bookmarkId === undefined) {
-        this.topicBookmarkLoading = false;
-        this.loadTopicDetail();
+    this.topicBookmarkLoading = true;
+    try {
+      let firstPost: TopicPost | undefined = this.dataSource.firstPost();
+      if (firstPost?.postNumber !== 1 || (removing && firstPost.bookmarkId === undefined)) {
+        const lookup = await service.getTopicDetail(topicId, detail.slug, 1);
+        if (!current()) return;
+        firstPost = lookup.success && lookup.data?.id === topicId
+          ? lookup.data.posts.find((post: TopicPost) => post.postNumber === 1) : undefined;
+      }
+      if (!firstPost || firstPost.id <= 0 || (firstPost.topicId !== undefined && firstPost.topicId !== topicId)) {
+        this.showComposerToast('无法确认首楼，请稍后重试', 2000);
         return;
       }
-      const result: NetworkResult<boolean> = await service.removeBookmark(bookmarkId, topicId);
-      if (result.success) {
-        this.topicBookmarked = false;
-        if (this.detail) {
-          this.detail.bookmarked = false;
+      if (removing) {
+        const bookmarkId: number | undefined = firstPost.bookmarkId;
+        if (bookmarkId === undefined || bookmarkId <= 0) {
+          this.showComposerToast(firstPost.bookmarked ? '无法确认首楼书签，请稍后重试' : '收藏的是其他楼层，请到对应楼层取消', 2200);
+          return;
+        }
+        const result = await service.removeBookmark(bookmarkId, topicId);
+        if (!current()) return;
+        if (!result.success) {
+          this.showComposerToast(friendlyFailure(result, { subject: '收藏', action: '取消' }), 2000);
+          return;
         }
         firstPost.bookmarked = false;
         firstPost.bookmarkId = undefined;
-        this.showComposerToast('已取消收藏', 1500);
-      } else {
-        Log.i(`${LOG_TAG} toggleTopicBookmark remove failed=${result.statusCode}`);
-        this.showComposerToast(friendlyFailure(result, { subject: '收藏', action: '取消' }), 2000);
-      }
-    } else {
-      const result: NetworkResult<number> = await service.addBookmark(firstPost.id, topicId);
-      if (result.success) {
-        this.topicBookmarked = true;
-        if (this.detail) {
-          this.detail.bookmarked = true;
+        const visible = this.dataSource.firstPost();
+        if (visible?.id === firstPost.id) {
+          visible.bookmarked = false;
+          visible.bookmarkId = undefined;
         }
-        firstPost.bookmarked = true;
-        firstPost.bookmarkId = result.data;
-        this.showComposerToast('已收藏', 1500);
-      } else {
-        Log.i(`${LOG_TAG} toggleTopicBookmark add failed=${result.statusCode}`);
-        this.showComposerToast(friendlyFailure(result, { subject: '收藏', action: '添加' }), 2000);
+        this.showComposerToast('已取消首楼收藏', 1500);
+        let remaining = result.data;
+        if (remaining === undefined) {
+          const refreshed = await service.getTopicDetail(topicId, detail.slug, 1);
+          if (!current() || !refreshed.success || refreshed.data?.id !== topicId) return;
+          remaining = refreshed.data.bookmarked;
+        }
+        if (remaining !== undefined) {
+          this.topicBookmarked = remaining;
+          detail.bookmarked = remaining;
+        }
+        return;
       }
+      if (!firstPost.bookmarked && firstPost.bookmarkId === undefined) {
+        const result = await service.addBookmark(firstPost.id, topicId);
+        if (!current()) return;
+        if (!result.success) {
+          this.showComposerToast(friendlyFailure(result, { subject: '收藏', action: '添加' }), 2000);
+          return;
+        }
+        firstPost.bookmarkId = result.data;
+        firstPost.bookmarked = true;
+      }
+      this.topicBookmarked = true;
+      detail.bookmarked = true;
+      this.showComposerToast('已收藏首楼', 1500);
+    } catch (_) {
+      if (current()) this.showComposerToast('未能确认收藏状态，请刷新后重试', 2000);
+    } finally {
+      this.topicBookmarkLoading = false;
     }
-    this.topicBookmarkLoading = false;
   }
 
   private replyFabButton(): ActionBarButton {
     return new ActionBarButton({
       width: LengthMetrics.vp(52),
       // 背景恒透明:玻璃态的磨砂底由 buttonModifier 里的 backgroundBlurStyle 组件材质提供,与首页 FAB 统一。
-      backgroundColor: ColorMetrics.resourceColor(Color.Transparent),
+      backgroundColor: ColorMetrics.rgba(0, 0, 0, 0),
       // 始终挂载 modifier(内部按开关施加/复位),避免关闭时材质/描边残留。
       buttonModifier: buildImmersiveFloatingActionButtonModifier(this.fabGlassEnabled, this.fabGlassRadius),
       iconSize: LengthMetrics.vp(22),
-      // 品牌蓝仅用于图标，仍能明确表达“回复”这个主操作。
-      iconFillColor: ColorMetrics.resourceColor(REPLY_BLUE),
+      iconFillColor: safeResourceColor(this.accent.color, ColorMetrics.rgba(0, 136, 204)),
       baseIconSymbolGlyphModifier: this.replyFabSymbolModifier(),
       accessibilityText: '回复当前话题',
       onClick: () => {
@@ -3249,8 +3447,10 @@ export struct TopicDetailPage {
     // 外层容器恒透明、不加背景模糊(磨砂交给按钮层的组件材质)。
     return new ActionBarStyle({
       height: LengthMetrics.vp(52),
+      // 外部已按圆钮尺寸定位，禁用操作栏内部上下边距，保持显示与点击区域一致。
+      margin: LengthMetrics.vp(0),
       backgroundBlurStyle: BlurStyle.NONE,
-      backgroundColor: ColorMetrics.resourceColor(Color.Transparent),
+      backgroundColor: ColorMetrics.rgba(0, 0, 0, 0),
       innerSpace: LengthMetrics.vp(0),
       startSpace: LengthMetrics.vp(0),
       endSpace: LengthMetrics.vp(0),
@@ -3261,17 +3461,17 @@ export struct TopicDetailPage {
   private replyFabSymbolModifier(): SymbolGlyphModifier {
     const modifier: SymbolGlyphModifier = new SymbolGlyphModifier($r('sys.symbol.message_fill'));
     modifier.fontSize(22);
-    modifier.fontColor([REPLY_BLUE]);
+    modifier.fontColor([this.accent.color]);
     return modifier;
   }
 
   private scrollNavButton(icon: Resource, label: string, onClick: () => void): ActionBarButton {
     return new ActionBarButton({
       width: LengthMetrics.vp(SCROLL_NAV_BUTTON_SIZE),
-      backgroundColor: ColorMetrics.resourceColor(Color.Transparent),
+      backgroundColor: ColorMetrics.rgba(0, 0, 0, 0),
       buttonModifier: buildImmersiveFloatingActionButtonModifier(this.fabGlassEnabled, this.fabGlassRadius),
       iconSize: LengthMetrics.vp(18),
-      iconFillColor: ColorMetrics.resourceColor(REPLY_BLUE),
+      iconFillColor: safeResourceColor(this.accent.color, ColorMetrics.rgba(0, 136, 204)),
       baseIconSymbolGlyphModifier: this.scrollNavSymbolModifier(icon),
       accessibilityText: label,
       onClick: onClick
@@ -3281,8 +3481,10 @@ export struct TopicDetailPage {
   private scrollNavButtonStyle(): ActionBarStyle {
     return new ActionBarStyle({
       height: LengthMetrics.vp(SCROLL_NAV_BUTTON_SIZE),
+      // 固定尺寸的竖排容器不能再叠加操作栏内部上下边距，否则下半圆落到命中范围之外。
+      margin: LengthMetrics.vp(0),
       backgroundBlurStyle: BlurStyle.NONE,
-      backgroundColor: ColorMetrics.resourceColor(Color.Transparent),
+      backgroundColor: ColorMetrics.rgba(0, 0, 0, 0),
       innerSpace: LengthMetrics.vp(0),
       startSpace: LengthMetrics.vp(0),
       endSpace: LengthMetrics.vp(0),
@@ -3293,7 +3495,7 @@ export struct TopicDetailPage {
   private scrollNavSymbolModifier(icon: Resource): SymbolGlyphModifier {
     const modifier: SymbolGlyphModifier = new SymbolGlyphModifier(icon);
     modifier.fontSize(18);
-    modifier.fontColor([REPLY_BLUE]);
+    modifier.fontColor([this.accent.color]);
     return modifier;
   }
 
@@ -3333,11 +3535,22 @@ export struct TopicDetailPage {
       this.currentPostNumber = this.getHighestPostNumber();
       return;
     }
-    if (start === 0) {
+    // start 是物理屏幕顶端的行，可能整行都在沉浸标题栏背后。只校正楼层指示，
+    // 不改列表锚点、预取下标和已读范围。换窗时控制器可能短暂解绑，保留原下标。
+    let visibleStart: number = start;
+    try {
+      const hit: number = this.scroller.getItemIndex(1, immersiveTitleBarBottomOffset(this.sysTopInset) + 1);
+      if (hit > start && hit <= end && hit <= this.postCount) {
+        visibleStart = hit;
+      }
+    } catch {
+      visibleStart = start;
+    }
+    if (visibleStart === 0) {
       this.currentPostNumber = 1;
       return;
     }
-    const firstPostIndex: number = start - 1;
+    const firstPostIndex: number = visibleStart - 1;
     if (firstPostIndex >= 0 && firstPostIndex < this.dataSource.totalCount()) {
       this.currentPostNumber = this.dataSource.getData(firstPostIndex).postNumber;
     }
@@ -3395,6 +3608,7 @@ export struct TopicDetailPage {
     if (result.success && result.data) {
       const stream: number[] = result.data.stream ?? [];
       this.detail = result.data;
+      this.createdPostRefreshNeeded = false;
       this.invalidateEarlierPrefetch();
       this.dataSource.reset(result.data.posts);
       this.postCount = this.dataSource.totalCount();
@@ -3902,7 +4116,7 @@ export struct TopicDetailPage {
       Text(p.category.name)
         .fontSize(p.isChild ? 14 : 15)
         .fontColor(this.metaCategoryId === p.category.id
-          ? $r('app.color.brand') : $r('app.color.text_primary'))
+          ? this.accent.color : $r('app.color.text_primary'))
         .fontWeight(this.metaCategoryId === p.category.id ? FontWeight.Medium : FontWeight.Regular)
         .maxLines(1)
         .textOverflow({ overflow: TextOverflow.Ellipsis })
@@ -3911,7 +4125,7 @@ export struct TopicDetailPage {
       if (this.metaCategoryId === p.category.id) {
         SymbolGlyph($r('sys.symbol.checkmark'))
           .fontSize(16)
-          .fontColor([$r('app.color.brand')])
+          .fontColor([this.accent.color])
       }
       // 子版块开合箭头:热区独立,点它只展开/收起、不选中该版块(与抽屉里的版块行同规则)。
       if (!p.isChild && CategoryIndex.hasChildren(this.categories, p.category.id)) {
@@ -3934,7 +4148,7 @@ export struct TopicDetailPage {
     .height(44)
     .padding({ left: p.isChild ? 16 : 0 })
     .backgroundColor(this.metaCategoryId === p.category.id
-      ? $r('app.color.info_soft_bg') : Color.Transparent)
+      ? this.accent.surface : Color.Transparent)
     .borderRadius(8)
     .onClick(() => {
       this.metaCategoryId = p.category.id;
@@ -4025,7 +4239,7 @@ export struct TopicDetailPage {
     Row() {
       FaIconView({
         icon: getFaIcon(params.option.iconId),
-        color: params.selected ? $r('app.color.ld_accent') : $r('app.color.icon_muted'),
+        color: params.selected ? this.accent.color : $r('app.color.icon_muted'),
         iconSize: 18
       })
         .margin({ right: 12 })
@@ -4033,7 +4247,7 @@ export struct TopicDetailPage {
       Column() {
         Text(params.option.label)
           .fontSize(15)
-          .fontColor(params.selected ? $r('app.color.ld_accent') : $r('app.color.text_primary'))
+          .fontColor(params.selected ? this.accent.color : $r('app.color.text_primary'))
           .width('100%')
         Text(params.option.hint)
           .fontSize(12)
@@ -4047,7 +4261,7 @@ export struct TopicDetailPage {
       if (params.selected) {
         SymbolGlyph($r('sys.symbol.checkmark'))
           .fontSize(16)
-          .fontColor([$r('app.color.ld_accent')])
+          .fontColor([this.accent.color])
       }
     }
     .width('100%')
@@ -4108,11 +4322,10 @@ export struct TopicDetailPage {
       return `Topic ID：${this.param.topicId}`;
     }
 
-    const postsCount: number = this.detail.postsCount ? this.detail.postsCount : this.postCount;
-    const replyCount: number = this.detail.replyCount ? this.detail.replyCount : 0;
+    const replyCount: number = topicReplyTotal(this.detail.postsCount, this.detail.replyCount);
     const likeCount: number = this.detail.likeCount ? this.detail.likeCount : 0;
     const viewCount: number = this.detail.viewCount ? this.detail.viewCount : 0;
-    return `${postsCount} 帖 · ${replyCount} 回复 · ${likeCount} 赞 · ${viewCount} 浏览`;
+    return `${replyCount} 回复 · ${likeCount} 赞 · ${viewCount} 浏览`;
   }
 
   private async loadSiteMetadataIfNeeded(): Promise<void> {

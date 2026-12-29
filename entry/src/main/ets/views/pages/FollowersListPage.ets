@@ -1,3 +1,4 @@
+import { DEFAULT_ACCENT, THEME_ACCENT_KEY, ThemeAccent } from '../../common/theme/ThemeAccent';
 import { Log } from '../../services/logging/Log';
 import { HdsNavigation, HdsNavigationTitleMode } from '@kit.UIDesignKit';
 import { FollowListPage, FollowUserItem } from '../../models/UserProfile';
@@ -28,6 +29,7 @@ const AVATAR_SIZE: number = 44;
 // 每行 = 头像 + 昵称/用户名;仅关系已知且非嵌入模式时提供关注按钮。
 @Component
 export struct FollowersListPage {
+  @StorageProp(THEME_ACCENT_KEY) private accent: ThemeAccent = DEFAULT_ACCENT;
   @StorageProp(SYS_TOP_INSET_KEY) private sysTopInset: number = 0;
   bridge: JsonNetworkClient | undefined = undefined;
   isArkWebReady: boolean = false;
@@ -249,25 +251,25 @@ export struct FollowersListPage {
         LoadingProgress()
           .width(14)
           .height(14)
-          .color(item.isFollowed ? $r('app.color.ld_accent') : $r('app.color.text_body'))
+          .color(item.isFollowed ? this.accent.color : $r('app.color.text_body'))
       } else {
         Row({ space: 4 }) {
           FaIconView({
             icon: getFaIcon(item.isFollowed ? 'user-check' : 'user-plus'),
             iconSize: 12,
-            color: item.isFollowed ? $r('app.color.ld_accent') : $r('app.color.text_body')
+            color: item.isFollowed ? this.accent.color : $r('app.color.text_body')
           })
           Text(item.isFollowed ? '已关注' : '关注')
             .fontSize(13)
             .fontWeight(FontWeight.Medium)
-            .fontColor(item.isFollowed ? $r('app.color.ld_accent') : $r('app.color.text_body'))
+            .fontColor(item.isFollowed ? this.accent.color : $r('app.color.text_body'))
         }
         .alignItems(VerticalAlign.Center)
       }
     }
     .height(30)
     .padding({ left: 13, right: 13 })
-    .backgroundColor(item.isFollowed ? $r('app.color.surface_muted') : $r('app.color.ld_accent'))
+    .backgroundColor(item.isFollowed ? $r('app.color.surface_muted') : this.accent.fill)
     .borderRadius(15)
     .border(item.isFollowed ? { width: 1, color: $r('app.color.border') } : { width: 0 })
     .onClick(() => {

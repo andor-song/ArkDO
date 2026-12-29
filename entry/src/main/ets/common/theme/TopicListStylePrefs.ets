@@ -300,7 +300,17 @@ export class TopicListStylePrefs {
 
   /** 恢复默认:内存 + 镜像 + 落盘一次到位。 */
   static resetDefaults(context: common.UIAbilityContext | common.Context): TopicListStyle {
-    TopicListStylePrefs.cached = defaultTopicListStyle();
+    return TopicListStylePrefs.applyStyle(context, defaultTopicListStyle());
+  }
+
+  static applyStyle(context: common.Context, style: TopicListStyle): TopicListStyle {
+    TopicListStylePrefs.cached = {
+      titleFontSize: clampTitleFontSize(style.titleFontSize),
+      titleFontWeight: normalizeTitleFontWeight(style.titleFontWeight),
+      lineHeightRatio: clampLineHeightRatio(style.lineHeightRatio),
+      rowPadding: clampRowPadding(style.rowPadding),
+      avatarSize: clampAvatarSize(style.avatarSize)
+    };
     TopicListStylePrefs.mirror();
     TopicListStylePrefs.flush(context);
     return TopicListStylePrefs.current();
@@ -336,6 +346,7 @@ export class TopicListStylePrefs {
     AppStorage.setOrCreate<number>(TOPIC_LIST_AVATAR_SIZE_KEY, TopicListStylePrefs.cached.avatarSize);
   }
 
+  /** @throws { Error } 读取失败交给 load 整体回退，避免提交部分样式。 */
   private static readNumber(store: preferences.Preferences, key: string, fallback: number): number {
     const raw: preferences.ValueType = store.getSync(key, fallback);
     return typeof raw === 'number' ? raw : fallback;

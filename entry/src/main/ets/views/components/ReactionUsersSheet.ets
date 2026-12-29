@@ -1,3 +1,4 @@
+import { DEFAULT_ACCENT, THEME_ACCENT_KEY, ThemeAccent } from '../../common/theme/ThemeAccent';
 import { PostReaction, ReactionUser } from '../../models/TopicDetail';
 import { getReactionEmoji } from './EmojiRegistry';
 import { UserAvatar } from './UserAvatar';
@@ -11,6 +12,7 @@ interface VisibleReaction {
 // 帖子反应用户的原生底部弹层。请求和分页状态由详情页持有，这里只渲染与发出交互事件。
 @Component
 export struct ReactionUsersSheet {
+  @StorageProp(THEME_ACCENT_KEY) private accent: ThemeAccent = DEFAULT_ACCENT;
   @Prop reactions: PostReaction[] = [];
   @Prop totalRows: number = 0;
   @Prop users: ReactionUser[] = [];
@@ -111,8 +113,8 @@ export struct ReactionUsersSheet {
     }
     .height(34)
     .padding({ left: 12, right: 12 })
-    .backgroundColor(reaction === this.selectedReaction ? $r('app.color.brand') : $r('app.color.surface_card'))
-    .border({ width: 1, color: reaction === this.selectedReaction ? $r('app.color.brand') : $r('app.color.border') })
+    .backgroundColor(reaction === this.selectedReaction ? this.accent.fill : $r('app.color.surface_card'))
+    .border({ width: 1, color: reaction === this.selectedReaction ? this.accent.color : $r('app.color.border') })
     .borderRadius(17)
     .onClick(() => {
       this.onSelectReaction(reaction);
@@ -161,7 +163,7 @@ export struct ReactionUsersSheet {
       LoadingProgress()
         .width(24)
         .height(24)
-        .color($r('app.color.brand'))
+        .color(this.accent.color)
       Text('正在加载表情回应')
         .fontSize(14)
         .fontColor($r('app.color.text_tertiary'))
@@ -181,7 +183,7 @@ export struct ReactionUsersSheet {
         .maxLines(2)
       Button('重试')
         .fontSize(14)
-        .fontColor($r('app.color.brand'))
+        .fontColor(this.accent.color)
         .backgroundColor($r('app.color.surface_card'))
         .border({ width: 1, color: $r('app.color.border') })
         .borderRadius(6)
@@ -216,7 +218,7 @@ export struct ReactionUsersSheet {
       if (this.hasMore) {
         Button('继续加载')
           .fontSize(14)
-          .fontColor($r('app.color.brand'))
+          .fontColor(this.accent.color)
           .backgroundColor($r('app.color.surface_card'))
           .border({ width: 1, color: $r('app.color.border') })
           .borderRadius(6)
@@ -239,7 +241,7 @@ export struct ReactionUsersSheet {
         LoadingProgress()
           .width(16)
           .height(16)
-          .color($r('app.color.brand'))
+          .color(this.accent.color)
         Text('正在加载更多')
           .fontSize(13)
           .fontColor($r('app.color.text_tertiary'))
@@ -250,7 +252,7 @@ export struct ReactionUsersSheet {
     } else if (this.loadMoreError.length > 0) {
       Button('加载失败，点击重试')
         .fontSize(13)
-        .fontColor($r('app.color.brand'))
+        .fontColor(this.accent.color)
         .width('100%')
         .height(54)
         .backgroundColor(Color.Transparent)
@@ -261,7 +263,7 @@ export struct ReactionUsersSheet {
       // 选中的分类可能在下一页暂时没有命中；保留显式入口，不能只依赖 Scroll 的重复触底回调。
       Button('继续加载')
         .fontSize(13)
-        .fontColor($r('app.color.brand'))
+        .fontColor(this.accent.color)
         .width('100%')
         .height(54)
         .backgroundColor(Color.Transparent)

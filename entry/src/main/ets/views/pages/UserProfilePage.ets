@@ -1,3 +1,4 @@
+import { DEFAULT_ACCENT, THEME_ACCENT_KEY, ThemeAccent } from '../../common/theme/ThemeAccent';
 import { Log } from '../../services/logging/Log';
 import { HdsNavigation, HdsNavigationTitleMode } from '@kit.UIDesignKit';
 import { AppConstants } from '../../common/constants/AppConstants';
@@ -92,6 +93,7 @@ const SEGMENT_LIKED: number = 3;
 // 书签(私有 403)、草稿/设置/登出(他人视角无意义)。故不复用「我的」页而单独成页。
 @Component
 export struct UserProfilePage {
+  @StorageProp(THEME_ACCENT_KEY) private accent: ThemeAccent = DEFAULT_ACCENT;
   // 窗口常驻全屏布局:内容层自行避让状态栏(背景层已天然铺满整屏,含状态栏条)。
   @StorageProp(SYS_TOP_INSET_KEY) private sysTopInset: number = 0;
   // 底部安全区（手势条）高度：自绘浮层要按它垫底，否则最后一行被系统条压住。
@@ -253,7 +255,7 @@ export struct UserProfilePage {
                   Text(option.label)
                     .fontSize(15)
                     .fontColor(option.current
-                      ? $r('app.color.ld_accent') : $r('app.color.text_primary'))
+                      ? this.accent.color : $r('app.color.text_primary'))
                     .width('100%')
                   Text(option.hint)
                     .fontSize(12)
@@ -267,7 +269,7 @@ export struct UserProfilePage {
                 if (option.current) {
                   SymbolGlyph($r('sys.symbol.checkmark'))
                     .fontSize(16)
-                    .fontColor([$r('app.color.ld_accent')])
+                    .fontColor([this.accent.color])
                 }
               }
               .width('100%')
@@ -451,20 +453,20 @@ export struct UserProfilePage {
           LoadingProgress()
             .width(16)
             .height(16)
-            .color(this.isFollowing ? $r('app.color.ld_accent') : $r('app.color.text_body'))
+            .color(this.isFollowing ? this.accent.color : $r('app.color.text_body'))
             .margin({ right: 7 })
         } else {
           FaIconView({
             icon: this.faIcon(this.isFollowing ? 'user-check' : 'user-plus'),
             iconSize: 15,
-            color: this.isFollowing ? $r('app.color.ld_accent') : $r('app.color.text_body')
+            color: this.isFollowing ? this.accent.color : $r('app.color.text_body')
           })
             .margin({ right: 7 })
         }
         Text(this.isFollowing ? '已关注' : '关注')
           .fontSize(15)
           .fontWeight(FontWeight.Medium)
-          .fontColor(this.isFollowing ? $r('app.color.ld_accent') : $r('app.color.text_body'))
+          .fontColor(this.isFollowing ? this.accent.color : $r('app.color.text_body'))
           .maxLines(1)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
       }
@@ -489,14 +491,14 @@ export struct UserProfilePage {
           FaIconView({
             icon: this.faIcon('circle-check'),
             iconSize: 15,
-            color: $r('app.color.ld_accent')
+            color: this.accent.color
           })
             .margin({ right: 7 })
         }
         Text(this.endorsedCount > 0 ? `已认可 · ${this.endorsedCount}` : '认可')
           .fontSize(15)
           .fontWeight(FontWeight.Medium)
-          .fontColor(this.endorsedCount > 0 ? $r('app.color.ld_accent') : $r('app.color.text_body'))
+          .fontColor(this.endorsedCount > 0 ? this.accent.color : $r('app.color.text_body'))
           .maxLines(1)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
       }
@@ -528,7 +530,7 @@ export struct UserProfilePage {
           LoadingProgress()
             .width(20)
             .height(20)
-            .color($r('app.color.ld_accent'))
+            .color(this.accent.color)
           Text('加载可认可的类别')
             .fontSize(14)
             .fontColor($r('app.color.text_secondary'))
@@ -550,7 +552,7 @@ export struct UserProfilePage {
             Row() {
               Checkbox()
                 .select(this.endorseSelectedIds.includes(category.id))
-                .selectedColor($r('app.color.ld_accent'))
+                .selectedColor(this.accent.color)
                 .onChange((checked: boolean) => {
                   this.toggleEndorseSelection(category.id, checked);
                 })
@@ -573,7 +575,7 @@ export struct UserProfilePage {
           Button('认可', { type: ButtonType.Capsule, stateEffect: true })
             .fontSize(15)
             .fontColor(Color.White)
-            .backgroundColor($r('app.color.ld_accent'))
+            .backgroundColor(this.accent.fill)
             .enabled(this.endorseSelectedIds.length > 0 && !this.endorseSubmitting)
             .opacity(this.endorseSelectedIds.length > 0 && !this.endorseSubmitting ? 1 : 0.5)
             .padding({ left: 28, right: 28 })
@@ -693,7 +695,7 @@ export struct UserProfilePage {
           }
         }
         .height(32)
-        .backgroundColor($r('app.color.ld_accent'))
+        .backgroundColor(this.accent.fill)
         .padding({ left: 14, right: 14 })
         .onClick(() => {
           this.openPrivateMessage();
@@ -721,10 +723,10 @@ export struct UserProfilePage {
       // 资料设置里的「网站」:官网用户卡片单独一行,App 此前整个字段都没取。
       if (this.getWebsiteName().length > 0) {
         Row() {
-          FaIconView({ icon: this.faIcon('link'), iconSize: 12, color: $r('app.color.brand') })
+          FaIconView({ icon: this.faIcon('link'), iconSize: 12, color: this.accent.color })
           Text(this.getWebsiteName())
             .fontSize(13)
-            .fontColor($r('app.color.brand'))
+            .fontColor(this.accent.color)
             .maxLines(1)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
             .margin({ left: 6 })
@@ -770,7 +772,7 @@ export struct UserProfilePage {
           LoadingProgress()
             .width(16)
             .height(16)
-            .color($r('app.color.ld_accent'))
+            .color(this.accent.color)
           Text('正在加载论坛数据')
             .fontSize(13)
             .fontColor($r('app.color.text_secondary'))
@@ -798,7 +800,7 @@ export struct UserProfilePage {
       Span(' ')
     } else if (token.type === RichInlineType.LINK && token.href && token.href.length > 0) {
       Span(token.text)
-        .fontColor($r('app.color.brand'))
+        .fontColor(this.accent.color)
         .onClick(() => {
           this.openProfileLink(token.href as string);
         })
@@ -903,7 +905,7 @@ export struct UserProfilePage {
   private PluginEntry(iconId: string, label: string, kind: string, available: boolean) {
     Column() {
       Row({ space: 5 }) {
-        FaIconView({ icon: this.faIcon(iconId), color: kind === 'solved' ? $r('app.color.ld_success') : $r('app.color.ld_accent'), iconSize: 13 })
+        FaIconView({ icon: this.faIcon(iconId), color: kind === 'solved' ? $r('app.color.ld_success') : this.accent.color, iconSize: 13 })
         Text(label)
           .fontSize(14)
           .fontColor($r('app.color.text_primary'))
@@ -950,7 +952,7 @@ export struct UserProfilePage {
         // 左右/下内边距同时把点击热区做大(原先只有文字那点大小,太难点)。
         Text('全部 ›')
           .fontSize(13)
-          .fontColor($r('app.color.ld_accent'))
+          .fontColor(this.accent.color)
           .padding({ left: 14, right: 2, bottom: 7 })
           .onClick(() => {
             this.openSegmentAll();
@@ -976,7 +978,7 @@ export struct UserProfilePage {
       // 选中下划线:未选中时同色透明占位,保证三个 tab 基线一致。
       Divider()
         .strokeWidth(2)
-        .color(this.selectedSegment === index ? $r('app.color.ld_accent') : Color.Transparent)
+        .color(this.selectedSegment === index ? this.accent.color : Color.Transparent)
         .width(label.length * 15)
         .margin({ top: 5 })
     }
@@ -1347,7 +1349,7 @@ export struct UserProfilePage {
   private RetryHint(message: string, onRetry: () => void) {
     Text(message)
       .fontSize(13)
-      .fontColor($r('app.color.ld_accent'))
+      .fontColor(this.accent.color)
       .width('100%')
       .constraintSize({ minHeight: 44 })
       .padding({ left: CARD_PADDING, right: CARD_PADDING, top: 10, bottom: 10 })
@@ -1364,7 +1366,7 @@ export struct UserProfilePage {
       Blank()
       Text(more)
         .fontSize(12)
-        .fontColor($r('app.color.ld_accent'))
+        .fontColor(this.accent.color)
         .onClick(() => {
           onMore();
         })

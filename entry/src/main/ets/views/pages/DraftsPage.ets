@@ -1,3 +1,4 @@
+import { DEFAULT_ACCENT, THEME_ACCENT_KEY, ThemeAccent } from '../../common/theme/ThemeAccent';
 import { Log } from '../../services/logging/Log';
 import { HdsNavigation, HdsNavigationTitleMode } from '@kit.UIDesignKit';
 import { AppConstants } from '../../common/constants/AppConstants';
@@ -38,11 +39,13 @@ const DRAFT_REFRESH_DELAY_MS: number = 320;
 
 @Component
 export struct DraftsPage {
+  @StorageProp(THEME_ACCENT_KEY) private accent: ThemeAccent = DEFAULT_ACCENT;
   // 窗口常驻全屏布局:根列自行避让状态栏(padding 在带背景的根列上,背景填满状态栏条)。
   @StorageProp(SYS_TOP_INSET_KEY) private sysTopInset: number = 0;
   bridge: JsonNetworkClient | undefined = undefined;
   isArkWebReady: boolean = false;
   username: string = '';
+  recoveryUserId: number = 0;
   // 纯透传给续写用的 ComposerPage:它的预览要靠这条委托才播得了站内音视频。
   // 本页只持有 JsonNetworkClient 接口,拿不到 downloadMedia,故由 RootTabPage 注入。
   onResolveMedia: (url: string) => Promise<string> = () => Promise.reject(new Error('媒体下载未接入'));
@@ -120,6 +123,7 @@ export struct DraftsPage {
       if (this.showComposer) {
         ComposerPage({
           bridge: this.bridge,
+          draftOwnerUserId: this.recoveryUserId,
           isArkWebReady: this.isArkWebReady,
           onResolveMedia: this.onResolveMedia,
           headerTitle: '继续编辑',
@@ -273,8 +277,8 @@ export struct DraftsPage {
       Row() {
         Text(this.actionLabel(item.action))
           .fontSize(11)
-          .fontColor($r('app.color.ld_accent'))
-          .backgroundColor($r('app.color.info_soft_bg'))
+          .fontColor(this.accent.color)
+          .backgroundColor(this.accent.surface)
           .borderRadius(4)
           .padding({ left: 6, right: 6, top: 2, bottom: 2 })
 

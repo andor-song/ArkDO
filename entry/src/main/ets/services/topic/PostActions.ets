@@ -31,6 +31,7 @@ export class PostActions {
   private toast: ToastFn;
   private getFallbackTopicId: TopicContextFn;
   private getSlug: () => string | undefined;
+  private pendingPolls: Set<string> = new Set<string>();
 
   constructor(getBridge: BridgeFn, toast: ToastFn,
     getFallbackTopicId: TopicContextFn, getSlug: () => string | undefined) {
@@ -58,45 +59,44 @@ export class PostActions {
 
   // 投票:先乐观更新模型,再发 PUT;成功用服务端真实值校正模型并回传给 PollView,失败回滚并回传 null。
   async vote(post: TopicPost, poll: Poll, optionIds: string[]): Promise<PollVoteResult | null> {
-    // 未登录:拦截并弹登录页,不做乐观更新也不发请求(投票)。
-    if (!LoginGate.ensureLoggedIn()) {
-      return null;
-    }
-    const snapshot: PollSnapshot = PollMutation.snapshot(poll);
-    PollMutation.applyVote(poll, optionIds);
-
-    const result: NetworkResult<PollVoteResult> =
-      await new TopicService(this.getBridge()).votePoll(post.id, this.resolveTopicId(post), poll.name, optionIds);
-
-    if (result.success && result.data) {
-      PollMutation.applyServerResult(poll, result.data);
-      return result.data;
-    }
-    Log.i(`${LOG_TAG} vote failed postId=${post.id} poll=${poll.name} status=${result.statusCode}, rollback`);
-    PollMutation.restore(poll, snapshot);
-    this.toast('投票失败，请稍后重试', 1500);
-    return null;
+    return this.submitPoll(post, poll, optionIds);
   }
 
-  // 撤销投票:先乐观更新模型,再发 DELETE;成功用服务端真实值校正模型并回传,失败回滚并回传 null。
   async removeVote(post: TopicPost, poll: Poll): Promise<PollVoteResult | null> {
-    // 未登录:拦截并弹登录页,不做乐观更新也不发请求(撤销投票)。
-    if (!LoginGate.ensureLoggedIn()) {
+    return this.submitPoll(post, poll);
+  }
+
+  private async submitPoll(post: TopicPost, poll: Poll, optionIds?: string[]): Promise<PollVoteResult | null> {
+    const topicId: number = this.resolveTopicId(post);
+    const pollName: string = poll.name;
+    const key: string = `${topicId}:${post.id}:${pollName}`;
+    if (this.pendingPolls.has(key) || !LoginGate.ensureLoggedIn()) {
       return null;
     }
     const snapshot: PollSnapshot = PollMutation.snapshot(poll);
-    PollMutation.applyRemove(poll);
-
-    const result: NetworkResult<PollVoteResult> =
-      await new TopicService(this.getBridge()).removePollVote(post.id, this.resolveTopicId(post), poll.name);
-
-    if (result.success && result.data) {
-      PollMutation.applyServerResult(poll, result.data);
-      return result.data;
+    this.pendingPolls.add(key);
+    let result: NetworkResult<PollVoteResult> | undefined;
+    try {
+      const service: TopicService = new TopicService(this.getBridge());
+      if (optionIds !== undefined) {
+        PollMutation.applyVote(poll, optionIds);
+        result = await service.votePoll(post.id, topicId, pollName, optionIds);
+      } else {
+        PollMutation.applyRemove(poll);
+        result = await service.removePollVote(post.id, topicId, pollName);
+      }
+      if (result.success && result.data) {
+        PollMutation.applyServerResult(poll, result.data);
+        return result.data;
+      }
+    } catch (_error) {
+      // 请求拒绝也要恢复模型，避免楼层重新挂载时读到尚未确认的票数。
+    } finally {
+      this.pendingPolls.delete(key);
     }
-    Log.i(`${LOG_TAG} remove vote failed postId=${post.id} poll=${poll.name} status=${result.statusCode}, rollback`);
     PollMutation.restore(poll, snapshot);
-    this.toast('撤销投票失败，请稍后重试', 1500);
+    Log.i(`${LOG_TAG} poll write failed postId=${post.id} status=${result?.statusCode ?? 0}, rollback`);
+    this.toast(optionIds !== undefined ? '投票失败，请稍后重试' : '撤销投票失败，请稍后重试', 1500);
     return null;
   }
 

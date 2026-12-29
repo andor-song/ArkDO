@@ -73,6 +73,7 @@ function fixture(overrides = {}) {
   const render = vm.runInContext(stripTypeScriptTypes(`(function() { ${lower(body)} })`,
     { mode: 'transform' }), context);
   const page = {
+    accent: { color: '#1264C5' },
     summaryVisible: true, title: '《秘密花园园丁邀请函》', showBadges: true,
     category: { id: 1, name: '运营反馈' }, parentCategory: undefined, tags: [{ name: '公告' }],
     solved: false, bookmarked: false, bookmarkLoading: false,
@@ -151,4 +152,13 @@ test('unknown notification level leaves bookmark and more actions available', ()
   assert.equal(buttons.length, 2);
   for (const button of buttons) button.props.onClick();
   assert.deepEqual(view.actions, ['bookmark', 'more']);
+});
+
+test('busy bookmark and notification buttons cannot issue a second action and more stays usable', () => {
+  const view = fixture({ notificationLoading: true, bookmarkLoading: true });
+  view.render();
+  const buttons = view.nodes.filter(node => node.type === 'Button');
+  for (const button of buttons) if (button.props.enabled !== false) button.props.onClick();
+  assert.deepEqual(view.actions, ['more']);
+  assert.ok(buttons.every(b => b.props.accessibilityText && b.props.width >= 40 && b.props.height >= 40));
 });

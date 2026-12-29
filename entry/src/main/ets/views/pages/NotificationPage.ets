@@ -1,8 +1,9 @@
+import { DEFAULT_ACCENT, THEME_ACCENT_KEY, ThemeAccent } from '../../common/theme/ThemeAccent';
 import { Log } from '../../services/logging/Log';
 import { HdsNavigation, HdsNavigationTitleMode } from '@kit.UIDesignKit';
 import { NotificationItem } from '../../models/Notification';
 import { NotificationApi } from '../../services/notification/NotificationApi';
-import { NotificationEventBus } from '../../services/notification/NotificationEventBus';
+import { NotificationEventBus, NotificationSnapshot } from '../../services/notification/NotificationEventBus';
 import {
   NOTIFICATION_FILTER_ALL, NOTIFICATION_FILTER_OPTIONS, NotificationFilterOption,
   notificationFilterTypeNames
@@ -37,6 +38,7 @@ const CHIP_STRIP_HEIGHT: number = 38;
 
 @Component
 export struct NotificationPage {
+  @StorageProp(THEME_ACCENT_KEY) private accent: ThemeAccent = DEFAULT_ACCENT;
   // 宽屏(平板横屏 Split 双栏)下底部导航栏隐藏,列表尾部不再让位(BOTTOM_TAB_BAR_HEIGHT)。
   @StorageProp(APP_IS_WIDE_STORAGE_KEY) private appIsWide: boolean = false;
   // 窗口常驻全屏布局:根列自行避让状态栏(padding 在带背景的根列上,背景填满状态栏条)。
@@ -47,6 +49,7 @@ export struct NotificationPage {
   username: string = '';
   embedded: boolean = false;
   @Prop @Watch('onRefreshRequested') refreshVersion: number = 0;
+  @Prop @Watch('onMarkAllRequested') markAllVersion: number = 0;
   onBack: () => void = () => {};
   // postNumber:通知指向的具体楼层,详情页据此定位并高亮;无楼层的通知(徽章等)为 undefined。
   onOpenTopic: (topicId: number, slug: string | undefined, title: string, postNumber?: number) => void = () => {};
@@ -68,6 +71,9 @@ export struct NotificationPage {
   // 未登录态:通知接口是登录专享(403 not_logged_in),此时显示「去登录」引导而不是「加载失败」。
   @State private notLoggedIn: boolean = false;
   private api?: NotificationApi = undefined;
+  private pendingReads: Set<number> = new Set<number>();
+  private pendingBadge?: NotificationSnapshot = undefined;
+  @State private markingAll: boolean = false;
   private loading: boolean = false;
   private mounted: boolean = false;
   private requestVersion: number = 0;
@@ -103,6 +109,10 @@ export struct NotificationPage {
 
   aboutToDisappear(): void {
     this.mounted = false;
+    this.api = undefined;
+    this.pendingReads.clear();
+    this.pendingBadge = undefined;
+    this.markingAll = false;
     this.requestVersion++;
     this.pendingReload = false;
     this.loading = false;
@@ -114,6 +124,12 @@ export struct NotificationPage {
 
   private onRefreshRequested(): void {
     this.loadInitial();
+  }
+
+  private onMarkAllRequested(): void {
+    if (this.markAllVersion > 0) {
+      this.markAllRead();
+    }
   }
 
   build() {
@@ -143,7 +159,7 @@ export struct NotificationPage {
               content: {
                 icon: $r('sys.symbol.checkmark'),
                 label: '全部已读',
-                isEnabled: true,
+                isEnabled: !this.markingAll,
                 action: () => {
                   this.markAllRead();
                 }
@@ -235,7 +251,6 @@ export struct NotificationPage {
                   isLoading: this.isLoadingMore,
                   hasMore: this.hasMore,
                   endText: '已到底',
-                  accentColor: $r('app.color.brand'),
                   textColor: $r('app.color.text_secondary')
                 })
               }
@@ -286,8 +301,9 @@ export struct NotificationPage {
         Row() {
           Blank()
           Button('全部已读')
+            .enabled(!this.markingAll)
             .fontSize(13)
-            .fontColor($r('app.color.ld_accent'))
+            .fontColor(this.accent.color)
             .backgroundColor(Color.Transparent)
             .onClick(() => { this.markAllRead(); })
         }
@@ -488,16 +504,10 @@ export struct NotificationPage {
     this.loadInitial();
   }
 
-  // 点某行:标记已读(本地即时改 + 发请求 + 让角标跟着减一条) → 按通知类型分流跳转。
+  // 跳转不必等网络；只有服务端确认后才改行状态和角标。
   private handleItemClick(item: NotificationItem): void {
     if (!item.read) {
-      this.setRead(item.id);
-      // 角标跟着减一条:服务端未读数就是「逐条 read=false 的条数」,读掉一条该少一条。
-      // decrementUnread 自带 0/空窗保护(还没拿到权威值时不乱减),所以这里可以放心调。
-      NotificationEventBus.decrementUnread(item.highPriority === true);
-      if (this.api) {
-        this.api.markRead(item.id);
-      }
+      this.markOneRead(item);
     }
     const target: NotificationTarget = resolveNotificationTarget(item);
     if (target.kind === NotificationTargetKind.CHAT && target.channelId !== undefined) {
@@ -521,6 +531,34 @@ export struct NotificationPage {
     promptToast(this.getUIContext(), '这条通知没有可打开的页面', TOAST_SHORT_MS);
   }
 
+  private async markOneRead(item: NotificationItem): Promise<void> {
+    const api = this.api;
+    if (!this.mounted || !api || this.markingAll || this.pendingReads.has(item.id)) return;
+    const owner: string = this.username;
+    if (this.pendingReads.size === 0) this.pendingBadge = NotificationEventBus.current();
+    this.pendingReads.add(item.id);
+    let ok: boolean = false;
+    try {
+      ok = await api.markRead(item.id);
+    } catch (_) {
+      ok = false;
+    } finally {
+      if (this.api === api) this.pendingReads.delete(item.id);
+    }
+    if (!this.mounted || this.api !== api || owner !== this.username) return;
+    if (!ok) {
+      promptToast(this.getUIContext(), '未能标为已读，请稍后重试', TOAST_SHORT_MS);
+      return;
+    }
+    this.setRead(item.id);
+    // 同时点多行时允许本批次连续扣减；轮询或实时推送发布了更新的数字则以它为准。
+    if (this.pendingBadge === NotificationEventBus.current()) {
+      NotificationEventBus.decrementUnread(item.highPriority === true);
+      this.pendingBadge = NotificationEventBus.current();
+    }
+    if (this.loading) this.pendingReload = true;
+  }
+
   private setRead(id: number): void {
     const next: NotificationItem[] = [];
     for (let index: number = 0; index < this.items.length; index++) {
@@ -535,8 +573,35 @@ export struct NotificationPage {
   }
 
   private async markAllRead(): Promise<void> {
-    // 未登录:拦截并弹登录页,不发请求(全部标记已读)。
-    if (!LoginGate.ensureLoggedIn()) {
+    const api = this.api;
+    if (!this.mounted || !api || this.markingAll || !LoginGate.ensureLoggedIn()) return;
+    if (this.pendingReads.size > 0) {
+      promptToast(this.getUIContext(), '正在更新已读状态，请稍后重试', TOAST_SHORT_MS);
+      return;
+    }
+    const owner: string = this.username;
+    const badge = NotificationEventBus.current();
+    const rows = this.items;
+    this.markingAll = true;
+    let ok: boolean = false;
+    try {
+      ok = await api.markAllRead();
+    } catch (_) {
+      ok = false;
+    } finally {
+      if (this.api === api) this.markingAll = false;
+    }
+    if (!this.mounted || this.api !== api || owner !== this.username) return;
+    if (!ok) {
+      promptToast(this.getUIContext(), '未能全部标为已读，请稍后重试', TOAST_SHORT_MS);
+      return;
+    }
+    // 期间若有新提醒、刷新或切换筛选，不要把新快照也清零。
+    if (NotificationEventBus.current() === badge) {
+      NotificationEventBus.publish({ unread: 0, highPriority: 0 });
+    }
+    if (this.items !== rows || this.loading) {
+      this.loadInitial();
       return;
     }
     const next: NotificationItem[] = [];
@@ -544,10 +609,6 @@ export struct NotificationPage {
       next.push(this.items[index].read ? this.items[index] : this.cloneRead(this.items[index]));
     }
     this.items = next;
-    NotificationEventBus.publish({ unread: 0, highPriority: 0 });
-    if (this.api) {
-      await this.api.markAllRead();
-    }
   }
 
   private cloneRead(src: NotificationItem): NotificationItem {
@@ -593,7 +654,7 @@ export struct NotificationPage {
         .fontSize(15)
         .fontWeight(FontWeight.Medium)
         .fontColor(Color.White)
-        .backgroundColor($r('app.color.ld_accent'))
+        .backgroundColor(this.accent.fill)
         .height(42)
         .padding({ left: 44, right: 44 })
         .borderRadius(21)

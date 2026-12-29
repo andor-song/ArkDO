@@ -1,3 +1,4 @@
+import { DEFAULT_ACCENT, THEME_ACCENT_KEY, ThemeAccent } from '../../common/theme/ThemeAccent';
 import { FaIconDefinition, FaIconView, getFaIcon } from './FaIcon';
 
 const SMALL_RADIUS: number = 10;
@@ -15,6 +16,7 @@ const LINK_ICON_SIZE: number = 11;
 // 想彻底不看走设置页-通知与提醒里的总开关。
 @Component
 export struct LotteryNoticeCard {
+  @StorageProp(THEME_ACCENT_KEY) private accent: ThemeAccent = DEFAULT_ACCENT;
   // 点「查看官方公告」:上抛给页面走站内链接路由,直开原生详情页(不落 WebView)。
   onOpenAnnouncement: () => void = () => {};
 
@@ -91,11 +93,11 @@ export struct LotteryNoticeCard {
               Text('查看官方公告')
                 .fontSize(13)
                 .fontWeight(FontWeight.Medium)
-                .fontColor($r('app.color.ld_accent'))
+                .fontColor(this.accent.color)
 
               FaIconView({
                 icon: this.faIcon('arrow-right'),
-                color: $r('app.color.ld_accent'),
+                color: this.accent.color,
                 iconSize: LINK_ICON_SIZE
               })
                 .margin({ left: 5 })
@@ -118,7 +120,7 @@ export struct LotteryNoticeCard {
       .borderRadius(SMALL_RADIUS)
     }
     .width('100%')
-    .padding({ left: 10, right: 10, top: 12, bottom: 4 })
+    .padding({ left: 16, right: 16, top: 12, bottom: 4 })
   }
 
   @Builder

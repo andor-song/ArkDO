@@ -1,3 +1,4 @@
+import { DEFAULT_ACCENT, THEME_ACCENT_KEY, ThemeAccent } from '../../common/theme/ThemeAccent';
 // 分页列表的尾行:加载中转圈 + 「上拉加载更多 / 没有更多了」。
 //
 // 抽取前这 17 行在 6 个分页页面里逐字复制(其中 5 份完全一致)。
@@ -9,6 +10,7 @@
 // 因此 message 也走 @Prop:不传时按 hasMore 显示默认文案,传了就用运行期文案。
 @Component
 export struct ListFooter {
+  @StorageProp(THEME_ACCENT_KEY) private accent: ThemeAccent = DEFAULT_ACCENT;
   @Prop isLoading: boolean = false;
   @Prop hasMore: boolean = true;
   // 到底时的文案。通知页历史上用的是「已到底」,与其余页不同;
@@ -16,7 +18,6 @@ export struct ListFooter {
   endText: string = '没有更多了';
   // 运行期覆盖文案(首页刷新失败/准备环境等非「加载中/到底」态)。
   @Prop message: string = '';
-  accentColor: Resource = $r('app.color.brand');
   textColor: Resource = $r('app.color.text_faint');
   // 加载失败/访问验证等需要警示色时,覆盖默认灰字(首页挑战态用 warning 色)。
   messageColor: Resource = $r('app.color.text_faint');
@@ -27,7 +28,7 @@ export struct ListFooter {
         LoadingProgress()
           .width(18)
           .height(18)
-          .color(this.accentColor)
+          .color(this.accent.color)
           .margin({ right: 8 })
       }
       Text(this.displayMessage())

@@ -1,11 +1,10 @@
 import { common } from '@kit.AbilityKit';
 import { preferences } from '@kit.ArkData';
-import { Log } from '../logging/Log';
+import { PushSecretStore } from './PushSecretStore';
 import { PushRelayRegistration } from './PushSubscriptionService';
 import { SiteScope } from '../site/SiteScope';
 import { AppConstants, LINUX_DO_HOST } from '../../common/constants/AppConstants';
 
-const LOG_TAG: string = '[ArkDO][PushStore]';
 const PREF_STORE_NAME: string = 'app_settings';
 const PREF_KEY_PREFIX: string = 'push_subscription_user_';
 
@@ -53,16 +52,46 @@ interface StoredPushSubscriptionPayload {
 }
 
 export class PushSubscriptionStore {
+  private static migrated: boolean = false;
+
+  // 旧键原地保护，不改变归属。同步读取不触发迁移，失败由下一次前台重试。
+  static async migrate(context: common.Context): Promise<void> {
+    if (PushSubscriptionStore.migrated) { return; }
+    const store: preferences.Preferences = PushSubscriptionStore.store(context);
+    try {
+      const keys: string[] = Object.keys(store.getAllSync());
+      for (const key of keys) {
+        if (!key.startsWith(PREF_KEY_PREFIX)) { continue; }
+        const raw: string = store.getSync(key, '') as string;
+        if (raw && !PushSecretStore.isReference(raw)) {
+          const payload: StoredPushSubscriptionPayload = JSON.parse(raw) as StoredPushSubscriptionPayload;
+          if (payload.desiredEnabled || payload.subId || payload.endpoint || payload.p256dh || payload.auth) {
+            await PushSecretStore.replace(store, key, raw);
+          }
+        }
+      }
+    } catch (_) { throw new Error('推送订阅迁移未完成'); }
+    PushSubscriptionStore.migrated = true;
+  }
+
   static get(context: common.Context, userId: number, host: string = AppConstants.HOST): StoredPushSubscription {
     try {
-      let raw: string = PushSubscriptionStore.store(context).getSync(SiteScope.keyFor(`${PREF_KEY_PREFIX}${userId}`, host), '') as string;
-      if (raw.length === 0 && host === AppConstants.HOST) {
-        raw = PushSubscriptionStore.readLegacyRecord(context, userId);
+      const store: preferences.Preferences = PushSubscriptionStore.store(context);
+      let key: string = SiteScope.keyFor(`${PREF_KEY_PREFIX}${userId}`, host);
+      let raw: string = store.getSync(key, '') as string;
+      if (raw.length === 0 && host === AppConstants.HOST && canAdoptLegacySubscription(host)) {
+        key = legacyPushSubscriptionKey(userId);
+        raw = store.getSync(key, '') as string;
       }
       if (raw.length === 0) {
         return PushSubscriptionStore.empty();
       }
-      const payload: StoredPushSubscriptionPayload = JSON.parse(raw) as StoredPushSubscriptionPayload;
+      const payload: StoredPushSubscriptionPayload = JSON.parse(PushSecretStore.read(key, raw)) as StoredPushSubscriptionPayload;
+      if (typeof payload.desiredEnabled !== 'boolean' || (payload.desiredEnabled &&
+        (!payload.endpoint || !payload.p256dh || !payload.auth || typeof payload.endpoint !== 'string' ||
+          typeof payload.p256dh !== 'string' || typeof payload.auth !== 'string'))) {
+        throw new Error('推送订阅记录不完整');
+      }
       return {
         desiredEnabled: payload.desiredEnabled === true,
         subId: typeof payload.subId === 'string' ? payload.subId : '',
@@ -71,9 +100,8 @@ export class PushSubscriptionStore {
         auth: typeof payload.auth === 'string' ? payload.auth : '',
         updatedAt: typeof payload.updatedAt === 'number' ? payload.updatedAt : 0
       };
-    } catch (err) {
-      Log.i(`${LOG_TAG} read failed userId=${userId} error=${JSON.stringify(err)}`);
-      return PushSubscriptionStore.empty();
+    } catch (_) {
+      throw new Error('推送订阅读取失败，请保留数据，解锁设备后重试');
     }
   }
 
@@ -115,36 +143,10 @@ export class PushSubscriptionStore {
   private static async save(context: common.Context, userId: number, value: StoredPushSubscription, host: string): Promise<void> {
     const store: preferences.Preferences = PushSubscriptionStore.store(context);
     const key: string = SiteScope.keyFor(`${PREF_KEY_PREFIX}${userId}`, host);
-    let previous: string = '';
-    let changed: boolean = false;
     try {
-      previous = store.getSync(key, '') as string;
-      store.putSync(key, JSON.stringify(value));
-      changed = true;
-      await store.flush();
+      await PushSecretStore.replace(store, key, JSON.stringify(value), value.desiredEnabled);
     } catch (_) {
-      if (changed) {
-        try { store.putSync(key, previous); } catch (_) {}
-      }
       throw new Error('推送开关未能保存，请重试');
-    }
-  }
-
-  /**
-   * 读取多站分键之前的 Linux.DO 记录。没有原中继来源，协调器会保留并提示人工核对，
-   * 不猜测新地址退订；同步 get 也不再发起无法确认成功的异步迁移或清空旧键。
-   */
-  private static readLegacyRecord(context: common.Context, userId: number): string {
-    if (!canAdoptLegacySubscription(AppConstants.HOST)) {
-      return '';
-    }
-    try {
-      const store: preferences.Preferences = PushSubscriptionStore.store(context);
-      const legacyKey: string = legacyPushSubscriptionKey(userId);
-      return store.getSync(legacyKey, '') as string;
-    } catch (err) {
-      Log.i(`${LOG_TAG} legacy read failed userId=${userId}`);
-      return '';
     }
   }
 

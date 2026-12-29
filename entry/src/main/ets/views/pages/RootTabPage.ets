@@ -3,7 +3,7 @@ import { AppConstants } from '../../common/constants/AppConstants';
 import { APP_IS_WIDE_STORAGE_KEY, APP_SPLIT_NAV_BAR_WIDTH_STORAGE_KEY, BreakpointManager,
   SPLIT_NAV_BAR_MAX_WIDTH } from '../../common/utils/BreakpointManager';
 import { ActivityRouteParam, AppRouteName, BadgesRouteParam, BookmarksRouteParam, buildActivityRouteParam, buildBadgesRouteParam, buildBookmarksRouteParam, buildDraftsRouteParam, buildDohSettingsRouteParam, buildMuteSettingsRouteParam, isMuteSettingsRouteParam, MuteSettingsRouteParam, buildFollowingFeedRouteParam, isFollowingFeedRouteParam, FollowingFeedRouteParam, buildStorageSettingsRouteParam, buildPmComposeRouteParam, isPmComposeRouteParam, PmComposeRouteParam, buildPushSettingsRouteParam, buildNetworkSettingsRouteParam, buildDiagnosticsSettingsRouteParam, buildReadingFontSizeSettingsRouteParam,
-  buildTopicListStyleSettingsRouteParam, buildLevelProgressRouteParam, buildNotificationsRouteParam, buildProfileEditRouteParam, buildProfileRouteParam, buildReadTopicsRouteParam, buildSettingsRouteParam, buildSolvedRouteParam, buildTopicDetailRouteParam, buildTopicDetailDraftRouteParam, buildTopicDetailEditDraftRouteParam, buildUserHistoryRouteParam, buildUserProfileRouteParam, buildWebRouteParam, isActivityRouteParam, isBadgesRouteParam, isBookmarksRouteParam, isDraftsRouteParam, DraftsRouteParam, isProfileEditRouteParam, isSolvedRouteParam, isTopicDetailRouteParam, isUserHistoryRouteParam, isUserProfileRouteParam, isWebRouteParam, LevelProgressRouteParam, ProfileEditRouteParam, SolvedRouteParam, TopicDetailRouteParam, UserHistoryRouteParam, UserProfileRouteParam, WebRouteParam, FollowListRouteParam, buildFollowListRouteParam, isFollowListRouteParam, buildMessagesRouteParam, isMessagesRouteParam, ChatRouteParam, buildChatRouteParam, isChatRouteParam } from '../../navigation/AppRoutes';
+  buildTopicListStyleSettingsRouteParam, buildLevelProgressRouteParam, buildCategoriesRouteParam, buildNotificationsRouteParam, buildProfileEditRouteParam, buildProfileRouteParam, buildReadTopicsRouteParam, buildSettingsRouteParam, buildSolvedRouteParam, buildTopicDetailRouteParam, buildTopicDetailDraftRouteParam, buildTopicDetailEditDraftRouteParam, buildUserHistoryRouteParam, buildUserProfileRouteParam, buildWebRouteParam, isActivityRouteParam, isBadgesRouteParam, isBookmarksRouteParam, isDraftsRouteParam, DraftsRouteParam, isProfileEditRouteParam, isSolvedRouteParam, isTopicDetailRouteParam, isUserHistoryRouteParam, isUserProfileRouteParam, isWebRouteParam, CategoriesRouteParam, LevelProgressRouteParam, NotificationsRouteParam, ProfileEditRouteParam, ProfileRouteParam, SolvedRouteParam, TopicDetailRouteParam, UserHistoryRouteParam, UserProfileRouteParam, WebRouteParam, FollowListRouteParam, buildFollowListRouteParam, isFollowListRouteParam, ChatRouteParam, buildChatRouteParam, isChatRouteParam } from '../../navigation/AppRoutes';
 import { LinkRouter, LinkTarget, LinkTargetKind } from '../../services/content/LinkRouter';
 import { DownloadService } from '../../services/content/DownloadService';
 import { DownloadEventBus, DownloadResult } from '../../services/content/DownloadEventBus';
@@ -13,7 +13,8 @@ import { BusinessError } from '@kit.BasicServicesKit';
 import window from '@ohos.window';
 import { APP_IS_DARK_STORAGE_KEY } from '../../common/theme/ThemeManager';
 import { ImmersiveWindow } from '../../common/utils/ImmersiveWindow';
-import { Topic } from '../../models/Topic';
+import { Topic, TopicCategory, TopicTag } from '../../models/Topic';
+import { TopicListQuery, createDefaultTopicListQuery } from '../../services/topic/TopicListQuery';
 import { SidebarTag, User } from '../../models/User';
 import { ChallengeEventBus, ChallengeRequiredEvent } from '../../services/challenge/ChallengeEventBus';
 import { ChallengeRecoveryCoordinator } from '../../services/challenge/ChallengeRecoveryCoordinator';
@@ -54,7 +55,8 @@ import { ensureTagIconsLoaded } from '../components/TagIconRegistry';
 import { CfChallengePage } from './CfChallengePage';
 import { HomePage } from './HomePage';
 import { LoginPage } from './LoginPage';
-import { MessageCenterPage, MessageCenterSection, MessageCenterHostState } from './MessageCenterPage';
+import { CategoriesHostState, CategoriesPage } from './CategoriesPage';
+import { MessageCenterPage, MessageCenterHostState } from './MessageCenterPage';
 import { ProfilePage } from './ProfilePage';
 import { SettingsPage } from './SettingsPage';
 import { DohSettingsPage } from './DohSettingsPage';
@@ -68,7 +70,6 @@ import { TopicListStyleSettingsPage } from './TopicListStyleSettingsPage';
 import { ReadingFontSizeSettingsPage } from './ReadingFontSizeSettingsPage';
 import { DiagnosticsSettingsPage } from './DiagnosticsSettingsPage';
 import { CurrentSite } from '../../services/site/CurrentSite';
-import { ForumProvider } from '../../services/site/ForumProvider';
 import { EmojiCatalogService } from '../../services/content/EmojiCatalogService';
 import { SiteSwitchCoordinator } from '../../services/site/SiteSwitchCoordinator';
 import { LevelProgressPage } from './LevelProgressPage';
@@ -93,9 +94,11 @@ import { TopicDetailPage } from './TopicDetailPage';
 import { QUICK_ACTION_COMPOSE, QUICK_ACTION_NOTIFICATIONS, QUICK_ACTION_SEARCH, quickActionOfToken } from '../../services/quickaction/QuickAction';
 import { bumpTick, COMPOSER_OVERLAY_BACK_TICK_KEY, COMPOSER_OVERLAY_VISIBLE_KEY, DRAFTS_COMPOSER_BACK_TICK_KEY,
   DRAFTS_COMPOSER_VISIBLE_KEY, DRAFTS_REFRESH_TICK_KEY, IMAGE_VIEWER_BACK_TICK_KEY, IMAGE_VIEWER_VISIBLE_KEY,
-  HOME_COMPOSER_REQUEST_KEY, HOME_COMPOSER_VISIBLE_KEY, PROFILE_DRAFT_COUNT_KEY, PROFILE_PM_BACK_TICK_KEY, PROFILE_PM_VISIBLE_KEY,
+  HOME_COMPOSE_CATEGORY_ID_KEY, HOME_COMPOSER_REQUEST_KEY, HOME_COMPOSER_VISIBLE_KEY, HOME_PENDING_SCOPE_TICK_KEY,
+  PROFILE_DRAFT_COUNT_KEY, PROFILE_PM_BACK_TICK_KEY, PROFILE_PM_VISIBLE_KEY,
+  PROFILE_SCROLL_TOP_TICK_KEY,
   QUICK_ACTION_KEY, SEARCH_OVERLAY_BACK_TICK_KEY, SEARCH_OVERLAY_VISIBLE_KEY, SETTINGS_DOH_TICK,
-  CATEGORY_SHEET_VISIBLE_KEY, MESSAGE_CENTER_HOST_TICK } from '../../common/constants/StorageKeys';
+  CATEGORIES_HOST_TICK, CATEGORIES_SCROLL_TOP_TICK_KEY, CATEGORY_SHEET_VISIBLE_KEY, MESSAGE_CENTER_HOST_TICK } from '../../common/constants/StorageKeys';
 import { DraftEventBus } from '../../services/draft/DraftEventBus';
 import { WebViewPage } from './WebViewPage';
 import { showToast as promptToast } from '../../common/utils/Toast';
@@ -165,6 +168,7 @@ export struct RootTabPage {
   // && !左滑手势——避免用单一陈旧布尔(宽屏旋转、浮层开关、左滑中途都无法准确反应)。
   @State private showBottomTab: boolean = true;
   @State private bottomTabIndex: number = BottomTabId.HOME;
+  @State private homeTopRequest: number = 0;
   // 已注入 interception(避免重复设置)。
   private bottomTabInterceptionSet: boolean = false;
   // 首页分类筛选底部面板可见态镜像:面板打开期间底部 tab 栏让位(逻辑见 build() 合成条件)。
@@ -216,6 +220,9 @@ export struct RootTabPage {
     () => this.currentUser,
     () => this.bridge);
   private navPathStack: NavPathStack = new NavPathStack();
+  private pendingHomeScope?: TopicListQuery = undefined;
+  private activeHomeCategory?: TopicCategory = undefined;
+  private activeHomeTag?: TopicTag = undefined;
   private levelProgressScroller: Scroller = new Scroller();
   // LINUX DO Credit 页的滚动容器:HDS 宿主标题栏必须绑定页面滚动容器才能联动,故在此持有并注入。
   private ldcCreditScroller: Scroller = new Scroller();
@@ -576,6 +583,20 @@ export struct RootTabPage {
         Column() {
           BottomTabBar({
             current: this.bottomTabIndex,
+            onHomeReselect: () => {
+              if (this.navPathStack.size() === 0) {
+                this.homeTopRequest++;
+              }
+            },
+            onTabReselect: (tab: BottomTabId) => {
+              if (tab === BottomTabId.CATEGORIES) {
+                bumpTick(CATEGORIES_SCROLL_TOP_TICK_KEY);
+              } else if (tab === BottomTabId.NOTIFICATIONS) {
+                bumpTick(MESSAGE_CENTER_HOST_TICK);
+              } else if (tab === BottomTabId.PROFILE) {
+                bumpTick(PROFILE_SCROLL_TOP_TICK_KEY);
+              }
+            },
             onSelect: (tab: BottomTabId) => {
               this.handleBottomTabSelect(tab);
             }
@@ -801,7 +822,33 @@ export struct RootTabPage {
       }
       .hideTitleBar(true)
       .backgroundColor($r('app.color.page_bg'))
-    } else if (name === AppRouteName.NOTIFICATIONS || (name === AppRouteName.MESSAGES && isMessagesRouteParam(param))) {
+    } else if (name === AppRouteName.CATEGORIES) {
+      NavDestination() {
+        CategoriesPage({
+          bridge: this.bridge,
+          showBackButton: ((param as CategoriesRouteParam | undefined)?.source ?? '') !== 'bottomTab',
+          readHostState: () => this.readCategoriesHostState(),
+          onBack: () => {
+            this.popNavigation();
+          },
+          onSelectScope: (category?: TopicCategory, tag?: TopicTag) => {
+            this.applyCategoryScopeFromTab(category, tag);
+          },
+          onComposeInCategory: (category: TopicCategory) => {
+            this.composeInCategoryFromTab(category);
+          },
+          onOpenFollowingFeed: () => {
+            this.openFollowingFeed();
+          },
+          onRetryConnection: () => {
+            this.retryHostConnection();
+          }
+        })
+      }
+      .hideTitleBar(true)
+      .onShown(() => { bumpTick(CATEGORIES_HOST_TICK); })
+      .backgroundColor($r('app.color.page_bg'))
+    } else if (name === AppRouteName.NOTIFICATIONS) {
       NavDestination() {
         MessageCenterPage({
           bridge: this.bridge,
@@ -812,7 +859,7 @@ export struct RootTabPage {
           isCheckingSession: this.isCheckingSession,
           hasCheckedSession: this.hasCheckedSession,
           sessionCheckFailed: this.lastSessionCheckFailed,
-          initialSection: name === AppRouteName.MESSAGES ? MessageCenterSection.PRIVATE : MessageCenterSection.REMINDERS,
+          showBackButton: ((param as NotificationsRouteParam | undefined)?.source ?? '') !== 'bottomTab',
           readHostState: () => this.readMessageCenterHostState(),
           onBack: () => {
             this.popNavigation();
@@ -851,6 +898,7 @@ export struct RootTabPage {
           isLoggedIn: this.currentUser !== undefined,
           isCheckingSession: this.isCheckingSession,
           hasCheckedSession: this.hasCheckedSession,
+          showBackButton: ((param as ProfileRouteParam | undefined)?.source ?? '') !== 'bottomTab',
           onLoginClick: () => {
             this.openLoginPage();
           },
@@ -868,10 +916,6 @@ export struct RootTabPage {
           },
           onOpenDrafts: (username: string) => {
             this.navPathStack.pushPath(new NavPathInfo(AppRouteName.DRAFTS, buildDraftsRouteParam(username)));
-          },
-          // 兼容原私信入口,进入统一消息中心的「私信」分区;身份始终取当前账号。
-          onOpenMessages: (username: string) => {
-            this.navPathStack.pushPath(new NavPathInfo(AppRouteName.MESSAGES, buildMessagesRouteParam(username)));
           },
           onLogoutCleanup: () => {
             return this.pushCoordinator.disableForLogout();
@@ -963,9 +1007,6 @@ export struct RootTabPage {
           onBack: () => {
             this.popNavigation();
           },
-          onOpenUser: (username: string, displayName: string) => {
-            this.openUserProfile(username, displayName, '', 0);
-          },
           onOpenPush: () => {
             this.navPathStack.pushPath(new NavPathInfo(AppRouteName.PUSH_SETTINGS, buildPushSettingsRouteParam('settings')));
           },
@@ -1035,8 +1076,7 @@ export struct RootTabPage {
             this.navPathStack.pushPath(new NavPathInfo(AppRouteName.DOH_SETTINGS, buildDohSettingsRouteParam('settings')));
           },
           onActiveChallenge: () => {
-            // 主动过盾:直接打开交互式 CF 验证 sheet(绕过协调器静默阶段),过盾后刷新会话。
-            this.openChallengeSheet();
+            this.openChallengeSheet(true);
           }
         })
       }
@@ -1205,6 +1245,7 @@ export struct RootTabPage {
         DraftsPage({
           bridge: this.bridge,
           isArkWebReady: this.isArkWebReady,
+          recoveryUserId: this.currentUser?.id ?? 0,
           // 透传到续写编辑器的预览:站内音视频要经下载委托过盾才拿得到字节。
           onResolveMedia: (url: string): Promise<string> => {
             return this.bridge.downloadMedia(url);
@@ -1393,7 +1434,12 @@ export struct RootTabPage {
       // 双栏右详情栏的空占位:仅在宽屏未选帖子时垫在栈底,让右栏显示品牌空态而非系统默认空白。
       NavDestination() {
         Column() {
-          Text('ArkDO')
+          Image($r('app.media.app_logo'))
+            .width(64)
+            .height(64)
+            .margin({ bottom: 16 })
+            .accessibilityLevel('no')
+          Text(AppConstants.APP_NAME)
             .fontSize(30)
             .fontWeight(FontWeight.Bold)
             .fontColor($r('app.color.text_secondary'))
@@ -1493,6 +1539,7 @@ export struct RootTabPage {
   @Builder
   private HomeRoot() {
     HomePage({
+      homeTopRequest: this.homeTopRequest,
       bridge: this.bridge,
       isArkWebReady: this.isArkWebReady,
       hostReadyEpoch: this.hostReadyEpoch,
@@ -1532,6 +1579,19 @@ export struct RootTabPage {
       },
       onOpenSearch: () => {
         this.openSearch();
+      },
+      onOpenCategories: () => {
+        this.handleBottomTabSelect(BottomTabId.CATEGORIES);
+      },
+      readPendingScope: () => {
+        const pending: TopicListQuery | undefined = this.pendingHomeScope;
+        this.pendingHomeScope = undefined;
+        return pending;
+      },
+      onActiveScopeMirror: (category?: TopicCategory, tag?: TopicTag) => {
+        this.activeHomeCategory = category;
+        this.activeHomeTag = tag;
+        bumpTick(CATEGORIES_HOST_TICK);
       },
       onOpenFollowingFeed: () => {
         this.openFollowingFeed();
@@ -1656,7 +1716,7 @@ export struct RootTabPage {
     }
     if (target.kind === LinkTargetKind.TOPIC && target.topicId !== undefined) {
       Log.i(`${LOG_TAG} link -> native topic detail topicId=${target.topicId}`);
-      this.openTopicDetailById(target.topicId);
+      this.openTopicDetailById(target.topicId, undefined, undefined, target.postNumber, target.postNumber !== undefined);
       return;
     }
     if (target.kind === LinkTargetKind.USER && target.username !== undefined) {
@@ -1730,8 +1790,11 @@ export struct RootTabPage {
     }
     const context: common.UIAbilityContext | undefined =
       this.getUIContext().getHostContext() as common.UIAbilityContext | undefined;
+    const onFailure = (): void => { this.showToast('附件已下载，但无法打开文件'); };
     if (context) {
-      DownloadService.openWithSystem(context, result.filePath);
+      DownloadService.openWithSystem(context, result.filePath, onFailure);
+    } else {
+      onFailure();
     }
   }
 
@@ -1819,7 +1882,12 @@ export struct RootTabPage {
     // 一级 tab 的 NavDestination:显示并同步选中。其余一律隐藏。
     const ctx: NavDestinationContext = to as NavDestinationContext;
     const topName: string = ctx.pathInfo.name;
-    if (topName === AppRouteName.NOTIFICATIONS || topName === AppRouteName.MESSAGES) {
+    if (topName === AppRouteName.CATEGORIES) {
+      this.showBottomTab = true;
+      this.bottomTabIndex = BottomTabId.CATEGORIES;
+      return;
+    }
+    if (topName === AppRouteName.NOTIFICATIONS) {
       this.showBottomTab = true;
       this.bottomTabIndex = BottomTabId.NOTIFICATIONS;
       return;
@@ -1836,6 +1904,43 @@ export struct RootTabPage {
   // 这里只发内存变更信号,中心经 getter 读取根页的实时会话,不使用旧路由携带的用户名。
   private onMessageCenterHostChanged(): void {
     bumpTick(MESSAGE_CENTER_HOST_TICK);
+    bumpTick(CATEGORIES_HOST_TICK);
+  }
+
+  private readCategoriesHostState(): CategoriesHostState {
+    return {
+      isLoggedIn: this.currentUser !== undefined,
+      isArkWebReady: this.isArkWebReady,
+      hostReadyEpoch: this.hostReadyEpoch,
+      hostLoadFailed: this.hostLoadFailed,
+      isHostConnecting: this.isHostConnecting,
+      sidebarCategoryIds: this.sidebarCategoryIds,
+      sidebarTags: this.sidebarTags,
+      activeCategoryId: this.activeHomeCategory?.id,
+      activeTagName: this.activeHomeTag?.name
+    };
+  }
+
+  private applyCategoryScopeFromTab(category?: TopicCategory, tag?: TopicTag): void {
+    const query: TopicListQuery = createDefaultTopicListQuery();
+    query.category = category;
+    query.tag = tag;
+    this.pendingHomeScope = query;
+    this.popHomeFromTab();
+    bumpTick(HOME_PENDING_SCOPE_TICK_KEY);
+  }
+
+  private composeInCategoryFromTab(category: TopicCategory): void {
+    if (!LoginGate.ensureLoggedIn()) {
+      return;
+    }
+    const query: TopicListQuery = createDefaultTopicListQuery();
+    query.category = category;
+    this.pendingHomeScope = query;
+    this.popHomeFromTab();
+    bumpTick(HOME_PENDING_SCOPE_TICK_KEY);
+    AppStorage.setOrCreate(HOME_COMPOSE_CATEGORY_ID_KEY, category.id);
+    AppStorage.setOrCreate(HOME_COMPOSER_REQUEST_KEY, true);
   }
 
   private readMessageCenterHostState(): MessageCenterHostState {
@@ -1895,22 +2000,54 @@ export struct RootTabPage {
       case BottomTabId.HOME:
         this.popHomeFromTab();
         break;
-      case BottomTabId.CATEGORIES:
-        // 分类面板挂在首页(HomePage)底部。若导航栈非空(「我的」/通知等一级页正压在首页上),
-        // 必须先清栈回首页,再开面板——否则面板在下层弹出看不见,而 categorySheetVisible 的让位
-        // 条件又会让底部 tab 栏消失,表现为「分类没出来、导航栏没了」。清栈后 didShow('navBar')
-        // 会把选中态同步回 HOME,随后面板正常在上层展开。
-        if (this.navPathStack.size() > 0) {
-          this.navPathStack.clear(false);
+      case BottomTabId.CATEGORIES: {
+        const names: string[] = this.navPathStack.getAllPathName ? this.navPathStack.getAllPathName() : [];
+        const topName: string = names.length > 0 ? names[names.length - 1] : '';
+        if (topName === AppRouteName.CATEGORIES) {
+          break;
         }
-        AppStorage.setOrCreate(CATEGORY_SHEET_VISIBLE_KEY, true);
+        const info: NavPathInfo = new NavPathInfo(AppRouteName.CATEGORIES, buildCategoriesRouteParam('bottomTab'));
+        if ((topName === AppRouteName.NOTIFICATIONS || topName === AppRouteName.PROFILE) && this.navPathStack.replacePath) {
+          this.navPathStack.replacePath(info, false);
+        } else if (this.navPathStack.size() === 0) {
+          this.navPathStack.pushPath(info, false);
+        } else {
+          this.navPathStack.pushPath(info);
+        }
         break;
-      case BottomTabId.NOTIFICATIONS:
-        this.navPathStack.pushPath(new NavPathInfo(AppRouteName.NOTIFICATIONS, buildNotificationsRouteParam('bottomTab')));
+      }
+      case BottomTabId.NOTIFICATIONS: {
+        const names: string[] = this.navPathStack.getAllPathName ? this.navPathStack.getAllPathName() : [];
+        const topName: string = names.length > 0 ? names[names.length - 1] : '';
+        if (topName === AppRouteName.NOTIFICATIONS) {
+          break;
+        }
+        const info: NavPathInfo = new NavPathInfo(AppRouteName.NOTIFICATIONS, buildNotificationsRouteParam('bottomTab'));
+        if ((topName === AppRouteName.CATEGORIES || topName === AppRouteName.PROFILE) && this.navPathStack.replacePath) {
+          this.navPathStack.replacePath(info, false);
+        } else if (this.navPathStack.size() === 0) {
+          this.navPathStack.pushPath(info, false);
+        } else {
+          this.navPathStack.pushPath(info);
+        }
         break;
-      case BottomTabId.PROFILE:
-        this.navPathStack.pushPath(new NavPathInfo(AppRouteName.PROFILE, buildProfileRouteParam('bottomTab')));
+      }
+      case BottomTabId.PROFILE: {
+        const names: string[] = this.navPathStack.getAllPathName ? this.navPathStack.getAllPathName() : [];
+        const topName: string = names.length > 0 ? names[names.length - 1] : '';
+        if (topName === AppRouteName.PROFILE) {
+          break;
+        }
+        const info: NavPathInfo = new NavPathInfo(AppRouteName.PROFILE, buildProfileRouteParam('bottomTab'));
+        if ((topName === AppRouteName.CATEGORIES || topName === AppRouteName.NOTIFICATIONS) && this.navPathStack.replacePath) {
+          this.navPathStack.replacePath(info, false);
+        } else if (this.navPathStack.size() === 0) {
+          this.navPathStack.pushPath(info, false);
+        } else {
+          this.navPathStack.pushPath(info);
+        }
         break;
+      }
     }
   }
 
@@ -2098,7 +2235,7 @@ export struct RootTabPage {
   }
 
   private async handleArkWebReady(): Promise<void> {
-    if (!this.activeRoot || !CurrentSite.isConfigured || ForumProvider.kind(CurrentSite.baseUrl) !== 'discourse') return;
+    if (!this.activeRoot || !CurrentSite.isLinuxDo) return;
     const epoch: number = CurrentSite.epoch;
     const readySequence: number = ++this.hostReadySequence;
     this.isArkWebReady = true;
@@ -2134,7 +2271,7 @@ export struct RootTabPage {
   // 不必干等 DNS/连接超时(可长达 30s+)。开启 DoH 后 SessionEventBus 触发宿主重载,成功即走 onReady
   // 正常刷新列表与登录态(reloadBaseUrl 已改判 isControllerAttached,首屏失败后仍能重载)。
   private handleArkWebLoadFailed(): void {
-    if (!this.activeRoot || !CurrentSite.isConfigured || ForumProvider.kind(CurrentSite.baseUrl) !== 'discourse') {
+    if (!this.activeRoot || !CurrentSite.isLinuxDo) {
       return;
     }
     this.hostReadySequence++;
@@ -2168,8 +2305,7 @@ export struct RootTabPage {
 
   // 只合并用户重复点击。网络设置变更仍可立刻重载,让新的配置接管当前尝试。
   private retryHostConnection(): void {
-    if (!this.activeRoot || this.isHostConnecting || !CurrentSite.isConfigured ||
-      ForumProvider.kind(CurrentSite.baseUrl) !== 'discourse') {
+    if (!this.activeRoot || this.isHostConnecting || !CurrentSite.isLinuxDo) {
       return;
     }
     this.reloadHostForDoh();
@@ -2395,8 +2531,7 @@ export struct RootTabPage {
   }
 
   private async checkCurrentUser(): Promise<void> {
-    if (!this.activeRoot || !this.isArkWebReady || !CurrentSite.isConfigured ||
-      ForumProvider.kind(CurrentSite.baseUrl) !== 'discourse') {
+    if (!this.activeRoot || !this.isArkWebReady || !CurrentSite.isLinuxDo) {
       return;
     }
 
@@ -2860,8 +2995,8 @@ export struct RootTabPage {
     // 表情表是站点级数据(各站自定义表情组不同):先丢掉旧站那份,新站的随后重新拉。
     EmojiCatalogService.onSiteChanged();
     SiteSwitchCoordinator.afterSwitch(this.hostContext(), this.bridge);
-    // Index 将卸载 Discourse 根页。不要向新的 NexusPHP/Discuz 主站发起会话或列表请求。
-    if (!CurrentSite.isConfigured || ForumProvider.kind(CurrentSite.baseUrl) !== 'discourse') {
+    // 旧状态不是规范的 Linux.DO 地址时，不启动会话或列表请求。
+    if (!CurrentSite.isLinuxDo) {
       this.activeRoot = false;
       this.isArkWebReady = false;
       this.sessionCheckSequence++;
@@ -2894,6 +3029,15 @@ export struct RootTabPage {
     this.checkCurrentUser();
   }
 
+  private onLocalSettingsPage(): boolean {
+    const names: string[] = this.navPathStack.getAllPathName();
+    const top: string = names[names.length - 1];
+    return top === AppRouteName.SETTINGS || top === AppRouteName.NETWORK_SETTINGS ||
+      top === AppRouteName.DOH_SETTINGS || top === AppRouteName.DIAGNOSTICS_SETTINGS ||
+      top === AppRouteName.STORAGE_SETTINGS || top === AppRouteName.TOPIC_LIST_STYLE_SETTINGS ||
+      top === AppRouteName.READING_FONT_SIZE_SETTINGS;
+  }
+
   private handleChallengeRequired(event: ChallengeRequiredEvent): void {
     if (event.version <= this.handledChallengeVersion) {
       return;
@@ -2903,15 +3047,20 @@ export struct RootTabPage {
     Log.i(`${LOG_TAG} challenge required version=${event.version} source=${event.source} status=${event.statusCode} state=${event.challengeState}`);
     Log.i(`${DIAG_TAG} stage=rootChallengeRequired version=${event.version} source=${event.source} status=${event.statusCode} state=${event.challengeState} activeSheet=${this.activeSheet} sheetVisible=${this.isSheetVisible}`);
     // 弹窗已开(登录/上一轮兜底)时不再打扰;其余交给协调器决定静默恢复还是升级弹窗。
-    if (this.isSheetVisible) {
+    if (this.isSheetVisible || this.onLocalSettingsPage()) {
       return;
     }
     this.challengeRecovery?.handleChallengeSignal(event.source);
   }
 
   // 协调器升级:静默两次失败后才打开交互式挑战弹窗兜底。
-  private openChallengeSheet(): void {
+  private openChallengeSheet(manual: boolean = false): void {
     if (this.isSheetVisible) {
+      return;
+    }
+    // 首页请求可能在进入本地设置前已发出。保留待手动验证状态，避免覆盖设置里的说明弹层。
+    if (!manual && this.onLocalSettingsPage()) {
+      this.challengeRecovery?.notifySheetDismissed();
       return;
     }
     this.activeSheet = RootSheet.CHALLENGE;

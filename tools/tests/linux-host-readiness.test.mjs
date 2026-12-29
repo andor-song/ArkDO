@@ -14,7 +14,7 @@ function fixture() {
   const events = {}, timers = new Map(), loads = [], fetches = [], held = [], busStarts = [];
   let timerId = 0, ready = 0, failed = 0, holdProbe = false, proxy;
   let document = { documentURI: 'about:blank', readyState: 'complete' };
-  const site = { baseUrl: 'https://linux.do', epoch: 1, isConfigured: true };
+  const site = { get isLinuxDo() { return this.isConfigured && this.baseUrl === 'https://linux.do'; }, baseUrl: 'https://linux.do', epoch: 1, isConfigured: true };
   const controller = {
     loadUrl(url) { loads.push(url); },
     runJavaScript(script) {
@@ -42,7 +42,6 @@ function fixture() {
     HOST_RELOAD_READY_TIMEOUT_MS: 5000 };
   const context = vm.createContext({
     Log: { i() {} }, CurrentSite: site, AppConstants: constants,
-    ForumProvider: { kind: () => 'discourse' },
     webview: { WebviewController: class { constructor() { return controller; } static initializeWebEngine() {} } },
     WebResourceDiagnostics: class { beginNavigation() {} failure() { return ''; } resource() { return ''; } },
     WebSessionManager: { configureCookieAccess() {}, applyUserAgent() {}, saveCookies() {} },

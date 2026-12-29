@@ -1,3 +1,4 @@
+import { DEFAULT_ACCENT, THEME_ACCENT_KEY, ThemeAccent } from '../../common/theme/ThemeAccent';
 import { Log } from '../../services/logging/Log';
 import { HdsNavigation, HdsNavigationTitleMode } from '@kit.UIDesignKit';
 import { LoginGate } from '../../services/session/LoginGate';
@@ -28,6 +29,7 @@ const PAGE_PADDING: number = 16;
 
 @Component
 export struct BookmarksPage {
+  @StorageProp(THEME_ACCENT_KEY) private accent: ThemeAccent = DEFAULT_ACCENT;
   // 窗口常驻全屏布局:根列自行避让状态栏(padding 在带背景的根列上,背景填满状态栏条)。
   @StorageProp(SYS_TOP_INSET_KEY) private sysTopInset: number = 0;
   bridge: JsonNetworkClient | undefined = undefined;
@@ -38,6 +40,7 @@ export struct BookmarksPage {
   onOpenTopic: (topicId: number, title: string, postNumber?: number) => void = () => {};
 
   @State private bookmarks: Bookmark[] = [];
+  @State private pinningIds: number[] = [];
   @State private categories: TopicCategory[] = [];
   @State private isInitialLoading: boolean = false;
   @State private isRefreshing: boolean = false;
@@ -258,6 +261,8 @@ export struct BookmarksPage {
         .height(28)
         .padding({ left: 12 })
         .hitTestBehavior(HitTestMode.Block)
+        .enabled(!this.pinningIds.includes(item.id))
+        .accessibilityText('书签操作')
         .bindMenu([
           {
             value: item.pinned ? '取消置顶' : '置顶',
@@ -379,20 +384,30 @@ export struct BookmarksPage {
   // ==================== 置顶 / 删除 ====================
 
   private async togglePin(item: Bookmark): Promise<void> {
-    if (!this.service) {
+    if (!this.service || this.pinningIds.includes(item.id)) {
       return;
     }
     // 未登录:拦截并弹登录页,不发请求(书签置顶)。
     if (!LoginGate.ensureLoggedIn()) {
       return;
     }
-    const result: NetworkResult<boolean> = await this.service.togglePin(item.id);
+    // 后端为翻转操作，同一条书签连点两次会抵消第一次请求。
+    this.pinningIds = this.pinningIds.concat(item.id);
+    let result: NetworkResult<boolean>;
+    try {
+      result = await this.service.togglePin(item.id);
+    } catch {
+      this.showToast('置顶状态未确认，请刷新书签');
+      return;
+    } finally {
+      this.pinningIds = this.pinningIds.filter((id: number) => id !== item.id);
+    }
     if (!result.success) {
       this.showToast(friendlyFailure(result, { subject: '书签置顶', action: '设置' }));
       Log.i(`${LOG_TAG} toggle pin failed id=${item.id} ${rawFailure(result)}`);
       return;
     }
-    // 本地翻转 pinned 并重排(置顶置顶),避免整页重拉。
+    // 本地翻转 pinned 并重排，避免整页重拉。
     const nextPinned: boolean = !item.pinned;
     const next: Bookmark[] = [];
     for (let index: number = 0; index < this.bookmarks.length; index++) {
@@ -506,7 +521,7 @@ export struct BookmarksPage {
         Button(this.renameSaving ? '保存中…' : '保存', { type: ButtonType.Capsule, stateEffect: true })
           .fontSize(15)
           .fontColor(Color.White)
-          .backgroundColor($r('app.color.ld_accent'))
+          .backgroundColor(this.accent.fill)
           .layoutWeight(1)
           .height(44)
           .enabled(!this.renameSaving)

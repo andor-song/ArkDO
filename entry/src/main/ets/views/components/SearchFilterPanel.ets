@@ -1,3 +1,4 @@
+import { DEFAULT_ACCENT, THEME_ACCENT_KEY, ThemeAccent } from '../../common/theme/ThemeAccent';
 import { Log } from '../../services/logging/Log';
 import { TopicCategory } from '../../models/Topic';
 import { ArkWebNetworkBridge } from '../../services/network/ArkWebNetworkBridge';
@@ -62,6 +63,7 @@ interface NumberFieldParams {
  */
 @Component
 export struct SearchFilterPanel {
+  @StorageProp(THEME_ACCENT_KEY) private accent: ThemeAccent = DEFAULT_ACCENT;
   bridge: ArkWebNetworkBridge = new ArkWebNetworkBridge();
   isArkWebReady: boolean = false;
   // 分类树由 SearchOverlay 传入(它已经为结果项徽标加载过一份,不再重复请求)。
@@ -78,6 +80,7 @@ export struct SearchFilterPanel {
   @State private tagQuery: string = '';
   @State private tagResults: TagSuggestion[] = [];
   @State private tagLoading: boolean = false;
+  @State private tagLoadFailed: boolean = false;
   private tagDebounceTimer: number = -1;
   // 标签联想请求序号:丢弃过期响应。
   private tagSeq: number = 0;
@@ -90,6 +93,7 @@ export struct SearchFilterPanel {
   }
 
   aboutToDisappear(): void {
+    this.tagSeq++;
     this.clearTagDebounce();
   }
 
@@ -145,20 +149,20 @@ export struct SearchFilterPanel {
         Row({ space: 5 }) {
           FaIconView({
             icon: this.resetIcon(),
-            color: this.draft.hasAny() ? $r('app.color.brand') : $r('app.color.text_tertiary'),
+            color: this.draft.hasAny() ? this.accent.color : $r('app.color.text_tertiary'),
             iconSize: 12
           })
           Text('重置')
             .fontSize(13)
-            .fontColor(this.draft.hasAny() ? $r('app.color.brand') : $r('app.color.text_tertiary'))
+            .fontColor(this.draft.hasAny() ? this.accent.color : $r('app.color.text_tertiary'))
         }
         .height(30)
         .padding({ left: 12, right: 12 })
         .borderRadius(15)
-        .backgroundColor(this.draft.hasAny() ? $r('app.color.info_soft_bg') : $r('app.color.surface_muted'))
+        .backgroundColor(this.draft.hasAny() ? this.accent.surface : $r('app.color.surface_muted'))
         .border({
           width: 0.5,
-          color: this.draft.hasAny() ? $r('app.color.brand') : $r('app.color.border')
+          color: this.draft.hasAny() ? this.accent.color : $r('app.color.border')
         })
         .alignItems(VerticalAlign.Center)
         .onClick(() => {
@@ -207,7 +211,7 @@ export struct SearchFilterPanel {
         .height(44)
         .layoutWeight(2)
         .borderRadius(10)
-        .backgroundColor($r('app.color.brand'))
+        .backgroundColor(this.accent.fill)
         .onClick(() => {
           this.onApply(this.draft.clone());
         })
@@ -255,12 +259,12 @@ export struct SearchFilterPanel {
           Row() {
             Text('所有分类')
               .fontSize(15)
-              .fontColor(this.draft.categoryId < 0 ? $r('app.color.brand') : $r('app.color.text_primary'))
+              .fontColor(this.draft.categoryId < 0 ? this.accent.color : $r('app.color.text_primary'))
               .layoutWeight(1)
             if (this.draft.categoryId < 0) {
               SymbolGlyph($r('sys.symbol.checkmark'))
                 .fontSize(15)
-                .fontColor([$r('app.color.brand')])
+                .fontColor([this.accent.color])
                 .renderingStrategy(SymbolRenderingStrategy.SINGLE)
             }
           }
@@ -317,7 +321,7 @@ export struct SearchFilterPanel {
 
       Text(p.category.name)
         .fontSize(15)
-        .fontColor(this.draft.categoryId === p.category.id ? $r('app.color.brand') : $r('app.color.text_primary'))
+        .fontColor(this.draft.categoryId === p.category.id ? this.accent.color : $r('app.color.text_primary'))
         .fontWeight(this.draft.categoryId === p.category.id ? FontWeight.Medium : FontWeight.Regular)
         .layoutWeight(1)
         .maxLines(1)
@@ -327,7 +331,7 @@ export struct SearchFilterPanel {
       if (this.draft.categoryId === p.category.id) {
         SymbolGlyph($r('sys.symbol.checkmark'))
           .fontSize(15)
-          .fontColor([$r('app.color.brand')])
+          .fontColor([this.accent.color])
           .renderingStrategy(SymbolRenderingStrategy.SINGLE)
       }
 
@@ -484,7 +488,7 @@ export struct SearchFilterPanel {
             this.handleTagQueryChanged(value);
           })
         if (this.tagLoading) {
-          LoadingProgress().width(16).height(16).color($r('app.color.brand'))
+          LoadingProgress().width(16).height(16).color(this.accent.color)
         }
       }
       .width('100%')
@@ -493,7 +497,9 @@ export struct SearchFilterPanel {
       .borderRadius(10)
       .alignItems(VerticalAlign.Center)
 
-      if (this.tagResults.length === 0 && !this.tagLoading) {
+      if (this.tagLoadFailed) {
+        this.TagLoadFailure()
+      } else if (this.tagResults.length === 0 && !this.tagLoading) {
         Text(this.tagQuery.trim().length > 0 ? '没有匹配的标签' : '暂无可选标签')
           .fontSize(13)
           .fontColor($r('app.color.text_tertiary'))
@@ -530,9 +536,32 @@ export struct SearchFilterPanel {
     .alignItems(HorizontalAlign.Start)
   }
 
+  @Builder
+  private TagLoadFailure() {
+    Column({ space: 6 }) {
+      Text('标签加载失败')
+        .fontSize(13)
+        .fontColor($r('app.color.text_secondary'))
+      Button('重试', { type: ButtonType.Normal, buttonStyle: ButtonStyleMode.TEXTUAL })
+        .fontSize(13)
+        .fontColor(this.accent.color)
+        .constraintSize({ minHeight: 40 })
+        .onClick(() => {
+          this.loadTagSuggestions(this.tagQuery.trim());
+        })
+    }
+    .width('100%')
+    .padding({ top: 10, bottom: 6 })
+    .alignItems(HorizontalAlign.Center)
+  }
+
   private handleTagQueryChanged(value: string): void {
     this.tagQuery = value;
     this.clearTagDebounce();
+    this.tagSeq++;
+    this.tagResults = [];
+    this.tagLoadFailed = false;
+    this.tagLoading = true;
     // 清空输入不是「没有候选」,而是回到默认的热门标签列表。
     this.tagDebounceTimer = setTimeout(() => {
       this.tagDebounceTimer = -1;
@@ -541,27 +570,33 @@ export struct SearchFilterPanel {
   }
 
   private async loadTagSuggestions(query: string): Promise<void> {
+    const seq: number = ++this.tagSeq;
+    this.tagResults = [];
+    this.tagLoadFailed = false;
     if (!this.isArkWebReady) {
+      this.tagLoading = false;
+      this.tagLoadFailed = true;
       return;
     }
-    const seq: number = this.tagSeq + 1;
-    this.tagSeq = seq;
     this.tagLoading = true;
-
-    const result: NetworkResult<TagSuggestion[]> =
-      await new TopicService(this.bridge).searchTagsSiteWide(query, []);
+    let result: NetworkResult<TagSuggestion[]> | undefined;
+    try {
+      result = await new TopicService(this.bridge).searchTagsSiteWide(query, []);
+    } catch (_error) {
+      // 连接拒绝与失败结果使用相同的重试入口。
+    }
 
     if (seq !== this.tagSeq) {
       return;
     }
     this.tagLoading = false;
-    if (result.success && result.data) {
+    if (result && result.success && result.data) {
       // 已选中的标签不再出现在候选里。
       this.tagResults = result.data.filter((tag: TagSuggestion) => this.draft.tags.indexOf(tag.name) < 0);
       return;
     }
-    this.tagResults = [];
-    Log.i(`${LOG_TAG} tag suggest failed status=${result.statusCode}`);
+    this.tagLoadFailed = true;
+    Log.i(`${LOG_TAG} tag suggest failed status=${result?.statusCode ?? 0}`);
   }
 
   private addTag(name: string): void {
@@ -934,11 +969,11 @@ export struct SearchFilterPanel {
   private MiniToggle(p: ChipParams) {
     Text(p.label)
       .fontSize(13)
-      .fontColor(p.selected ? $r('app.color.brand') : $r('app.color.text_secondary'))
+      .fontColor(p.selected ? this.accent.color : $r('app.color.text_secondary'))
       .fontWeight(p.selected ? FontWeight.Medium : FontWeight.Regular)
       .height(34)
       .padding({ left: 12, right: 12 })
-      .backgroundColor(p.selected ? $r('app.color.info_soft_bg') : $r('app.color.surface_muted'))
+      .backgroundColor(p.selected ? this.accent.surface : $r('app.color.surface_muted'))
       .borderRadius(8)
       .textAlign(TextAlign.Center)
       .onClick(() => {

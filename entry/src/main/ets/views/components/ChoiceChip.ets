@@ -1,3 +1,4 @@
+import { DEFAULT_ACCENT, THEME_ACCENT_KEY, ThemeAccent } from '../../common/theme/ThemeAccent';
 import { FaIconDefinition, FaIconView, getFaIcon } from './FaIcon';
 
 /**
@@ -6,18 +7,17 @@ import { FaIconDefinition, FaIconView, getFaIcon } from './FaIcon';
  *
  * 规格(标准档 / compact 档):
  *  · 字号 14 / 13,行高 32 / 30,左右内边距 14 / 12,圆角 = 高度一半(正圆胶囊)
- *  · 选中 brand + info_soft_bg + Medium;未选 text_body + surface_muted + Regular
+ *  · 选中主题色文字 + 同色系浅底 + Medium;未选 text_body + surface_muted + Regular
  *  · 禁用 chip_disabled_text + surface_muted(不压 opacity),且不响应点击
  *
- * 选中态 brand on info_soft_bg 的对比度亮/暗色分别是 4.54:1 与 4.52:1,刚好压在 WCAG AA(4.5:1)线上。
- * 14 号字是正文字号必须过 AA —— 后面若有人觉得选中色扎眼想调浅,会直接掉出合规区间,别改。
- *
+ * 各主题色的选中文字与背景须在深浅模式下均满足 4.5:1 对比度。
  * 禁用态别再用「text_tertiary + 整体 opacity 0.6」那套:opacity 会把文字和底色一起往页面底色上拉,
  * 亮色下实测只剩 1.5:1(应用市场上架的无障碍检测就是卡在这两枚未登录 chip 上)。改成不压透明度、
  * 单靠一个本身就达标的灰(亮 4.9:1 / 暗 4.9:1,均相对 surface_muted 底)来表达「不可选」。
  */
 @Component
 export struct ChoiceChip {
+  @StorageProp(THEME_ACCENT_KEY) private accent: ThemeAccent = DEFAULT_ACCENT;
   // 这几个一律 @Prop:普通成员变量只在组件创建时被父组件赋值一次,之后父组件再更新也不会同步进来
   // ——选中态、禁用态都是点一下就变的东西,写成普通变量的话 chip 会点了不变色。
   @Prop label: string = '';
@@ -26,6 +26,7 @@ export struct ChoiceChip {
   @Prop chipDisabled: boolean = false;
   // 紧凑档:密集的次级筛选(搜索面板)用,比标准档小一号。
   @Prop compact: boolean = false;
+  // 消息分栏共享一行，各项等宽；筛选标签仍按内容宽度排布。
   @Prop segment: boolean = false;
   // 尾部带 ✕ 的可移除形态(已选标签)。视觉上恒为选中态。
   @Prop removable: boolean = false;
@@ -68,7 +69,7 @@ export struct ChoiceChip {
     }
     // layoutWeight 分配的是外层组件的空间，内部点击行也要铺满这一格。
     .width(this.segment ? '100%' : 'auto')
-    .height(this.segment ? 44 : (this.compact ? 30 : 32))
+    .height(this.segment ? 36 : (this.compact ? 30 : 32))
     // 带 ✕ 时右侧内边距收一点:✕ 本身已经贡献了视觉留白,照常给会显得右边空一块。
     .padding({
       left: this.segment ? 2 : (this.compact ? 12 : 14),
@@ -80,7 +81,8 @@ export struct ChoiceChip {
     .accessibilityText(this.removable ? `移除${this.label}` : this.label)
     .accessibilitySelected(this.selected)
     .backgroundColor(this.chipBackground())
-    .borderRadius(this.segment ? 12 : (this.compact ? 15 : 16))
+    .borderRadius(this.segment ? 11 : (this.compact ? 15 : 16))
+    .animation({ duration: 160, curve: Curve.EaseOut })
     // 禁用态不再整体压暗:压暗的是「文字 + 底色」一起,对比度反而掉到 1.5:1。不可选由文字色表达。
     .opacity(this.pressed ? 0.7 : 1)
     .alignItems(VerticalAlign.Center)
@@ -122,15 +124,18 @@ export struct ChoiceChip {
     return (this.selected || this.removable) && !this.chipDisabled;
   }
 
-  private chipForeground(): Resource {
+  private chipForeground(): ResourceColor {
     if (this.chipDisabled) {
       // 专用灰:比正文浅到一眼看出「不可选」,又满足正文 4.5:1(在 surface_muted 底上亮 4.9 / 暗 4.9)。
       return $r('app.color.chip_disabled_text');
     }
-    return this.isHighlighted() ? $r('app.color.brand') : $r('app.color.text_body');
+    return this.isHighlighted() ? this.accent.color : $r('app.color.text_body');
   }
 
-  private chipBackground(): Resource {
-    return this.isHighlighted() ? $r('app.color.info_soft_bg') : $r('app.color.surface_muted');
+  private chipBackground(): ResourceColor {
+    if (this.segment && !this.isHighlighted()) {
+      return Color.Transparent;
+    }
+    return this.isHighlighted() ? this.accent.surface : $r('app.color.surface_muted');
   }
 }

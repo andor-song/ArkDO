@@ -1,8 +1,8 @@
 <div align="center">
 
-<img src="app_icon_216.png" width="96" alt="ArkDO" />
+<img src="entry/src/main/resources/base/media/app_logo.png" width="96" alt="邻度" />
 
-# ArkDO
+# 邻度（原 ArkDO）
 
 **[LINUX DO](https://linux.do) 社区的第三方 HarmonyOS 原生客户端**
 
@@ -21,7 +21,9 @@
 > **[LINUX DO](https://linux.do) —— 新的理想型社区。**
 > Where possible begins. 一个真诚、友善、团结、专业的技术社区。
 
-ArkDO 是 LINUX DO 社区的**非官方**第三方客户端，由社区成员 [@JoeyYin](https://linux.do/u/joeyyin/) 开发，仅为方便鸿蒙用户浏览社区内容，与官方无隶属关系。
+邻度是 LINUX DO 社区的**非官方**第三方客户端，原项目 ArkDO 由社区成员 [@JoeyYin](https://linux.do/u/joeyyin/) 开发，与官方无隶属关系。
+
+从 1.0.21 起，桌面名称和应用图标已更新。包名仍为 `com.kavin.linux.do`，原有 `arkdo://` 链接继续可用。升级请使用同一签名的安装包覆盖安装，不要先卸载，以免丢失本机草稿。
 
 社区主站：**https://linux.do**
 
@@ -45,7 +47,7 @@ ArkDO 是 LINUX DO 社区的**非官方**第三方客户端，由社区成员 [@
 
 ## 这是什么
 
-鸿蒙生态里没有 LINUX DO 的原生客户端，用浏览器刷论坛体验又不够顺手，于是有了 ArkDO。
+邻度让你在鸿蒙手机和平板上直接浏览 LINUX DO、回复话题和查看消息。
 
 它把 Discourse 的 JSON 接口直接渲染成原生 ArkUI 界面：帖子列表、话题详情、富文本正文、表情回应、投票、书签、通知、个人主页，都是原生控件绘制的，滚动跟手，支持深色模式和平板双栏。
 
@@ -58,7 +60,7 @@ ArkDO 是 LINUX DO 社区的**非官方**第三方客户端，由社区成员 [@
 - 引用卡与被引用楼层按需展开、跨帖跳转
 - 采纳答案面板、话题摘要卡、按帖子 ID 直跳
 - 站内搜索：话题 / 用户两类结果，配分类、标签、@用户、时间、范围、排序等高级筛选
-- Linux.DO 专用发行链路：启动直接进入主站，不再提供其他论坛、博客或自定义站点管理入口。升级时保留旧站点、草稿、收藏和独立会话数据，不再激活旧站点
+- Linux.DO 专用发行链路：启动直接进入主站。设置 → 网络与存储只读显示 `linux.do`，不提供添加或切换论坛入口。升级时保留旧站点、草稿、收藏和独立会话数据，不再激活旧站点
 - 普通帖子外链及 Credit / Connect 必需网页仍可使用；旧非 Linux.DO 推送会被忽略，不会切站或误开同编号话题
 - `arkdo://` 深链：`arkdo://t/<主题 id>`、`arkdo://u/<用户名>`、`arkdo://browse?url=…`，也能直接打开站内网页链接
 - 草稿箱：正文与新建主题写到一半自动存草稿，回来可续写、编辑、删除
@@ -110,7 +112,7 @@ ArkDO 是 LINUX DO 社区的**非官方**第三方客户端，由社区成员 [@
 几个值得一提的地方：
 
 ### ArkWeb 网络桥
-LINUX DO 有 Cloudflare 防护，原生 HTTP 栈发的请求会被拦。ArkDO 的做法是：常驻一个隐藏的宿主 WebView 承载会话，所有接口请求都注入 JS 用浏览器侧的 `fetch` 发出，Cookie（`_t` / `cf_clearance`）由 Chromium 自己管，JSON 回传给 ArkTS 渲染成原生界面。
+LINUX DO 有 Cloudflare 防护，原生 HTTP 栈发的请求会被拦。邻度的做法是：常驻一个隐藏的宿主 WebView 承载会话，所有接口请求都注入 JS 用浏览器侧的 `fetch` 发出，Cookie（`_t` / `cf_clearance`）由 Chromium 自己管，JSON 回传给 ArkTS 渲染成原生界面。
 
 > 核心文件：`services/network/ArkWebNetworkBridge.ets`
 
@@ -152,7 +154,7 @@ LINUX DO ──Web Push（加密）──▶ 自建中继 ──解密──▶ 
 
 ### 沉浸光感
 
-ArkDO 使用系统 / HDS 的沉浸光感能力增强导航、固定操作、输入浮层和登录面板。
+邻度使用系统 / HDS 的沉浸光感能力增强导航、固定操作、输入浮层和登录面板。
 内容阅读区域保持克制，不使用图片叠层模拟光感。
 
 ## 项目结构
@@ -239,7 +241,7 @@ hvigorw assembleApp -m project -p product=default -p buildMode=release \
 
 ## 免责声明
 
-ArkDO 是个人开发的第三方客户端，与 LINUX DO 官方无关，不代表社区立场。所有内容版权归 LINUX DO 社区及原作者所有。本项目仅供学习交流，请遵守 [LINUX DO](https://linux.do) 社区规则。
+邻度是个人开发的第三方客户端，与 LINUX DO 官方无关，不代表社区立场。所有内容版权归 LINUX DO 社区及原作者所有。本项目仅供学习交流，请遵守 [LINUX DO](https://linux.do) 社区规则。
 
 ## 开源协议
 

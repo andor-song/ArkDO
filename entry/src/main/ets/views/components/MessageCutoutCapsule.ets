@@ -1,3 +1,4 @@
+import { DEFAULT_ACCENT, THEME_ACCENT_KEY, ThemeAccent } from '../../common/theme/ThemeAccent';
 // 前摄挖孔处的未读消息胶囊:登录且有未读时,在挖孔正下方浮一条磨砂小胶囊,
 // 点按直达通知页。数据源 = NotificationEventBus(轮询/实时通道/会话检查都会发)。
 //
@@ -23,6 +24,7 @@ const NO_CUTOUT_FALLBACK_GAP_VP: number = 4;
 
 @Component
 export struct MessageCutoutCapsule {
+  @StorageProp(THEME_ACCENT_KEY) private accent: ThemeAccent = DEFAULT_ACCENT;
   // 点胶囊跳通知页(由宿主 RootTabPage 注入,复用铃铛那条导航)。
   onOpen: () => void = () => {};
   @StorageProp(CUTOUT_LEFT_INSET_KEY) private cutoutLeftVp: number = 0;
@@ -83,7 +85,7 @@ export struct MessageCutoutCapsule {
         Row({ space: 5 }) {
           SymbolGlyph($r('sys.symbol.bell_fill'))
             .fontSize(13)
-            .fontColor([$r('app.color.brand')])
+            .fontColor([this.accent.color])
           Text(this.formatCount())
             .fontSize(13)
             .fontWeight(FontWeight.Medium)

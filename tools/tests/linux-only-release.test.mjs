@@ -5,7 +5,6 @@ import test from 'node:test';
 import vm from 'node:vm';
 const root = new URL('../../entry/src/main/ets/', import.meta.url);
 const read = file => readFileSync(new URL(file, root), 'utf8');
-const plain = value => JSON.parse(JSON.stringify(value));
 const other = { id: 'other', name: '旧论坛', baseUrl: 'https://meta.discourse.org' };
 const linux = { id: 'linux', name: 'Linux.DO', baseUrl: 'https://linux.do' };
 function fixture(forums = [], active = '', persisted) {
@@ -20,7 +19,7 @@ function fixture(forums = [], active = '', persisted) {
       putSync: (key, value) => persisted.set(key, value), flush(){} }) }
   });
   for (const [file, names] of [ ['services/site/SiteUrl.ets', 'SiteUrl'],
-    ['services/site/ForumProvider.ets', 'ForumProvider'], ['services/site/ForumPrefs.ets', 'ForumPrefs'],
+    ['services/site/ForumPrefs.ets', 'ForumPrefs'],
     ['services/site/CurrentSite.ets', 'CurrentSite'] ]) {
     const code = read(file).replace(/^import .*;\s*$/gm, '').replace(/^export /gm, '');
     Object.assign(ctx, vm.runInContext(stripTypeScriptTypes(`(() => {${code}\nreturn {${names}}})()`, { mode: 'transform' }), ctx));
@@ -36,7 +35,7 @@ for (const [label, forums, active] of [ ['new installation', [], ''], ['only old
     assert.equal(f.AppConstants.BASE_URL, 'https://linux.do');
     assert.equal(f.CurrentSite.displayName, 'Linux.DO');
     for (const entry of forums.filter(x => x.id !== 'linux'))
-      assert.deepEqual(plain(f.ForumPrefs.getForums(f.device)).find(x => x.id === entry.id), entry);
+      assert.deepEqual(JSON.parse(f.persisted.get('native_forums')).find(x => x.id === entry.id), entry);
     assert.equal(f.persisted.get('user_sites'), '["preserved"]');
     assert.equal(f.persisted.get('identity_snapshot_meta.discourse.org'), 'old-account');
     const snapshot = Array.from(f.persisted);
@@ -49,7 +48,7 @@ test('migration repairs a legacy Linux URL in place and retains its ID', () => {
   f.CurrentSite.init(f.device);
   assert.equal(f.CurrentSite.forum.id, 'old-linux');
   assert.equal(f.CurrentSite.baseUrl, 'https://linux.do');
-  assert.equal(f.ForumPrefs.getActiveId(f.device), 'old-linux');
+  assert.equal(f.persisted.get('active_forum_id'), 'old-linux');
 });
 test('all runtime switch attempts to noncanonical origins are refused without mutating active state', () => {
   const f = fixture([linux, other], linux.id); f.CurrentSite.init(f.device);
@@ -58,20 +57,44 @@ test('all runtime switch attempts to noncanonical origins are refused without mu
     'http://linux.do', 'https://linux.do/community', 'https://linux.do:444', 'https://Linux.Do']) {
     assert.equal(f.CurrentSite.switchTo(f.device, { id: 'attack', name: 'other', baseUrl }), false, baseUrl);
     assert.equal(f.CurrentSite.baseUrl, 'https://linux.do');
-    assert.equal(f.ForumPrefs.getActiveId(f.device), linux.id);
+    assert.equal(f.persisted.get('active_forum_id'), linux.id);
     assert.equal(f.CurrentSite.epoch, epoch);
   }
 });
 for (const method of ['reconcile', 'refreshActive']) {
   test(`${method} repairs a deleted or edited active entry without enabling a saved foreign site`, () => {
     const f = fixture([linux, other], linux.id); f.CurrentSite.init(f.device);
-    f.ForumPrefs.updateForum(f.device, linux.id, 'changed', 'https://other.example');
+    f.persisted.set('native_forums', JSON.stringify([other, { ...linux, name: 'changed', baseUrl: 'https://other.example' }]));
     f.CurrentSite[method](f.device);
     assert.equal(f.CurrentSite.baseUrl, 'https://linux.do');
     assert.equal(f.CurrentSite.displayName, 'Linux.DO');
-    assert.ok(f.ForumPrefs.getForums(f.device).some(x => x.baseUrl === 'https://other.example'), 'edited old data retained');
-    f.ForumPrefs.removeForum(f.device, f.CurrentSite.forum.id);
+    assert.ok(JSON.parse(f.persisted.get('native_forums')).some(x => x.baseUrl === 'https://other.example'), 'edited old data retained');
+    f.persisted.set('native_forums', JSON.stringify([other]));
     f.CurrentSite[method](f.device);
     assert.equal(f.CurrentSite.baseUrl, 'https://linux.do');
   });
 }
+
+test('a caller cannot change the runtime origin through a returned snapshot', () => {
+  const f = fixture([linux]); f.CurrentSite.init(f.device);
+  const snapshot = f.CurrentSite.forum;
+  snapshot.baseUrl = 'https://other.example'; snapshot.name = 'changed';
+  assert.equal(f.CurrentSite.baseUrl, linux.baseUrl);
+  assert.equal(f.CurrentSite.displayName, linux.name);
+});
+for (const value of ['{', 'null', '{}', 'false']) {
+  test(`unreadable old settings (${value}) do not get overwritten on startup`, () => {
+    const f = fixture([other], other.id); f.persisted.set('native_forums', value);
+    const original = [...f.persisted]; f.CurrentSite.init(f.device);
+    assert.equal(f.CurrentSite.baseUrl, linux.baseUrl);
+    assert.deepEqual([...f.persisted], original);
+  });
+}
+test('old entries keep their order, unknown fields and original URL when migrating', () => {
+  const old = [{ ...other, baseUrl: 'https://other.example/path/?x=1', custom: 1 }, null, { unknown: true }];
+  const f = fixture(old, other.id); f.CurrentSite.init(f.device);
+  const migrated = JSON.parse(f.persisted.get('native_forums'));
+  assert.deepEqual(migrated.slice(0, old.length), old);
+  assert.equal(migrated.at(-1).baseUrl, linux.baseUrl);
+  assert.equal(f.persisted.get('active_forum_id'), migrated.at(-1).id);
+});

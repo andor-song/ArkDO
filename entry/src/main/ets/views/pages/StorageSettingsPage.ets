@@ -1,9 +1,9 @@
+import { DEFAULT_ACCENT, THEME_ACCENT_KEY, ThemeAccent } from '../../common/theme/ThemeAccent';
+import { CARD_RADIUS, PAGE_MARGIN } from '../../common/theme/Metrics';
 import { HdsNavigation, HdsNavigationTitleMode } from '@kit.UIDesignKit';
 import { common } from '@kit.AbilityKit';
 import { DownloadFile, StorageCleanupService, StorageUsage } from '../../services/storage/StorageCleanupService';
 import { showToast, TOAST_SHORT_MS } from '../../common/utils/Toast';
-import { SYS_TOP_INSET_KEY } from '../../common/utils/ImmersiveWindow';
-import { immersiveTitleBarContentTopSpacer } from '../../common/ui/ImmersiveTitleBarLayout';
 import {
   ImmersiveLightArea,
   requiresHdsComponentSafeArea,
@@ -22,7 +22,7 @@ import { buildImmersiveTitleBarStyle } from '../../common/ui/ImmersiveTitleBarSt
  */
 @Component
 export struct StorageSettingsPage {
-  @StorageProp(SYS_TOP_INSET_KEY) private sysTopInset: number = 0;
+  @StorageProp(THEME_ACCENT_KEY) private accent: ThemeAccent = DEFAULT_ACCENT;
   onBack: () => void = () => {};
 
   @State private usage: StorageUsage = {
@@ -95,21 +95,18 @@ export struct StorageSettingsPage {
   private Content() {
     Scroll() {
       Column() {
-        Blank()
-          .height(immersiveTitleBarContentTopSpacer(this.sysTopInset))
-
         Text('这里只清理可重建的内容：图片缓存与已下载的附件。登录状态、草稿与设置不会被清除。')
           .fontSize(12)
           .fontColor($r('app.color.text_faint'))
           .width('100%')
-          .padding({ left: 20, right: 20, top: 4, bottom: 8 })
+          .padding({ left: 8, right: 8, top: 12, bottom: 12 })
 
         // ===== 图片缓存 =====
         Text('图片缓存')
           .fontSize(13)
           .fontColor($r('app.color.text_secondary'))
           .width('100%')
-          .padding({ left: 20, right: 20, bottom: 6 })
+          .padding({ left: 8, right: 8, bottom: 6 })
 
         Column() {
           Row() {
@@ -129,8 +126,8 @@ export struct StorageSettingsPage {
             Button('清理')
               .height(32)
               .fontSize(13)
-              .fontColor($r('app.color.brand'))
-              .backgroundColor($r('app.color.info_soft_bg'))
+              .fontColor(this.accent.color)
+              .backgroundColor(this.accent.surface)
               .borderRadius(16)
               .padding({ left: 16, right: 16 })
               .enabled(this.usage.imageEntries > 0)
@@ -143,9 +140,8 @@ export struct StorageSettingsPage {
         }
         .width('100%')
         .backgroundColor($r('app.color.card_bg'))
-        .borderRadius(12)
+        .borderRadius(CARD_RADIUS)
         .clip(true)
-        .margin({ left: 12, right: 12 })
 
         // ===== 下载文件 =====
         Row() {
@@ -163,7 +159,7 @@ export struct StorageSettingsPage {
           }
         }
         .width('100%')
-        .padding({ left: 20, right: 20, top: 18, bottom: 6 })
+          .padding({ left: 8, right: 8, top: 18, bottom: 6 })
 
         Column() {
           if (this.usage.downloadFiles.length === 0) {
@@ -204,18 +200,19 @@ export struct StorageSettingsPage {
         }
         .width('100%')
         .backgroundColor($r('app.color.card_bg'))
-        .borderRadius(12)
+        .borderRadius(CARD_RADIUS)
         .clip(true)
-        .margin({ left: 12, right: 12 })
 
         Row()
           .height(24)
       }
       .width('100%')
+      .padding({ left: PAGE_MARGIN, right: PAGE_MARGIN })
       .alignItems(HorizontalAlign.Start)
     }
     .width('100%')
     .height('100%')
+    .align(Alignment.Top)
     .scrollBar(BarState.Off)
     .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])
   }

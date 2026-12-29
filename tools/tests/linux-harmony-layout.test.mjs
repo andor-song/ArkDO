@@ -44,7 +44,7 @@ function fixture(kind, density = 2) {
     KeyboardAvoidMode: { NONE: 0 }, SHADOW_SOFT: '', CUTOUT_GAP_VP: 3, NO_CUTOUT_FALLBACK_GAP_VP: 4,
     FontWeight: {}, HitTestMode: {}, Curve: {}, Alignment: {}, VerticalAlign: {}, ButtonType: {}, Color: {},
     TransitionEffect: inert, TransitionEdge: {}, SafeAreaType: {}, SafeAreaEdge: {}, EnterKeyType: {},
-    REPLY_BLUE: '', ON_DARK_FG: '', SCRIM: '', INPUT_MIN_HEIGHT: 44, INPUT_MAX_HEIGHT: 160,
+    ON_DARK_FG: '', SCRIM: '', INPUT_MIN_HEIGHT: 44, INPUT_MAX_HEIGHT: 160,
     IMMERSIVE_PANEL_BLUR_RADIUS: 12, COMPOSER_GEOMETRY_ID: '', INPUT_FOCUS_ID: '',
     NotificationEventBus: { current: () => ({ unread: 1, highPriority: 0 }), subscribe: () => () => {} }
   });
@@ -59,7 +59,7 @@ function fixture(kind, density = 2) {
   const names = kind === 'MessageCutoutCapsule' ? ['build','hasCutout','capsuleCenterX','capsuleTop','formatCount'] : ['aboutToAppear','build','activeBottomOffset'];
   const Klass = vm.runInContext(stripTypeScriptTypes(`class Runtime { ${names.map(n => lower(method(source,n))).join('\n')} }; Runtime`, { mode: 'transform' }), context);
   const page = Object.assign(new Klass(), { getUIContext: () => ({ px2vp: v => v / density, setKeyboardAvoidMode() {}, getHostContext() { return {}; } }),
-    initialText: '', richEmojiMode: false, hintText: '', mentionSuggestions: [], showExpand: false,
+    accent: { fill: '#1264C5' }, initialText: '', richEmojiMode: false, hintText: '', mentionSuggestions: [], showExpand: false,
     text: '', keyboardHeight: 0, showEmojiKeyboard: false, emojiPanelHeight: 300, unread: 1, highPriority: 0,
     canSubmit: () => false, emojiToggleIcon: () => ({}), replyIcon: () => ({}), onOpen() {} });
   let renderEnabled = false;

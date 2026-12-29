@@ -119,14 +119,14 @@ export struct LoginPage {
         })
         .onPageBegin((event: OnPageBeginEvent) => {
           this.resourceDiagnostics.beginNavigation();
-          Log.i(`${LOG_TAG} page begin url=${event.url}`);
+          Log.i(`${LOG_TAG} page begin`);
         })
         .onPageEnd((event: OnPageEndEvent) => {
-          Log.i(`${LOG_TAG} page end url=${event.url}`);
+          Log.i(`${LOG_TAG} page end`);
           WebSessionManager.saveCookies('LoginPage');
           this.logCfClearanceSnapshot('pageEnd');
           if (this.isLikelyLoggedInUrl(event.url)) {
-            this.signalLoginSuccess('pageEnd', event.url);
+            this.signalLoginSuccess('pageEnd');
           }
         })
         .onErrorReceive((event: OnErrorReceiveEvent) => {
@@ -139,7 +139,7 @@ export struct LoginPage {
           }
           const rqUrl: string = this.safeRequestUrl(event.request);
           const errCode: number = this.safeErrorCode(event.error);
-          Log.i(`${LOG_TAG} load error url=${rqUrl} code=${errCode} info=${this.safeErrorInfo(event.error)}`);
+          Log.i(`${LOG_TAG} load error code=${errCode}`);
           this.maybeRetryAfterMainFrameRst(rqUrl, errCode);
         })
         .onResourceLoad((event: OnResourceLoadEvent) => {
@@ -152,7 +152,7 @@ export struct LoginPage {
         .onHttpErrorReceive((event: OnHttpErrorReceiveEvent) => {
           const url: string = this.safeRequestUrl(event.request);
           const statusCode: number = this.safeResponseCode(event.response);
-          Log.i(`${LOG_TAG} http error url=${url} status=${statusCode} reason=${this.safeReasonMessage(event.response)}`);
+          Log.i(`${LOG_TAG} http error status=${statusCode}`);
           if (this.isChallengeRelatedHttpError(url, statusCode)) {
             this.startChallengeCookiePolling();
           }
@@ -207,7 +207,7 @@ export struct LoginPage {
     this.loginPollTimer = setInterval(() => {
       const hasAuthCookie: boolean = WebSessionManager.hasCookie(AUTH_COOKIE_NAME);
       if (hasAuthCookie && !this.initialAuthCookiePresent) {
-        this.signalLoginSuccess('cookiePoll', '');
+        this.signalLoginSuccess('cookiePoll');
       }
     }, LOGIN_POLL_INTERVAL_MS);
   }
@@ -221,12 +221,12 @@ export struct LoginPage {
   }
 
   // 登录成功统一出口:单次守卫,停掉两路轮询、落盘 cookie,再通知上层(关登录页 + 刷新会话)。
-  private async signalLoginSuccess(source: string, url: string): Promise<void> {
+  private async signalLoginSuccess(source: string): Promise<void> {
     if (this.hasSignaledLoginSuccess) {
       return;
     }
     this.hasSignaledLoginSuccess = true;
-    Log.i(`${LOG_TAG} login success signaled source=${source} url=${url}`);
+    Log.i(`${LOG_TAG} login success signaled source=${source}`);
     this.stopLoginCookiePolling();
     this.stopChallengeCookiePolling();
     await WebSessionManager.saveCookies('LoginPage');
@@ -279,7 +279,7 @@ export struct LoginPage {
     try {
       this.controller.loadUrl(AppConstants.LOGIN_URL);
     } catch (error) {
-      Log.i(`${LOG_TAG} reload login failed error=${JSON.stringify(error)}`);
+      Log.i(`${LOG_TAG} reload login failed`);
     }
   }
 
@@ -295,7 +295,7 @@ export struct LoginPage {
     try {
       const url: string = this.safeRequestUrl(event.request);
       if (url.indexOf(INTERCEPT_GOOGLE_GSI_HOST) >= 0 && url.indexOf(INTERCEPT_GOOGLE_GSI_PATH) >= 0) {
-        Log.i(`${LOG_TAG} intercept third-party script url=${url}`);
+        Log.i(`${LOG_TAG} intercept third-party script`);
         const response: WebResourceResponse = new WebResourceResponse();
         response.setResponseCode(204);
         response.setResponseData('');
@@ -304,7 +304,7 @@ export struct LoginPage {
         return response;
       }
     } catch (err) {
-      Log.i(`${LOG_TAG} intercept failed: ${JSON.stringify(err)}`);
+      Log.i(`${LOG_TAG} intercept failed`);
     }
     return undefined;
   }
@@ -329,7 +329,7 @@ export struct LoginPage {
     try {
       this.controller.loadUrl(AppConstants.LOGIN_URL);
     } catch (err) {
-      Log.i(`${LOG_TAG} main-frame RST retry load failed: ${JSON.stringify(err)}`);
+      Log.i(`${LOG_TAG} main-frame RST retry load failed`);
     }
   }
 
@@ -349,14 +349,6 @@ export struct LoginPage {
     }
   }
 
-  private safeErrorInfo(error: WebResourceError): string {
-    try {
-      return error.getErrorInfo();
-    } catch (err) {
-      return '';
-    }
-  }
-
   private safeResponseCode(response: WebResourceResponse): number {
     try {
       return response.getResponseCode();
@@ -365,11 +357,4 @@ export struct LoginPage {
     }
   }
 
-  private safeReasonMessage(response: WebResourceResponse): string {
-    try {
-      return response.getReasonMessage();
-    } catch (error) {
-      return '';
-    }
-  }
 }

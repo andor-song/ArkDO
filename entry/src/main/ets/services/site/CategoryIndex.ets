@@ -16,6 +16,7 @@ export class CategoryIndex {
   // 不必再为此单独发请求。
   private static cachedTopTags: TopicTag[] = [];
   private static inflight: Promise<TopicCategory[] | null> | null = null;
+  private static cacheEpoch: number = 0;
 
   // 按需加载分类:未就绪/页面已有数据(alreadyLoaded)时返回 null 表示无需更新;
   // 失败也返回 null(不打断页面主流程,下次调用再试)。
@@ -34,15 +35,26 @@ export class CategoryIndex {
     }
 
     if (!CategoryIndex.inflight) {
-      CategoryIndex.inflight = CategoryIndex.fetchCategories(bridge, logTag);
+      CategoryIndex.inflight = CategoryIndex.fetchCategories(bridge, logTag, CategoryIndex.cacheEpoch);
     }
-    const loaded: TopicCategory[] | null = await CategoryIndex.inflight;
-    CategoryIndex.inflight = null;
-    return loaded;
+    const request = CategoryIndex.inflight;
+    try {
+      return await request;
+    } catch {
+      Log.i(`${logTag} site metadata unavailable`);
+      return null;
+    } finally {
+      if (CategoryIndex.inflight === request) {
+        CategoryIndex.inflight = null;
+      }
+    }
   }
 
-  private static async fetchCategories(bridge: JsonNetworkClient, logTag: string): Promise<TopicCategory[] | null> {
+  private static async fetchCategories(bridge: JsonNetworkClient, logTag: string, epoch: number): Promise<TopicCategory[] | null> {
     const result: NetworkResult<SiteMetadata> = await new SiteService(bridge).getSiteMetadata();
+    if (epoch !== CategoryIndex.cacheEpoch) {
+      return null;
+    }
     if (result.success && result.data) {
       CategoryIndex.cachedCategories = result.data.categories;
       CategoryIndex.cachedTopTags = result.data.topTags;
@@ -53,25 +65,21 @@ export class CategoryIndex {
     return null;
   }
 
-  // 仅供单测复位静态缓存。
-  /**
-   * 清掉进程内的版块缓存。切站时必须调用 —— 版块是站点级数据,旧站的版块树
-   * 套在新站上会让抽屉/筛选显示一堆不存在的版块。
-   */
   /** 站点热门标签。尚未加载或站点没开标签功能时为空数组。 */
   static topTags(): TopicTag[] {
     return CategoryIndex.cachedTopTags;
   }
 
   static clearCache(): void {
+    // 切站后，旧请求即使更晚返回也不能覆盖新站的版块和标签。
+    CategoryIndex.cacheEpoch++;
     CategoryIndex.cachedTopTags = [];
     CategoryIndex.cachedCategories = null;
     CategoryIndex.inflight = null;
   }
 
   static resetForTest(): void {
-    CategoryIndex.cachedCategories = null;
-    CategoryIndex.inflight = null;
+    CategoryIndex.clearCache();
   }
 
   static find(categories: TopicCategory[], categoryId?: number): TopicCategory | undefined {

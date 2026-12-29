@@ -1,3 +1,4 @@
+import { DEFAULT_ACCENT, THEME_ACCENT_KEY, ThemeAccent } from '../../common/theme/ThemeAccent';
 import { TopicCategory, TopicTag } from '../../models/Topic';
 import { NOTIFICATION_LEVEL_MUTED, NOTIFICATION_LEVEL_REGULAR } from '../../services/topic/TopicNotificationLevels';
 import { TopicMetadataBadges } from './TopicBadges';
@@ -8,6 +9,7 @@ import { FaIconView, getFaIcon } from './FaIcon';
 // 只挂载当前标题,避免滚动时两个动画标题图层重叠,也避免暴露重复的无障碍标题。
 @Component
 export struct TopicDetailHeader {
+  @StorageProp(THEME_ACCENT_KEY) private accent: ThemeAccent = DEFAULT_ACCENT;
   @Prop summaryVisible: boolean = true;
   // 标题与分类/标签随详情、站点元数据异步到达而变化 → 用 @Prop 保持与父组件同步刷新。
   @Prop title: string = '';
@@ -40,15 +42,16 @@ export struct TopicDetailHeader {
   // 原生菜单项与 stackBuilder 的标题内容**抢同一条标题栏的右侧空间**,挤不下就直接不渲染,
   // 而且不给你任何「还有 N 项被收起来」的痕迹 —— 实测「成人礼」那帖 3 项只出 1 项(放大镜),
   // 「Chatgpt」那帖 2 项一项都不出。等于四个已开发完的功能在手机上根本没有入口。
-  // 自绘按钮走 Row 的固定 36vp,与标题的 layoutWeight(1) 各拿各的,不受宽度竞争影响。
+  // 自绘按钮走 Row 的固定 40vp,与标题的 layoutWeight(1) 各拿各的,不受宽度竞争影响。
   onMoreTap: () => void = () => {};
 
   build() {
-    Row({ space: 8 }) {
+    Row({ space: 4 }) {
       // stackBuilder 覆盖整条标题栏，需为 HDS 原生返回按钮留出不可点击的布局空间。
       Blank()
         .width(40)
         .height(40)
+        .margin({ right: 4 })
 
       Stack({ alignContent: Alignment.Start }) {
         if (this.summaryVisible) {
@@ -99,6 +102,9 @@ export struct TopicDetailHeader {
           .width('100%')
           .alignItems(HorizontalAlign.Start)
           .justifyContent(FlexAlign.Center)
+          .accessibilityGroup(true)
+          .accessibilityText(this.title)
+          .accessibilityDescription('回到首帖')
           // 整行(标题 + 徽章)都是回一楼的热区。
           .onClick(() => {
             this.onTitleClick();
@@ -120,13 +126,15 @@ export struct TopicDetailHeader {
             FaIconView({
               icon: getFaIcon(this.notificationLevel === NOTIFICATION_LEVEL_MUTED ? 'far-bell-slash' : 'far-bell'),
               color: this.notificationLevel === NOTIFICATION_LEVEL_MUTED
-                ? $r('app.color.icon_muted') : $r('app.color.ld_accent'),
-              iconSize: 16
+                ? $r('app.color.text_secondary') : this.accent.color,
+              iconSize: 18
             })
           }
         }
-        .width(36)
-        .height(36)
+        .width(40)
+        .height(40)
+        .accessibilityText(this.notificationLevel === NOTIFICATION_LEVEL_MUTED ? '帖子通知，已静音' : '帖子通知')
+        .enabled(!this.notificationLoading)
         .padding(0)
         .backgroundColor(Color.Transparent)
         .borderRadius(10)
@@ -143,13 +151,15 @@ export struct TopicDetailHeader {
             .height(16)
             .color($r('app.color.icon_muted'))
         } else if (this.bookmarked) {
-          FaIconView({ icon: getFaIcon('bookmark'), color: $r('app.color.ld_accent'), iconSize: 16 })
+          FaIconView({ icon: getFaIcon('bookmark'), color: this.accent.color, iconSize: 18 })
         } else {
-          FaIconView({ icon: getFaIcon('far-bookmark'), color: $r('app.color.icon_muted'), iconSize: 16 })
+          FaIconView({ icon: getFaIcon('far-bookmark'), color: $r('app.color.icon_secondary'), iconSize: 18 })
         }
       }
-      .width(36)
-      .height(36)
+      .width(40)
+      .height(40)
+      .enabled(!this.bookmarkLoading)
+      .accessibilityText(this.bookmarked ? '取消首帖书签' : '添加首帖书签')
       .padding(0)
       .backgroundColor(Color.Transparent)
       .borderRadius(10)
@@ -160,10 +170,11 @@ export struct TopicDetailHeader {
       // 「更多」动作入口(帖内搜索 / 只看某人 / 图片墙 / 编辑主题 / 手动验证)。
       // 常驻:里面至少有一项(帖内搜索)对任何人都可用,不像铃铛那样依赖服务端字段。
       Button({ type: ButtonType.Normal, stateEffect: true }) {
-        FaIconView({ icon: getFaIcon('ellipsis-vertical'), color: $r('app.color.icon_muted'), iconSize: 16 })
+        FaIconView({ icon: getFaIcon('ellipsis-vertical'), color: $r('app.color.icon_secondary'), iconSize: 18 })
       }
-      .width(36)
-      .height(36)
+      .width(40)
+      .height(40)
+      .accessibilityText('更多帖子操作')
       .padding(0)
       .backgroundColor(Color.Transparent)
       .borderRadius(10)

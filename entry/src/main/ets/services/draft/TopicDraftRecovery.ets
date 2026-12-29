@@ -69,7 +69,12 @@ export class TopicDraftRecovery {
     }
   }
 
-  static clear(key: string): void {
-    TopicDraftRecovery.snapshots.delete(key);
+  // 离页补存可能重新拍了一份同内容的快照。只清理已发表的正文和目标，不清理后续输入。
+  static releasePublished(snapshot: TopicDraftSnapshot): void {
+    const latest: TopicDraftSnapshot | undefined = TopicDraftRecovery.snapshots.get(snapshot.recoveryKey);
+    if (latest && latest.generation === snapshot.generation && latest.postId === snapshot.postId &&
+      latest.replyToPostNumber === snapshot.replyToPostNumber && latest.reply.trim() === snapshot.reply.trim()) {
+      TopicDraftRecovery.release(latest);
+    }
   }
 }

@@ -1,6 +1,6 @@
+import { DEFAULT_ACCENT, THEME_ACCENT_KEY, ThemeAccent } from '../../common/theme/ThemeAccent';
 import { Log } from '../../services/logging/Log';
 import webview from '@ohos.web.webview';
-import { image } from '@kit.ImageKit';
 import { common, OpenLinkOptions } from '@kit.AbilityKit';
 import { BusinessError, pasteboard } from '@kit.BasicServicesKit';
 import { HdsNavigation, HdsNavigationTitleMode } from '@kit.UIDesignKit';
@@ -24,22 +24,19 @@ const LOG_TAG: string = '[ArkDO][WebViewPage]';
 // 复用 App 全局 CookieManager(与 host webview 同源),站内链接可带登录态。
 @Component
 export struct WebViewPage {
+  @StorageProp(THEME_ACCENT_KEY) private accent: ThemeAccent = DEFAULT_ACCENT;
   // 窗口常驻全屏布局:根列自行避让状态栏(padding 在带背景的根列上,背景填满状态栏条)。
   @StorageProp(SYS_TOP_INSET_KEY) private sysTopInset: number = 0;
   url: string = '';
   pageTitle: string = '';
   onBackReady: (handler: () => boolean) => void = () => {};
   onBack: () => void = () => {};
-  // 引擎解析出页面 favicon 时回调。本页不关心它有什么用——是否留存由宿主决定
-  // (「我的站点」拿去缓存成站点图标,随手点开的帖子外链则直接丢弃)。
-  onFaviconReceived: (favicon: image.PixelMap) => void = () => {};
   private controller: webview.WebviewController = new webview.WebviewController();
   private resourceDiagnostics: WebResourceDiagnostics = new WebResourceDiagnostics('WebViewPage');
   @State private displayTitle: string = '';
   @State private progress: number = 0;
   @State private isLoading: boolean = true;
   // 主框架加载失败:盖一层错误页,否则用户面对的是一片白屏,只会以为 App 坏了。
-  // 对「我的站点」尤其要紧——DoH 只治 DNS 污染,遇上 IP 封锁/TLS 阻断照样打不开。
   @State private hasError: boolean = false;
   @State private errorDetail: string = '';
 
@@ -68,7 +65,7 @@ export struct WebViewPage {
       Column() {
         if (this.isLoading && this.progress < 100) {
           Progress({ value: this.progress, total: 100, type: ProgressType.Linear })
-            .color($r('app.color.brand'))
+            .color(this.accent.color)
             .backgroundColor($r('app.color.border'))
             .width('100%')
             .height(2)
@@ -96,13 +93,6 @@ export struct WebViewPage {
             })
             .onProgressChange((event: OnProgressChangeEvent) => {
               this.progress = event.newProgress;
-            })
-            // 引擎自己下载并解码的 favicon:走 ArkWeb 网络栈(吃 DoH)且不受 CORS 限制,
-            // 是被污染站点唯一能拿到图标的路径。同一页面可能回调多次(多个 <link rel=icon>),后到覆盖先到。
-            .onFaviconReceived((event: OnFaviconReceivedEvent) => {
-              if (event && event.favicon) {
-                this.onFaviconReceived(event.favicon);
-              }
             })
             // 新一轮导航开始:清掉上一次的错误页(重试成功时靠它把错误页揭掉)。
             .onPageBegin(() => {
@@ -259,7 +249,7 @@ export struct WebViewPage {
           .fontSize(15)
           .fontWeight(FontWeight.Medium)
           .fontColor(Color.White)
-          .backgroundColor($r('app.color.ld_accent'))
+          .backgroundColor(this.accent.fill)
           .height(40)
           .padding({ left: 28, right: 28 })
           .borderRadius(20)

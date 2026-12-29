@@ -1,7 +1,6 @@
 import { ArkWebNetworkBridge } from '../network/ArkWebNetworkBridge';
 import { CategoryIndex } from './CategoryIndex';
 import { CurrentSite } from './CurrentSite';
-import { ForumProvider } from './ForumProvider';
 import { DohManager } from '../network/DohManager';
 import { LoginGate } from '../session/LoginGate';
 import { Log } from '../logging/Log';
@@ -55,9 +54,8 @@ export class SiteSwitchCoordinator {
       Log.e(`${LOG_TAG} re-apply DoH failed: ${JSON.stringify(err)}`);
     }
 
-    if (target.length === 0 || ForumProvider.kind(target) !== 'discourse') {
-      // 空配置交给引导页；NexusPHP/Discuz 使用独立的原生阅读宿主。
-      Log.i(`${LOG_TAG} target does not use Discourse, skip host reload`);
+    if (!CurrentSite.isLinuxDo) {
+      Log.i(`${LOG_TAG} Linux.DO not ready, skip host reload`);
       return;
     }
     // reloadHost 内部已 markHostLoadIssued(关门闩 + 记一笔在途重载),不必在外面再关一次。

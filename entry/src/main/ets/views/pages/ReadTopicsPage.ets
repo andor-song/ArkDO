@@ -200,6 +200,7 @@ export struct ReadTopicsPage {
               topic: topic,
               category: CategoryIndex.find(this.categories, topic.categoryId),
               parentCategory: CategoryIndex.findParent(this.categories, topic.categoryId),
+              contentHorizontalPadding: 12,
               cardMode: true,
               onTopicClick: (selectedTopic: Topic) => {
                 selectedTopic.unseen = false;

@@ -1,3 +1,4 @@
+import { DEFAULT_ACCENT, THEME_ACCENT_KEY, ThemeAccent } from '../../common/theme/ThemeAccent';
 import { SessionEventBus } from '../../services/session/SessionEventBus';
 import { CurrentSite } from '../../services/site/CurrentSite';
 import { HdsNavigation, HdsNavigationTitleMode } from '@kit.UIDesignKit';
@@ -34,6 +35,7 @@ const SEARCH_DEBOUNCE_MS: number = 280;
  */
 @Component
 export struct PrivateMessageComposePage {
+  @StorageProp(THEME_ACCENT_KEY) private accent: ThemeAccent = DEFAULT_ACCENT;
   @StorageProp(SYS_TOP_INSET_KEY) private sysTopInset: number = 0;
   @StorageProp(SYS_BOTTOM_INSET_KEY) private sysBottomInset: number = 0;
   bridge: JsonNetworkClient | undefined = undefined;
@@ -324,7 +326,7 @@ export struct PrivateMessageComposePage {
               .height(36)
               .fontSize(14)
               .fontColor(Color.White)
-              .backgroundColor($r('app.color.brand'))
+              .backgroundColor(this.accent.fill)
               .borderRadius(18)
               .margin({ left: 8 })
               .enabled(this.recipientInput.trim().length > 0)
@@ -349,7 +351,7 @@ export struct PrivateMessageComposePage {
                     .layoutWeight(1)
                   Text('添加')
                     .fontSize(12)
-                    .fontColor($r('app.color.brand'))
+                    .fontColor(this.accent.color)
                 }
                 .width('100%')
                 .padding({ top: 8, bottom: 8 })
@@ -392,7 +394,7 @@ export struct PrivateMessageComposePage {
           .fontSize(15)
           .fontWeight(FontWeight.Medium)
           .fontColor(Color.White)
-          .backgroundColor($r('app.color.brand'))
+          .backgroundColor(this.accent.fill)
           .borderRadius(22)
           .margin({ left: 12, right: 12, top: 14 })
           .enabled(!this.sending && !this.sent)

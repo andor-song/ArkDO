@@ -161,13 +161,15 @@ export default function pushSubscriptionServiceTest() {
       expect(buildPushTokenDebugLogLine('[ArkDO][HarmonyPush]', 'token-123', true)).assertEqual('[ArkDO][HarmonyPush] token=<len=9>');
     });
 
-    // 日志会落盘且可导出,完整 deviceToken 等同于可向本机投递推送的凭据,绝不能整条进日志。
+    // 日志会落盘且可导出,deviceToken 是可投递凭据,日志只保留长度。
     it('masksPushTokenInDebugLog', 0, () => {
       const token: string = 'ABCDEF0123456789abcdefXYZ789';
       const masked: string = maskPushToken(token);
 
-      expect(masked).assertEqual('ABCDEF…XYZ789(len=28)');
+      expect(masked).assertEqual('<len=28>');
       expect(masked.indexOf(token) < 0).assertTrue();
+      expect(masked.indexOf('ABCDEF') < 0).assertTrue();
+      expect(masked.indexOf('XYZ789') < 0).assertTrue();
       expect(buildPushTokenDebugLogLine('[ArkDO][HarmonyPush]', token, true).indexOf(token) < 0).assertTrue();
     });
 

@@ -5,6 +5,19 @@ import test from 'node:test';
 import vm from 'node:vm';
 const root = new URL('../../entry/src/main/ets/', import.meta.url);
 const flush = () => new Promise(resolve => setImmediate(resolve));
+test('the network bridge keeps validation data for the caller without logging the path, headers or response', () => {
+  const {bridge,context} = fixture();
+  const logs=[];
+  context.Log.i = msg => logs.push(msg);
+  context.FileLogger.isVerbose = () => true;
+  const input = {statusCode:422,contentType:'application/json; field=HEADER_SECRET',
+    csrfSource:'invalid', csrfLastError:'CSRF_SECRET',body:'{"errors":["PRIVATE_BODY"]}'};
+  const result = bridge.convertEnvelope('/u/PRIVATE_USER?q=SEARCH_SECRET',input,'POST');
+  assert.equal(result.data,input.body);
+  assert.equal(result.statusCode,422);
+  assert.match(logs.join('\n'),/status=422/);
+  assert.doesNotMatch(logs.join('\n'),/SECRET|PRIVATE/);
+});
 function fixture() {
   const site = { epoch: 1, baseUrl: 'https://forum-a.test', isCurrentEpoch: epoch => site.epoch === epoch };
   const context = vm.createContext({

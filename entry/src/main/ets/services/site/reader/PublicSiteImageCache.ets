@@ -115,6 +115,7 @@ export class PublicSiteImageCache {
     }
   }
 
+  /** @throws { Error } 目录初始化失败由 download 捕获，返回空缓存路径。 */
   private static prepareDirectory(context: common.Context): string {
     const directory: string = `${context.cacheDir}/${CACHE_FOLDER}`;
     if (PublicSiteImageCache.directory === directory && fs.accessSync(directory)) return directory;

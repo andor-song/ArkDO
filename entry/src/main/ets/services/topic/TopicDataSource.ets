@@ -4,14 +4,18 @@ import { Topic } from '../../models/Topic';
 // LazyForEach 仍只创建视口附近列表项，避免多页主题行全部常驻成组件树。
 export class TopicDataSource implements IDataSource {
   private topics: Topic[] = [];
+  // 折叠只改变 LazyForEach 的视图。分页去重、已读回写始终使用完整列表和同一批 Topic 实例。
+  private visibleTopics: Topic[] = [];
+  private pinnedIds: Set<number> = new Set<number>();
+  private pinnedCollapsed: boolean = false;
   private listeners: DataChangeListener[] = [];
 
   totalCount(): number {
-    return this.topics.length;
+    return this.visibleTopics.length;
   }
 
   getData(index: number): Topic {
-    return this.topics[index];
+    return this.visibleTopics[index];
   }
 
   registerDataChangeListener(listener: DataChangeListener): void {
@@ -31,11 +35,26 @@ export class TopicDataSource implements IDataSource {
     return this.topics;
   }
 
-  reset(topics: Topic[]): void {
+  reset(topics: Topic[], collapsed: boolean = false): number {
     this.topics = topics.slice();
-    for (let index: number = 0; index < this.listeners.length; index++) {
-      this.listeners[index].onDataReloaded();
+    this.pinnedIds.clear();
+    // 只有完整刷新后经稳定分区的首段属于折叠组，翻页追加的置顶标记不算在内。
+    for (let i: number = 0; i < topics.length && topics[i].pinned === true; i++) {
+      this.pinnedIds.add(topics[i].id);
     }
+    this.setPinnedCollapsed(collapsed);
+    return this.pinnedCount();
+  }
+
+  pinnedCount(): number {
+    return this.pinnedIds.size;
+  }
+
+  setPinnedCollapsed(collapsed: boolean): void {
+    this.pinnedCollapsed = collapsed;
+    this.visibleTopics = collapsed && this.pinnedIds.size > 0
+      ? this.topics.filter((topic: Topic) => !this.pinnedIds.has(topic.id)) : this.topics;
+    this.notifyReload();
   }
 
   appendUnique(nextTopics: Topic[]): number {
@@ -43,8 +62,10 @@ export class TopicDataSource implements IDataSource {
     if (fresh.length === 0) {
       return 0;
     }
-    const startIndex: number = this.topics.length;
+    const startIndex: number = this.visibleTopics.length;
+    const showingAll: boolean = this.visibleTopics === this.topics;
     this.topics = this.topics.concat(fresh);
+    this.visibleTopics = showingAll ? this.topics : this.visibleTopics.concat(fresh);
     for (let i: number = 0; i < fresh.length; i++) {
       for (let j: number = 0; j < this.listeners.length; j++) {
         this.listeners[j].onDataAdd(startIndex + i);
@@ -62,6 +83,7 @@ export class TopicDataSource implements IDataSource {
         continue;
       }
       incomingIds.add(topic.id);
+      this.pinnedIds.delete(topic.id);
       incoming.push(topic);
     }
     if (incoming.length === 0) {
@@ -75,7 +97,7 @@ export class TopicDataSource implements IDataSource {
       }
     }
     this.topics = incoming.concat(remaining);
-    this.notifyReload();
+    this.setPinnedCollapsed(this.pinnedCollapsed);
     return incoming.length;
   }
 

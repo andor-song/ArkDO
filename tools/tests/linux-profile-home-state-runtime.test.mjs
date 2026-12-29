@@ -202,7 +202,7 @@ function renderProfile(page, name, segment) {
   const context = vm.createContext(globals);
   const code = `class Render { ${lowerBuilders(builder)} ${lowerBuilders(method(sources[name], 'RetryHint'))} }; Render`;
   const Render = vm.runInContext(stripTypeScriptTypes(code, { mode: 'transform' }), context);
-  const target = Object.assign(new Render(), page, { selectedSegment: segment, EmptyHint: text => visible.push(text), StatsGrid: () => visible.push('stats'),
+  const target = Object.assign(new Render(), page, { accent: { color: '#1264C5' }, selectedSegment: segment, EmptyHint: text => visible.push(text), StatsGrid: () => visible.push('stats'),
     getTopTopics: () => [], getTopReplies: () => [], getUsername: () => page.username, loadProfileData: () => page.loadProfileData(page.username),
     ensureLikedLoaded: () => page.ensureLikedLoaded() });
   if (segment !== undefined) target.SegmentList(); else target.Render();

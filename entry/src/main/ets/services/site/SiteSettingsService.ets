@@ -11,13 +11,9 @@ const LOG_TAG: string = '[ArkDO][SiteSettings]';
  * SiteSetting.client_settings_json),匿名也能读,服务端还有 30 分钟缓存,拉一次很便宜。
  *
  * ## 为什么必须动态读
- * 上传相关的每一项都是站长可改的,实测差得很远:
+ * 图片、附件上限和扩展名白名单可能调整。历史实测仅作参考：
  *
  *     linux.do            : 图片 4096 KB / 附件 4096 KB
- *     meta.discourse.org  : 图片 10240 KB / 附件 30000 KB
- *
- * 白名单更是天差地别(linux.do 允许 zip/7z/xz 却不允许 mp4)。ArkDO 是通用 Discourse
- * 客户端,任何写死的数字都会在某个站上是错的。
  *
  * ## 拿不到时的策略
  * 回落到 Discourse 出厂默认值而不是「禁用上传」。设置拉失败多半是网络抖动,直接封掉入口

@@ -115,7 +115,7 @@ export default function userFacingErrorTest() {
     // statusCode===0 的五种成因在用户语言里引导完全不同,靠 failureKind 区分,不靠 message。
     it('zeroStatusIsSplitByFailureKind', 0, () => {
       expect(classifyFailure(failed<string>(0, {
-        message: '尚未选择论坛。', failureKind: NetworkFailureKind.NO_ACTIVE_SITE
+        message: 'Linux.DO 尚未就绪，请稍后重试。', failureKind: NetworkFailureKind.NO_ACTIVE_SITE
       }))).assertEqual(FailureCause.NO_ACTIVE_SITE);
 
       expect(classifyFailure(failed<string>(0, {
@@ -213,7 +213,7 @@ export default function userFacingErrorTest() {
     // 单条断言写死句子会在下次改措辞时变成维护负担,这里只钉「不泄漏」这一条性质。
     it('neverLeaksInternalWordsAcrossAllCauses', 0, () => {
       const samples: NetworkResult<string>[] = [
-        failed<string>(0, { message: '尚未选择论坛。', failureKind: NetworkFailureKind.NO_ACTIVE_SITE }),
+        failed<string>(0, { message: 'Linux.DO 尚未就绪，请稍后重试。', failureKind: NetworkFailureKind.NO_ACTIVE_SITE }),
         failed<string>(0, { message: 'ArkWeb 宿主尚未就绪。', failureKind: NetworkFailureKind.HOST_NOT_READY }),
         failed<string>(0, { message: 'TypeError: Failed to fetch', failureKind: NetworkFailureKind.TRANSPORT }),
         failed<string>(0, { message: 'ArkWeb 请求超时。', failureKind: NetworkFailureKind.TIMEOUT }),
@@ -296,10 +296,10 @@ export default function userFacingErrorTest() {
 
       const noSite: NetworkResult<string> = failed<string>(0, {
         code: NetworkErrorCode.NETWORK_FAILURE,
-        message: '尚未选择论坛。',
+        message: 'Linux.DO 尚未就绪，请稍后重试。',
         failureKind: NetworkFailureKind.NO_ACTIVE_SITE
       });
-      expect(friendlyFailure(noSite, COPY)).assertContain('添加论坛');
+      expect(friendlyFailure(noSite, COPY)).assertContain('Linux.DO 尚未就绪');
 
       const challenge: NetworkResult<string> = failed<string>(403, {
         code: NetworkErrorCode.CHALLENGE_REQUIRED,

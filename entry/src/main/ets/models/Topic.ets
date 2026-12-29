@@ -16,6 +16,9 @@ export interface TopicCategory {
   uploadedLogo?: string;
   icon?: string;
   readRestricted?: boolean;
+  descriptionText?: string;
+  topicCount?: number;
+  topicsWeek?: number;
 }
 
 // @Observed:列表项的 unseen / unreadPosts 变化(点击已读、返回同步)要能驱动

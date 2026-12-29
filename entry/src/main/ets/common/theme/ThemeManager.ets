@@ -1,11 +1,12 @@
 import { Log } from '../../services/logging/Log';
 import { common, Configuration, ConfigurationConstant } from '@kit.AbilityKit';
-import { preferences } from '@kit.ArkData';
+import { AppSettingsStore } from '../prefs/AppSettingsStore';
+import { DEFAULT_ACCENT, resolveAccent, THEME_ACCENT_KEY, ThemeAccent } from './ThemeAccent';
 import { ImmersiveWindow } from '../utils/ImmersiveWindow';
 
 const LOG_TAG: string = '[ArkDO][Theme]';
-const PREF_STORE_NAME: string = 'app_settings';
 const PREF_KEY_THEME_MODE: string = 'themeMode';
+const PREF_KEY_ACCENT: string = 'themeAccentId';
 
 /** AppStorage 中主题模式的 key，供 UI 通过 @StorageLink/@StorageProp 绑定。 */
 export const THEME_MODE_STORAGE_KEY: string = 'themeMode';
@@ -36,6 +37,7 @@ export class ThemeManager {
   // 导致深色模式下 appIsDark 一直是 false(高亮底色、公式染色错用浅色)。
   private static effectiveIsDark: boolean = false;
   private static currentMode: ThemeMode = ThemeMode.SYSTEM;
+  private static accentId: string = DEFAULT_ACCENT.id;
 
   /** 纯映射：ThemeMode -> 系统 ColorMode（便于单测）。 */
   static toColorMode(mode: ThemeMode): ConfigurationConstant.ColorMode {
@@ -75,14 +77,8 @@ export class ThemeManager {
 
   /** 应用启动时调用：读取上次选择并应用；首次无记录等价于跟随系统。 */
   static init(context: common.UIAbilityContext): void {
-    let mode: ThemeMode = ThemeMode.SYSTEM;
-    try {
-      const store: preferences.Preferences = preferences.getPreferencesSync(context, { name: PREF_STORE_NAME });
-      const raw: string = store.getSync(PREF_KEY_THEME_MODE, ThemeMode.SYSTEM) as string;
-      mode = ThemeManager.parseMode(raw);
-    } catch (err) {
-      Log.e(`${LOG_TAG} read theme mode failed: ${JSON.stringify(err)}`);
-    }
+    const mode = ThemeManager.parseMode(AppSettingsStore.getString(context, PREF_KEY_THEME_MODE) ?? '');
+    ThemeManager.accentId = resolveAccent(AppSettingsStore.getString(context, PREF_KEY_ACCENT) ?? '', false).id;
     ThemeManager.currentMode = mode;
     AppStorage.setOrCreate(THEME_MODE_STORAGE_KEY, mode);
     // 必须早于 applyColorMode 读:强制主题一经下发,config.colorMode 就变成那个强制值,
@@ -116,13 +112,15 @@ export class ThemeManager {
     AppStorage.setOrCreate(THEME_MODE_STORAGE_KEY, mode);
     ThemeManager.applyColorMode(context, mode);
     ThemeManager.recomputeIsDark();
-    try {
-      const store: preferences.Preferences = preferences.getPreferencesSync(context, { name: PREF_STORE_NAME });
-      store.putSync(PREF_KEY_THEME_MODE, mode);
-      store.flush();
-    } catch (err) {
-      Log.e(`${LOG_TAG} persist theme mode failed: ${JSON.stringify(err)}`);
-    }
+    AppSettingsStore.putString(context, PREF_KEY_THEME_MODE, mode);
+  }
+
+  static setAccent(context: common.Context, id: string): void {
+    const dark = ThemeManager.resolveIsDark(ThemeManager.currentMode, ThemeManager.effectiveIsDark);
+    const accent = resolveAccent(id, dark);
+    ThemeManager.accentId = accent.id;
+    AppStorage.setOrCreate(THEME_ACCENT_KEY, accent);
+    AppSettingsStore.putString(context, PREF_KEY_ACCENT, accent.id);
   }
 
   private static applyColorMode(context: common.Context, mode: ThemeMode): void {
@@ -138,8 +136,12 @@ export class ThemeManager {
   private static recomputeIsDark(): void {
     const dark: boolean = ThemeManager.resolveIsDark(ThemeManager.currentMode, ThemeManager.effectiveIsDark);
     // 值没变就不写,避免无谓地惊动所有 @StorageProp('appIsDark') 的组件重渲染。
-    if (AppStorage.get<boolean>(APP_IS_DARK_STORAGE_KEY) !== dark) {
+    const changed = AppStorage.get<boolean>(APP_IS_DARK_STORAGE_KEY) !== dark;
+    if (changed) {
       AppStorage.setOrCreate(APP_IS_DARK_STORAGE_KEY, dark);
+    }
+    if (changed || AppStorage.get<ThemeAccent>(THEME_ACCENT_KEY)?.id !== ThemeManager.accentId) {
+      AppStorage.setOrCreate(THEME_ACCENT_KEY, resolveAccent(ThemeManager.accentId, dark));
     }
     // 常驻全屏布局下系统栏图标色不随颜色模式自动翻转,须随主题手动同步(深色浅图标、浅色深图标)。
     ImmersiveWindow.applyBarContentColor(dark);

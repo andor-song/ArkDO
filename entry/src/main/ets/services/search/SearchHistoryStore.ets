@@ -17,6 +17,7 @@ const MAX_HISTORY: number = 10;
  * 空态展示、点击回填搜索框用;纯本地,不涉网。
  */
 export class SearchHistoryStore {
+  /** @throws { Error } 存储不可用；load / persist 负责捕获。 */
   private static getStore(context: common.Context): preferences.Preferences {
     return preferences.getPreferencesSync(context, { name: PREF_STORE_NAME });
   }

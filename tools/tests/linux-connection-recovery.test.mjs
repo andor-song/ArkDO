@@ -56,10 +56,10 @@ function fixture({ holdRestore = false } = {}) {
     return chain(target);
   } });
   const component = (...args) => { if (typeof args.at(-1) === 'function') args.at(-1)(); return chain(); };
-  const site = { isConfigured: true, baseUrl: 'https://linux.do', epoch: 1, isCurrentEpoch: epoch => epoch === site.epoch };
+  const site = { get isLinuxDo() { return this.isConfigured && this.baseUrl === 'https://linux.do'; }, isConfigured: true, baseUrl: 'https://linux.do', epoch: 1, isCurrentEpoch: epoch => epoch === site.epoch };
   const context = vm.createContext({
-    Log: { i() {}, w() {}, e() {} }, LOG_TAG: '', DIAG_TAG: '', CurrentSite: site,
-    ForumProvider: { kind: () => 'discourse' }, EmojiCatalogService: { ensureLoaded() {} },
+    Log: { i() {}, w() {}, e() {} }, LOG_TAG: '', DIAG_TAG: '', CurrentSite: site, RootSheet: { CHALLENGE: 'verify' },
+    EmojiCatalogService: { ensureLoaded() {} },
     AuthTokenStore: { restoreIntoCookieJar() {
       const epoch = site.epoch;
       let resolve;
@@ -88,11 +88,11 @@ function fixture({ holdRestore = false } = {}) {
   const bus = run(read('services/session/SessionEventBus.ets').replace(/^import .*;\s*$/gm, '').replace(/^export /gm, '') + '\nSessionEventBus');
   const LoadState = run(`class LoadState { ${['build', 'ManualVerifyButton', 'EmptyContent', 'onManualVerify'].map(name => lowerBuilders(method(loadStateSource, name))).join('\n')} }; LoadState`);
   context.LoadStateView = props => {
-    const state = Object.assign(new LoadState(), { recoveryState: 0, isLoading: false, showRetry: false,
+    const state = Object.assign(new LoadState(), { accent: { color: '#1264C5' }, recoveryState: 0, isLoading: false, showRetry: false,
       requiresChallenge: false, showManualVerify: false, emptyTitle: '', emptySubtitle: '', message: '', loadingText: '' }, props);
     state.build(); return chain();
   };
-  const Root = run(`class Root { ${['HomeRoot', 'handleArkWebReady', 'handleArkWebLoadFailed', 'reloadHostForDoh', 'retryHostConnection', 'popNavigation', 'restoreAuthCookies'].map(name => lowerBuilders(method(rootSource, name))).join('\n')} }; Root`);
+  const Root = run(`class Root { ${['HomeRoot', 'handleArkWebReady', 'handleArkWebLoadFailed', 'reloadHostForDoh', 'retryHostConnection', 'popNavigation', 'restoreAuthCookies', 'openChallengeSheet', 'handleChallengeRequired', 'onLocalSettingsPage'].map(name => lowerBuilders(method(rootSource, name))).join('\n')} }; Root`);
   const bridge = { canFetch: () => canFetch, markHostReloading: () => { canFetch = false; }, setDownloadContext() {} };
   const state = Object.assign(new Root(), {
     bridge, activeRoot: true, isArkWebReady: true, hostLoadFailed: true, isHostConnecting: false, hostReadyEpoch: 0,
@@ -100,7 +100,7 @@ function fixture({ holdRestore = false } = {}) {
     currentUser: undefined, sidebarTags: [], sidebarCategoryIds: [], profileSwipeActive: false,
     getAnonymousUser: () => ({ id: 0, username: '' }), getUIContext: () => ({ getHostContext: () => undefined }),
     hostContext: () => undefined, checkCurrentUser: () => sessionChecks.push(site.epoch), recheckSessionIfNeeded() {},
-    navPathStack: { pushPath: route => routes.push(route), pop: () => routes.pop() }
+    navPathStack: { pushPath: route => routes.push(route), pop: () => routes.pop(), getAllPathName: () => routes.map(r => r.name) }
   });
   const reactive = new Set([...rootSource.matchAll(/@State[^\n]*?\b(?:private )?(\w+)(?:\??):/g)].map(match => match[1]));
   const root = new Proxy(state, { get(target, key) { if (reactive.has(key)) observed.add(key); return target[key]; } });
@@ -110,6 +110,7 @@ function fixture({ holdRestore = false } = {}) {
     ${['HostConnectionState', 'emptySubtitleForFeed', 'refreshLatestTopics', 'fetchTopicPage', 'handleSessionChanged',
       'handleHostReadyEpoch', 'runPendingSessionRefresh'].map(name => lowerBuilders(method(homeSource, name))).join('\n')} }; Home`);
   const home = Object.assign(new Home(), {
+    accent: { color: '#1264C5', fill: '#1264C5' },
     bridge, pageActive: true, topics: [], listQuery: { filter: 'unread', categoryId: 8, tag: 'harmony' },
     draftQuery: { filter: 'unread', categoryId: 8, tag: 'harmony' }, listQueryEpoch: 0, listRequestEpoch: 0,
     loadFailed: true, isInitialLoading: false, isRefreshing: false, isLoadingMore: false, isLoadingIncoming: false,
@@ -137,6 +138,29 @@ function fixture({ holdRestore = false } = {}) {
     ready: async () => { canFetch = true; await root.handleArkWebReady(); root.HomeRoot(); home.handleHostReadyEpoch(); await settle(); },
     setCanFetch: value => { canFetch = value; }, hostReloads: () => hostReloads, manualChallenges: () => manualChallenges };
 }
+
+test('background verification cannot cover local settings; explicit verification and foreground topics still work', () => {
+  const { root, routes, networkPage } = fixture();
+  const calls = [];
+  root.challengeRecovery = { handleChallengeSignal: () => calls.push('start'), notifySheetDismissed: () => calls.push('defer') };
+  root.handledChallengeVersion = 0;
+  root.isSheetVisible = false;
+  root.handleChallengeRequired({ version: 1 });
+  routes.push({ name: 'settings' });
+  root.openChallengeSheet(); // Home started the request before we opened Settings.
+  assert.equal(root.isSheetVisible, false);
+  root.handleChallengeRequired({ version: 2 });
+  assert.deepEqual(calls, ['start', 'defer']);
+  routes.push({ name: 'networkSettings' });
+  networkPage().onActiveChallenge();
+  assert.equal(root.isSheetVisible, true);
+  root.isSheetVisible = false;
+  routes.push({ name: 'topicDetail' });
+  root.handleChallengeRequired({ version: 3 });
+  root.openChallengeSheet();
+  assert.equal(root.isSheetVisible, true);
+  assert.deepEqual(calls, ['start', 'defer', 'start']);
+});
 
 // A return to Home.refreshLatestTopics-only would leave the reload count at zero.
 test('failed-host retry dispatches a reload, renders waiting and coalesces repeated taps', async () => {

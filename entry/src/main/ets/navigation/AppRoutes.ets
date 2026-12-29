@@ -25,20 +25,15 @@ export enum AppRouteName {
   // 个人资料编辑页:登录本人编辑姓名/头衔/网站/所在地/简介,入口在个人中心身份卡。
   PROFILE_EDIT = 'profileEdit',
   WEB = 'web',
+  CATEGORIES = 'categories',
   NOTIFICATIONS = 'notifications',
   BOOKMARKS = 'bookmarks',
   DRAFTS = 'drafts',
-  MESSAGES = 'messages',
   // 原生聊天页(私信直聊频道):气泡列表+输入条,代替 WebView 打开 /chat/c/{title}/{id}。
   CHAT = 'chat',
   ACTIVITY = 'activity',
   BADGES = 'badges',
   READ_TOPICS = 'readTopics',
-  SITES = 'sites',
-  // 论坛管理页:添加/切换/删除 App 原生浏览的 Discourse 论坛。与 SITES(生态站点快捷方式)
-  // 不是一回事——切换这里的论坛,全 app 的接口地址会跟着换,读的也是那个论坛的登录态。
-  // 注意「换」不等于「退出」:cookie 由系统按域名分开存,切走不会清掉原论坛的登录,切回来还在。
-  FORUMS = 'forums',
   // 他人主页:点任意头像进这里。PROFILE 是「我的」页,与本页无关(那页混着登出/设置/草稿)。
   USER_PROFILE = 'userProfile',
   // 他被采纳为解决方案的回复列表,入口是他人主页统计格里的「解决方案」。
@@ -217,28 +212,6 @@ export function buildDiagnosticsSettingsRouteParam(source: string): DiagnosticsS
   };
 }
 
-// 站点管理页参数:站点全存在本地 preferences,页面自己读,只留来源标记。
-export interface SitesRouteParam {
-  source: string;
-}
-
-export function buildSitesRouteParam(source: string): SitesRouteParam {
-  return {
-    source: source
-  };
-}
-
-// 论坛管理页参数:与站点管理页同理,论坛列表全在本地 preferences,只留来源标记。
-export interface ForumsRouteParam {
-  source: string;
-}
-
-export function buildForumsRouteParam(source: string): ForumsRouteParam {
-  return {
-    source: source
-  };
-}
-
 export interface LevelProgressRouteParam {
   isLoggedIn: boolean;
 }
@@ -270,6 +243,16 @@ export function isProfileEditRouteParam(param: Object | undefined): boolean {
 
 export interface NotificationsRouteParam {
   source: string;
+}
+
+export interface CategoriesRouteParam {
+  source: string;
+}
+
+export function buildCategoriesRouteParam(source: string): CategoriesRouteParam {
+  return {
+    source: source
+  };
 }
 
 // 已读帖子列表参数:/read.json 取的就是当前登录用户,无需用户名,只留来源标记。
@@ -319,25 +302,6 @@ export function isDraftsRouteParam(param: Object | undefined): boolean {
   }
   const candidate: DraftsRouteParam = param as DraftsRouteParam;
   return typeof candidate.username === 'string';
-}
-
-// 兼容私信入口参数：进入消息中心的私信栏目；请求身份以根页面实时登录态为准。
-export interface MessagesRouteParam {
-  username: string;
-}
-
-export function buildMessagesRouteParam(username: string): MessagesRouteParam {
-  return {
-    username: username
-  };
-}
-
-export function isMessagesRouteParam(param: Object | undefined): boolean {
-  if (!param) {
-    return false;
-  }
-  const candidate: MessagesRouteParam = param as MessagesRouteParam;
-  return typeof candidate.username === 'string' && candidate.username.length > 0;
 }
 
 // 原生聊天页参数:直聊频道 id + 标题 + 当前登录者。channelId 是打开目的地的唯一 key;
@@ -527,14 +491,9 @@ export function buildNotificationsRouteParam(source: string): NotificationsRoute
 }
 
 // 通用 WebView 页参数:要打开的 URL 与可选标题(缺省时页面用域名兜底)。
-// siteId:从「我的站点」打开时带上,WEB 页据此把引擎交出的 favicon 缓存为该站点图标;
-// 帖子外链不带,favicon 直接丢弃(不给随手点开的外链留缓存文件)。
 export interface WebRouteParam {
   url: string;
   title?: string;
-  siteId?: string;
-  // TangPT 等可选原生站点页可显式要求走普通网页；默认仍按站点策略分流。
-  native?: boolean;
 }
 
 export function buildTopicDetailRouteParam(topicId: number, slug: string | undefined, title: string, targetPostNumber?: number, highlightTarget?: boolean): TopicDetailRouteParam {
@@ -581,12 +540,10 @@ export function buildProfileRouteParam(source: string): ProfileRouteParam {
   };
 }
 
-export function buildWebRouteParam(url: string, title?: string, siteId?: string, native?: boolean): WebRouteParam {
+export function buildWebRouteParam(url: string, title?: string): WebRouteParam {
   return {
     url: url,
-    title: title,
-    siteId: siteId,
-    native: native
+    title: title
   };
 }
 
@@ -597,8 +554,7 @@ export function isWebRouteParam(param: Object | undefined): boolean {
 
   const candidate: WebRouteParam = param as WebRouteParam;
   return typeof candidate.url === 'string' && candidate.url.length > 0 &&
-    (candidate.title === undefined || typeof candidate.title === 'string') &&
-    (candidate.native === undefined || typeof candidate.native === 'boolean');
+    (candidate.title === undefined || typeof candidate.title === 'string');
 }
 
 // LINUX DO Credit 页参数:数据全从 credit.linux.do 现取,无需带用户名。

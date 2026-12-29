@@ -37,6 +37,7 @@ export struct AudioPlayer {
   private coordinatorId: number = 0;
 
   aboutToAppear(): void {
+    this.status = 'idle';
     this.coordinatorId = MediaPlaybackCoordinator.register(() => {
       this.stopForCoordinator();
     });
@@ -44,6 +45,7 @@ export struct AudioPlayer {
 
   aboutToDisappear(): void {
     MediaPlaybackCoordinator.unregister(this.coordinatorId);
+    this.coordinatorId = 0;
     this.releasePlayer();
   }
 
@@ -130,12 +132,8 @@ export struct AudioPlayer {
   }
 
   private onPrimaryTap(): void {
-    if (this.status === 'loading') {
+    if (this.coordinatorId === 0 || this.status === 'loading') {
       return;
-    }
-    if (this.status === 'error') {
-      this.releasePlayer();
-      this.status = 'idle';
     }
     if (this.status === 'playing') {
       this.pause();
@@ -152,91 +150,73 @@ export struct AudioPlayer {
 
   // linux.do 上传件:先下载到沙箱(http 带 cookie 跟 302 过 CF)再用 fdSrc 播本地;外站直链:直接 avPlayer.url
   // 流式播放。两条路都进 bindEvents 的 initialized→prepared→playing 状态机。
-  private startPlayback(): void {
+  private async startPlayback(): Promise<void> {
     if (this.src.length === 0) {
       return;
     }
+    // 注册号只在本次挂载有效。正在下载或创建时可能已经离帖，不能再占用文件和播放器。
+    const owner: number = this.coordinatorId;
     this.status = 'loading';
-    const direct: boolean = !MediaSource.needsDownloadBridge(this.src);
-    Log.i(`${LOG_TAG} startPlayback direct=${direct} src=${this.src}`);
-    if (direct) {
-      this.playRemoteUrl(this.src);
-      return;
-    }
-    this.onResolveMedia(this.src).then((path: string) => {
-      this.playLocalFile(path);
-    }).catch((error: Object) => {
-      this.handleError('download failed', error);
-    });
-  }
-
-  // 外站公开直链:AVPlayer 直接流式播放,无沙箱文件句柄。用 createMediaSourceWithUrl 带浏览器 UA + Referer,
-  // 以过第三方文件床的防盗链;setMediaSource 成功后走 bindEvents 的 initialized→prepared→playing 状态机。
-  private playRemoteUrl(url: string): void {
-    media.createAVPlayer().then((avPlayer: media.AVPlayer) => {
+    this.currentMs = 0;
+    this.durationMs = 0;
+    this.seeking = false;
+    try {
+      const local: boolean = MediaSource.needsDownloadBridge(this.src);
+      const source: string = local ? await this.onResolveMedia(this.src) : this.src;
+      if (owner !== this.coordinatorId) {
+        return;
+      }
+      const avPlayer: media.AVPlayer = await media.createAVPlayer();
+      if (owner !== this.coordinatorId) {
+        this.disposePlayer(avPlayer);
+        return;
+      }
       this.player = avPlayer;
       this.bindEvents(avPlayer);
-      try {
+      if (local) {
+        const file: fs.File = fs.openSync(source, fs.OpenMode.READ_ONLY);
+        this.mediaFile = file;
+        avPlayer.fdSrc = { fd: file.fd };
+      } else {
         const headers: Record<string, string> = {
           'User-Agent': REMOTE_MEDIA_UA,
           'Referer': AppConstants.BASE_URL
         };
-        const source: media.MediaSource = media.createMediaSourceWithUrl(url, headers);
-        Log.i(`${LOG_TAG} setMediaSource url=${url}`);
-        // setMediaSource 同步设源(返回 void,不能链 .catch),成功后状态机推进到 initialized;
-        // 后续失败经 bindEvents 的 prepare().catch 与 on('error') 上报。
-        avPlayer.setMediaSource(source);
-      } catch (error) {
-        this.handleError('build media source failed', error);
+        avPlayer.setMediaSource(media.createMediaSourceWithUrl(source, headers));
       }
-    }).catch((error: BusinessError) => {
-      this.handleError('createAVPlayer failed', error);
-    });
-  }
-
-  private playLocalFile(path: string): void {
-    let file: fs.File;
-    try {
-      file = fs.openSync(path, fs.OpenMode.READ_ONLY);
     } catch (error) {
-      this.handleError('open local file failed', error);
-      return;
-    }
-    this.mediaFile = file;
-    media.createAVPlayer().then((avPlayer: media.AVPlayer) => {
-      this.player = avPlayer;
-      this.bindEvents(avPlayer);
-      try {
-        avPlayer.fdSrc = { fd: file.fd };
-      } catch (error) {
-        this.handleError('set fdSrc failed', error);
+      if (owner === this.coordinatorId) {
+        this.handleError('start playback failed', error);
       }
-    }).catch((error: BusinessError) => {
-      this.handleError('createAVPlayer failed', error);
-    });
+    }
   }
 
   private bindEvents(avPlayer: media.AVPlayer): void {
     avPlayer.on('stateChange', (state: string) => {
+      if (avPlayer !== this.player) {
+        return;
+      }
       Log.i(`${LOG_TAG} stateChange ${state}`);
       switch (state) {
         case 'initialized':
           avPlayer.prepare().catch((error: BusinessError) => {
-            this.handleError('prepare failed', error);
+            this.handleError('prepare failed', error, avPlayer);
           });
           break;
         case 'prepared':
           this.durationMs = avPlayer.duration > 0 ? avPlayer.duration : 0;
           // 下载竞态:加载期间若已被别的播放器抢占,则不自动开播,停在暂停态等用户再点。
           if (MediaPlaybackCoordinator.isActive(this.coordinatorId)) {
-            avPlayer.play().catch((error: BusinessError) => {
-              this.handleError('play failed', error);
-            });
+            this.play();
           } else {
             this.status = 'paused';
           }
           break;
         case 'playing':
+          if (!MediaPlaybackCoordinator.isActive(this.coordinatorId)) {
+            this.pause();
+            break;
+          }
           this.status = 'playing';
           break;
         case 'paused':
@@ -251,35 +231,31 @@ export struct AudioPlayer {
       }
     });
     avPlayer.on('timeUpdate', (time: number) => {
-      if (!this.seeking) {
+      if (avPlayer === this.player && !this.seeking) {
         this.currentMs = time;
       }
     });
     avPlayer.on('durationUpdate', (duration: number) => {
-      if (duration > 0) {
+      if (avPlayer === this.player && duration > 0) {
         this.durationMs = duration;
       }
     });
     avPlayer.on('error', (error: BusinessError) => {
-      this.handleError('avplayer error', error);
+      this.handleError('avplayer error', error, avPlayer);
     });
   }
 
   private play(): void {
-    if (!this.player) {
-      return;
-    }
-    this.player.play().catch((error: BusinessError) => {
-      this.handleError('resume play failed', error);
+    const player: media.AVPlayer | undefined = this.player;
+    player?.play().catch((error: BusinessError) => {
+      this.handleError('play failed', error, player);
     });
   }
 
   private pause(): void {
-    if (!this.player) {
-      return;
-    }
-    this.player.pause().catch((error: BusinessError) => {
-      this.handleError('pause failed', error);
+    const player: media.AVPlayer | undefined = this.player;
+    player?.pause().catch((error: BusinessError) => {
+      this.handleError('pause failed', error, player);
     });
   }
 
@@ -299,21 +275,30 @@ export struct AudioPlayer {
     }
   }
 
-  private handleError(context: string, error: Object): void {
+  private handleError(context: string, error: Object, source?: media.AVPlayer): void {
+    if (source && source !== this.player) {
+      return;
+    }
     const err: BusinessError = error as BusinessError;
     const code: number | undefined = err ? err.code : undefined;
-    const message: string | undefined = err ? err.message : undefined;
-    Log.e(`${LOG_TAG} ${context}: code=${code} message=${message} str=${String(error)}`);
+    Log.e(`${LOG_TAG} ${context}: code=${code}`);
+    this.releasePlayer();
     this.status = 'error';
+  }
+
+  private async disposePlayer(player: media.AVPlayer): Promise<void> {
+    try {
+      await player.release();
+    } catch (error) {
+      Log.e(`${LOG_TAG} release failed`);
+    }
   }
 
   private releasePlayer(): void {
     const avPlayer: media.AVPlayer | undefined = this.player;
     this.player = undefined;
     if (avPlayer) {
-      avPlayer.release().catch((error: BusinessError) => {
-        Log.e(`${LOG_TAG} release failed: ${JSON.stringify(error)}`);
-      });
+      this.disposePlayer(avPlayer);
     }
     const file: fs.File | undefined = this.mediaFile;
     this.mediaFile = undefined;

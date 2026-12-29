@@ -1,3 +1,4 @@
+import { DEFAULT_ACCENT, THEME_ACCENT_KEY, ThemeAccent } from '../../common/theme/ThemeAccent';
 import { KeyboardAvoidMode } from '@kit.ArkUI';
 import { inputMethod } from '@kit.IMEKit';
 import { common } from '@kit.AbilityKit';
@@ -58,6 +59,7 @@ export const SEARCH_ICON_GEOMETRY_ID: string = 'arkdo-search-icon';
 // 键盘避让走系统 RESIZE(输入框在顶、结果区自动收缩),无需像评论浮层那样手动监听 avoidAreaChange。
 @Component
 export struct SearchOverlay {
+  @StorageProp(THEME_ACCENT_KEY) private accent: ThemeAccent = DEFAULT_ACCENT;
   // 窗口常驻全屏布局:页面根列铺满整屏,搜索栏自行避让状态栏(padding 在带背景的根列上,背景填满状态栏条)。
   @StorageProp(SYS_TOP_INSET_KEY) private sysTopInset: number = 0;
   bridge: ArkWebNetworkBridge = new ArkWebNetworkBridge();
@@ -289,7 +291,7 @@ export struct SearchOverlay {
             // 系统 symbol「漏斗」= 筛选,跟随主题与字重,不用再维护一份 FA 矢量图。
             SymbolGlyph($r('sys.symbol.funnel'))
               .fontSize(17)
-              .fontColor([this.filters.hasAny() ? $r('app.color.brand') : $r('app.color.text_secondary')])
+              .fontColor([this.filters.hasAny() ? this.accent.color : $r('app.color.text_secondary')])
               .renderingStrategy(SymbolRenderingStrategy.SINGLE)
             if (this.filters.hasAny()) {
               Text(`${this.filters.activeCount()}`)
@@ -299,7 +301,7 @@ export struct SearchOverlay {
                 .constraintSize({ minWidth: 13 })
                 .height(13)
                 .padding({ left: 3, right: 3 })
-                .backgroundColor($r('app.color.brand'))
+                .backgroundColor(this.accent.fill)
                 .borderRadius(7)
                 .offset({ x: 10, y: -8 })
             }
@@ -339,7 +341,7 @@ export struct SearchOverlay {
 
       Text('取消')
         .fontSize(15)
-        .fontColor($r('app.color.brand'))
+        .fontColor(this.accent.color)
         .onClick(() => {
           this.hideKeyboard();
           this.onClose();
@@ -482,7 +484,7 @@ export struct SearchOverlay {
                   LoadingProgress()
                     .width(18)
                     .height(18)
-                    .color($r('app.color.brand'))
+                    .color(this.accent.color)
                     .margin({ right: 8 })
                 }
                 Text(this.hasMore ? '上拉加载更多' : '没有更多了')
@@ -515,7 +517,7 @@ export struct SearchOverlay {
           LoadingProgress()
             .width(28)
             .height(28)
-            .color($r('app.color.brand'))
+            .color(this.accent.color)
         }
         .width('100%')
         .height('100%')
@@ -593,7 +595,7 @@ export struct SearchOverlay {
         .fontSize(15)
         .fontWeight(FontWeight.Medium)
         .fontColor(Color.White)
-        .backgroundColor($r('app.color.ld_accent'))
+        .backgroundColor(this.accent.fill)
         .height(42)
         .padding({ left: 44, right: 44 })
         .borderRadius(21)

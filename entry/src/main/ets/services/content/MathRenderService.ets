@@ -65,8 +65,8 @@ export class MathRenderService {
   private seq: number = 0;
   private dpr: number = 2;
   private readonly pending: Map<string, PendingRender> = new Map();
-  // 已就绪前入队的请求,attachController 后统一下发。
-  private readonly queued: Array<() => void> = [];
+  // 等待 host 的请求同样计入 pending，超时或卸载时可按 requestId 同时取消排队。
+  private readonly queued: Map<string, () => void> = new Map();
   // key -> 产物 的 LRU;key -> 进行中 Promise 的去重表。
   private readonly cache: Map<string, MathImage> = new Map();
   private readonly inflight: Map<string, Promise<MathImage>> = new Map();
@@ -103,8 +103,9 @@ export class MathRenderService {
     } catch (error) {
       this.dpr = 2;
     }
-    Log.i(`${LOG_TAG} host ready dpr=${this.dpr} queued=${this.queued.length}`);
-    const waiters: Array<() => void> = this.queued.splice(0, this.queued.length);
+    Log.i(`${LOG_TAG} host ready dpr=${this.dpr} queued=${this.queued.size}`);
+    const waiters: Array<() => void> = Array.from(this.queued.values());
+    this.queued.clear();
     for (let i: number = 0; i < waiters.length; i++) {
       waiters[i]();
     }
@@ -118,7 +119,6 @@ export class MathRenderService {
     for (let i: number = 0; i < ids.length; i++) {
       this.handleError(ids[i], 'math host detached');
     }
-    this.queued.splice(0, this.queued.length);
   }
 
   // 帖子进入时 retain / 离开时 release。refCount 0->1 触发挂载,回到 0 后延迟卸载。
@@ -171,17 +171,16 @@ export class MathRenderService {
 
     const promise: Promise<MathImage> = new Promise<MathImage>(
       (resolve: (value: MathImage) => void, reject: (reason: Object) => void) => {
+        const requestId: string = `m${this.seq++}`;
+        const timeoutId: number = setTimeout(() => {
+          this.handleError(requestId, 'render timeout');
+        }, RENDER_TIMEOUT_MS);
+        this.pending.set(requestId, new PendingRender(resolve, reject, timeoutId));
         const dispatch = (): void => {
           if (!this.controller) {
-            reject(new Error('math host not ready'));
+            this.handleError(requestId, 'math host not ready');
             return;
           }
-          const requestId: string = `m${this.seq}`;
-          this.seq++;
-          const timeoutId: number = setTimeout(() => {
-            this.handleError(requestId, 'render timeout');
-          }, RENDER_TIMEOUT_MS);
-          this.pending.set(requestId, new PendingRender(resolve, reject, timeoutId));
           const script: string =
             `renderMath(${JSON.stringify(requestId)},${JSON.stringify(latex)},${display ? 'true' : 'false'},${this.dpr})`;
           try {
@@ -196,7 +195,7 @@ export class MathRenderService {
         if (this.ready) {
           dispatch();
         } else {
-          this.queued.push(dispatch);
+          this.queued.set(requestId, dispatch);
         }
       });
 
@@ -246,6 +245,7 @@ export class MathRenderService {
       return;
     }
     this.pending.delete(requestId);
+    this.queued.delete(requestId);
     clearTimeout(entry.timeoutId);
     Log.i(`${LOG_TAG} render failed id=${requestId} msg=${message}`);
     entry.reject(new Error(message));

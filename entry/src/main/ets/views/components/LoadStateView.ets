@@ -1,3 +1,4 @@
+import { DEFAULT_ACCENT, THEME_ACCENT_KEY, ThemeAccent } from '../../common/theme/ThemeAccent';
 import { ChallengeRecoveryEventBus, ChallengeRecoveryState } from '../../services/challenge/ChallengeRecoveryEventBus';
 
 // 静默过验中"手动验证"按钮的延迟出现时间:保护快乐路径(通常几秒就静默过了),
@@ -12,6 +13,7 @@ const MANUAL_VERIFY_DELAY_MS: number = 6000;
 // 配色统一 ld_accent(#0088CC 站点青蓝)+ fill_subtle 浅底。
 @Component
 export struct LoadStateView {
+  @StorageProp(THEME_ACCENT_KEY) private accent: ThemeAccent = DEFAULT_ACCENT;
   @Prop isLoading: boolean = false;
   // 失败态文案(也作加载/无数据态的兜底文案)。加载态优先用 loadingText。
   @Prop message: string = '';
@@ -87,7 +89,7 @@ export struct LoadStateView {
   ManualVerifyButton() {
     Button('手动验证')
       .fontSize(15)
-      .fontColor($r('app.color.ld_accent'))
+      .fontColor(this.accent.color)
       .backgroundColor($r('app.color.fill_subtle'))
       .height(44)
       .padding({ left: 18, right: 18 })
@@ -147,7 +149,7 @@ export struct LoadStateView {
           LoadingProgress()
             .width(30)
             .height(30)
-            .color($r('app.color.ld_accent'))
+            .color(this.accent.color)
             .margin({ bottom: 12 })
 
           Text('正在自动验证访问，请稍候…')
@@ -171,7 +173,7 @@ export struct LoadStateView {
         LoadingProgress()
           .width(30)
           .height(30)
-          .color($r('app.color.ld_accent'))
+          .color(this.accent.color)
           .margin({ bottom: 12 })
 
         Text(this.loadingText.length > 0 ? this.loadingText : this.message)
@@ -186,7 +188,7 @@ export struct LoadStateView {
 
         Button('重试')
           .fontSize(15)
-          .fontColor($r('app.color.ld_accent'))
+          .fontColor(this.accent.color)
           .backgroundColor($r('app.color.fill_subtle'))
           .height(44)
           .padding({ left: 18, right: 18 })

@@ -1,3 +1,4 @@
+import { DEFAULT_ACCENT, THEME_ACCENT_KEY, ThemeAccent } from '../../common/theme/ThemeAccent';
 import { HdsNavigation, HdsNavigationTitleMode } from '@kit.UIDesignKit';
 import { TopicCategory } from '../../models/Topic';
 import { JsonNetworkClient, NetworkResult } from '../../services/network/NetworkTypes';
@@ -30,6 +31,7 @@ const LOG_TAG: string = '[ArkDO][MuteSettings]';
  */
 @Component
 export struct MuteSettingsPage {
+  @StorageProp(THEME_ACCENT_KEY) private accent: ThemeAccent = DEFAULT_ACCENT;
   @StorageProp(SYS_TOP_INSET_KEY) private sysTopInset: number = 0;
   bridge: JsonNetworkClient | undefined = undefined;
   // 当前登录用户名:静音态要按用户读(/u/{username}.json)。由宿主从 currentUser 注入。
@@ -43,8 +45,8 @@ export struct MuteSettingsPage {
   @State private loading: boolean = true;
   @State private loadFailed: boolean = false;
   @State private message: string = '';
-  // 正在保存的版块 id(0=空闲)。保存期间禁掉该行开关,避免连点打出两个相反的请求。
-  @State private savingCategoryId: number = 0;
+  // 按版块拦截重复请求。不同版块可独立完成，不能吞掉用户在下一行的操作。
+  @State private savingCategoryIds: number[] = [];
   @State private savingTag: boolean = false;
 
   aboutToAppear(): void {
@@ -100,12 +102,19 @@ export struct MuteSettingsPage {
 
   private async toggleCategory(category: TopicCategory, muted: boolean): Promise<void> {
     const bridge: JsonNetworkClient | undefined = this.bridge;
-    if (bridge === undefined || this.savingCategoryId !== 0) {
+    if (bridge === undefined || this.savingCategoryIds.includes(category.id)) {
       return;
     }
-    this.savingCategoryId = category.id;
-    const result: NetworkResult<boolean> = await new MuteService(bridge).setCategoryMuted(category.id, muted);
-    this.savingCategoryId = 0;
+    this.savingCategoryIds = this.savingCategoryIds.concat(category.id);
+    let result: NetworkResult<boolean>;
+    try {
+      result = await new MuteService(bridge).setCategoryMuted(category.id, muted);
+    } catch {
+      showToast(this.getUIContext(), '版块通知设置失败，请重试', 2000);
+      return;
+    } finally {
+      this.savingCategoryIds = this.savingCategoryIds.filter((id: number) => id !== category.id);
+    }
     if (!result.success) {
       showToast(this.getUIContext(),
         friendlyFailure(result, { subject: '版块通知', action: '设置' }), 2000);
@@ -133,7 +142,7 @@ export struct MuteSettingsPage {
       return;
     }
     const muted: boolean = await this.setTagMuted(tag, true);
-    if (muted) {
+    if (muted && this.tagInput.trim() === tag) {
       this.tagInput = '';
     }
   }
@@ -144,8 +153,15 @@ export struct MuteSettingsPage {
       return false;
     }
     this.savingTag = true;
-    const result: NetworkResult<boolean> = await new MuteService(bridge).setTagMuted(tag, muted);
-    this.savingTag = false;
+    let result: NetworkResult<boolean>;
+    try {
+      result = await new MuteService(bridge).setTagMuted(tag, muted);
+    } catch {
+      showToast(this.getUIContext(), '标签通知设置失败，请重试', 2000);
+      return false;
+    } finally {
+      this.savingTag = false;
+    }
     if (!result.success) {
       showToast(this.getUIContext(),
         friendlyFailure(result, { subject: '标签通知', action: '设置' }), 2000);
@@ -249,7 +265,9 @@ export struct MuteSettingsPage {
                 .layoutWeight(1)
 
                 Toggle({ type: ToggleType.Switch, isOn: this.isCategoryMuted(category.id) })
-                  .enabled(this.savingCategoryId !== category.id)
+                  .selectedColor(this.accent.fill)
+                  .enabled(!this.savingCategoryIds.includes(category.id))
+                  .accessibilityText(category.name)
                   .onChange((isOn: boolean) => {
                     this.toggleCategory(category, isOn);
                   })
@@ -259,7 +277,7 @@ export struct MuteSettingsPage {
               .backgroundColor($r('app.color.card_bg'))
             }, (category: TopicCategory) => `c${category.id}`)
           }
-          .width('100%')
+          .width('calc(100% - 24vp)')
           .borderRadius(12)
           .clip(true)
           .margin({ left: 12, right: 12 })
@@ -286,6 +304,7 @@ export struct MuteSettingsPage {
                 }, (tag: string) => `t${tag}`)
               }
               .width('100%')
+              .enabled(!this.savingTag)
               .padding({ left: 12, right: 12, top: 8 })
             } else {
               Text('还没有静音的标签')
@@ -309,7 +328,7 @@ export struct MuteSettingsPage {
                 .height(36)
                 .fontSize(14)
                 .fontColor(Color.White)
-                .backgroundColor($r('app.color.brand'))
+                .backgroundColor(this.accent.fill)
                 .borderRadius(18)
                 .margin({ left: 8 })
                 .enabled(!this.savingTag)
@@ -320,7 +339,7 @@ export struct MuteSettingsPage {
             .width('100%')
             .padding({ left: 12, right: 12, top: 10, bottom: 12 })
           }
-          .width('100%')
+          .width('calc(100% - 24vp)')
           .backgroundColor($r('app.color.card_bg'))
           .borderRadius(12)
           .clip(true)

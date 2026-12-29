@@ -18,7 +18,7 @@
     },
     {
       "name": "hds_floating_action_bg",
-      "value": "#33F2F3F5"
+      "value": "#CCF7F8FA"
     },
     {
       "name": "hds_floating_action_highlight",
@@ -306,7 +306,7 @@
     },
     {
       "name": "tab_fg_off",
-      "value": "#9E9EA1"
+      "value": "#646D7B"
     },
     {
       "name": "tab_badge",

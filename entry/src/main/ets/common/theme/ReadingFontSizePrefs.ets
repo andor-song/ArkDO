@@ -177,7 +177,14 @@ export class ReadingFontSizePrefs {
 
   /** 恢复默认:内存 + 镜像 + 落盘一次到位。 */
   static resetDefaults(context: common.UIAbilityContext | common.Context): ReadingFontSizeStyle {
-    ReadingFontSizePrefs.cached = defaultReadingFontSizeStyle();
+    return ReadingFontSizePrefs.applyStyle(context, defaultReadingFontSizeStyle());
+  }
+
+  static applyStyle(context: common.Context, style: ReadingFontSizeStyle): ReadingFontSizeStyle {
+    ReadingFontSizePrefs.cached = {
+      bodyFontSize: clampReadingFontSize(style.bodyFontSize),
+      lineHeightRatio: clampReadingLineHeightRatio(style.lineHeightRatio)
+    };
     ReadingFontSizePrefs.mirror();
     ReadingFontSizePrefs.flush(context);
     return ReadingFontSizePrefs.current();
@@ -204,6 +211,7 @@ export class ReadingFontSizePrefs {
     AppStorage.setOrCreate<number>(READING_LINE_HEIGHT_RATIO_KEY, ReadingFontSizePrefs.cached.lineHeightRatio);
   }
 
+  /** @throws { Error } 读取失败交给 load 整体回退，避免提交部分样式。 */
   private static readNumber(store: preferences.Preferences, key: string, fallback: number): number {
     const raw: preferences.ValueType = store.getSync(key, fallback);
     return typeof raw === 'number' ? raw : fallback;

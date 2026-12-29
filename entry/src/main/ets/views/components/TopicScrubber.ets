@@ -1,3 +1,4 @@
+import { DEFAULT_ACCENT, THEME_ACCENT_KEY, ThemeAccent } from '../../common/theme/ThemeAccent';
 // 随握姿切换左右边缘的楼层 scrubber(Discourse timeline 风):竖向 Slider 直接拖动跳楼。
 import { ON_DARK_FG, SCRIM } from '../../common/theme/Palette';
 import {
@@ -14,6 +15,7 @@ const SCRUBBER_STACK_WIDTH: number = 200;
 
 @Component
 export struct TopicScrubber {
+  @StorageProp(THEME_ACCENT_KEY) private accent: ThemeAccent = DEFAULT_ACCENT;
   @StorageProp(SMART_REACH_LEFT_HAND_STORAGE_KEY) @Watch('onSmartReachSideChanged')
   private smartReachLeftHanded: boolean = false;
   @State private trackAlignRules: AlignRuleOption = smartReachCenterAlignRules(false);
@@ -33,7 +35,8 @@ export struct TopicScrubber {
   // (rewindow),可能耗时一两秒且加载胶囊被产品关掉——期间保持滑块高亮 + 气泡"跳转到 N 楼",
   // 否则用户会以为松手没反应。已加载楼 Promise 立即 resolve,几乎不显示 loading。
   @State private jumping: boolean = false;
-  private jumpTarget: number = 0;
+  @State private jumpTarget: number = 0;
+  private jumpEpoch: number = 0;
   private jumpTimerId: number = -1;
   // Slider 当前值(唯一受控源)。拖动时随手指走;松手后停在目标楼——绝不立即弹回当前楼号,
   // 否则跳到未加载楼时后台还在异步拉取,滑块却已弹回 1 楼,看起来"松手没反应"。
@@ -57,7 +60,10 @@ export struct TopicScrubber {
   }
 
   aboutToDisappear(): void {
+    this.jumpEpoch++;
     this.clearJumpTimer();
+    this.dragging = false;
+    this.jumping = false;
   }
 
   // currentPostNumber / highestPostNumber 变更回调:仅非拖动/非跳转态才把滑块同步到当前楼号。
@@ -89,17 +95,16 @@ export struct TopicScrubber {
         })
           .width(this.isActive() ? 32 : 24)
           .height('100%')
-          // 滑块换成竖向圆角长条(timeline 手柄感),而非默认小圆。
+          // 阅读时只留细轨道。隐藏手柄颜色，保持拖动热区和楼号映射不变。
           .blockStyle({ type: SliderBlockType.SHAPE, shape: new Rect({ width: 6, height: 28, radius: 3 }) })
           .blockSize({ width: 6, height: 28 })
-          // 长条手柄用未读小蓝点同色(#66CCFF,见 TopicListItem 未读徽标/蓝点)。语义强调色,明暗通用,保留字面量。
-          .blockColor('#66CCFF')
-          .trackColor(this.isActive() ? $r('app.color.border') : $r('app.color.border'))
-          // 已填充段(顶→当前)与未填充段同色:整条轨道统一,不显进度深浅,只有长条手柄在动。
-          .selectedColor(this.isActive() ? $r('app.color.border') : $r('app.color.border'))
-          .trackThickness(this.isActive() ? 5 : 3)
+          .blockColor(this.isActive() ? this.accent.color : Color.Transparent)
+          .trackColor($r('app.color.border'))
+          .selectedColor(this.isActive() ? this.accent.color : $r('app.color.border'))
+          .trackThickness(this.isActive() ? 5 : 1.5)
           .showTips(false)
           .opacity(this.isActive() ? 1 : 0.55)
+          .accessibilityText(`跳转楼层，第 ${this.sliderValue} 楼，最高 ${this.highestPostNumber} 楼`)
           .onChange((value: number, mode: SliderChangeMode) => {
             const v: number = Math.round(value);
             // 受控值始终跟手,避免中途重渲染把滑块拽离手指(拖动断触的常见根因)。
@@ -109,10 +114,13 @@ export struct TopicScrubber {
               // loading 何时消失完全跟随 onJump 的 Promise:已加载楼立即 resolve→几乎不闪 loading;
               // 未加载楼拉完 rewindow 才 resolve→loading 恰好覆盖等待期。resolve/reject 都收尾。
               this.dragging = false;
-              this.beginJump(v);
-              this.onJump(v).then(() => this.endJump(), () => this.endJump());
+              const epoch: number = this.beginJump(v);
+              this.onJump(v).then(() => this.endJump(epoch), () => this.endJump(epoch));
             } else {
               this.dragging = true;
+              if (this.jumping) {
+                this.endJump(this.jumpEpoch);
+              }
             }
           })
 
@@ -133,7 +141,7 @@ export struct TopicScrubber {
           }
           // 盒子已够宽,气泡按内容自然撑开、单行不换行(不再估算宽度)。
           .padding({ left: 12, right: 12, top: 6, bottom: 6 })
-          .backgroundColor($r('app.color.brand'))
+          .backgroundColor(this.accent.fill)
           .borderRadius(16)
           .shadow({ radius: 8, color: SCRIM, offsetX: 0, offsetY: 2 })
           // 右手时用气泡右锚点，左手时用左锚点，使气泡始终朝屏幕内侧展开。
@@ -192,18 +200,25 @@ export struct TopicScrubber {
   }
 
   // 进入跳转态:记目标楼,武装超时兜底(跳转失败/落地事件没来时也能复位,避免卡在高亮)。
-  private beginJump(target: number): void {
+  private beginJump(target: number): number {
+    const epoch: number = ++this.jumpEpoch;
     this.jumpTarget = target;
     this.jumping = true;
     this.clearJumpTimer();
     this.jumpTimerId = setTimeout(() => {
-      this.endJump();
+      this.endJump(epoch);
     }, 5000);
+    return epoch;
   }
 
-  private endJump(): void {
+  private endJump(epoch: number): void {
+    if (epoch !== this.jumpEpoch || !this.jumping) {
+      return;
+    }
     this.jumping = false;
     this.clearJumpTimer();
+    // 加载期间被跳过的视口变更在此补齐，失败时也能回到实际所在楼层。
+    this.syncFromCurrent();
   }
 
   private clearJumpTimer(): void {

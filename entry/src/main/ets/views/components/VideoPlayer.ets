@@ -24,6 +24,8 @@ export struct VideoPlayer {
   private coordinatorId: number = 0;
 
   aboutToAppear(): void {
+    this.status = 'idle';
+    this.localUri = '';
     this.coordinatorId = MediaPlaybackCoordinator.register(() => {
       this.stopForCoordinator();
     });
@@ -31,6 +33,7 @@ export struct VideoPlayer {
 
   aboutToDisappear(): void {
     MediaPlaybackCoordinator.unregister(this.coordinatorId);
+    this.coordinatorId = 0;
   }
 
   private stopForCoordinator(): void {
@@ -52,7 +55,9 @@ export struct VideoPlayer {
           .autoPlay(this.autoPlay)
           .onStart(() => {
             // 视频真正开始播放:让其它播放器停下。
-            MediaPlaybackCoordinator.notifyStarted(this.coordinatorId);
+            if (this.coordinatorId !== 0) {
+              MediaPlaybackCoordinator.notifyStarted(this.coordinatorId);
+            }
           })
           .onError(() => {
             this.status = 'error';
@@ -105,7 +110,8 @@ export struct VideoPlayer {
   }
 
   private start(): void {
-    if (this.status === 'loading') {
+    const owner: number = this.coordinatorId;
+    if (owner === 0 || this.status === 'loading') {
       return;
     }
     this.status = 'loading';
@@ -119,12 +125,18 @@ export struct VideoPlayer {
       return;
     }
     this.onResolveMedia(this.src).then((path: string) => {
+      if (owner !== this.coordinatorId) {
+        return;
+      }
       // 下载竞态:加载期间若已被别的播放器抢占,则不自动播,停在首帧等用户点。
       this.autoPlay = MediaPlaybackCoordinator.isActive(this.coordinatorId);
       this.localUri = fileUri.getUriFromPath(path);
       this.status = 'ready';
     }).catch((error: Object) => {
-      Log.e(`${LOG_TAG} resolve media failed: ${String(error)}`);
+      if (owner !== this.coordinatorId) {
+        return;
+      }
+      Log.e(`${LOG_TAG} resolve media failed`);
       this.status = 'error';
     });
   }

@@ -13,7 +13,7 @@
 //   *_TICK          —— 通用变更信号(number,单调自增),用于跨页通知「数据变了,重新读」。
 //
 // 值本身只在内存中存活(AppStorage 非持久化),故字符串内容可自由调整;
-// 但 SITES_TICK / SETTINGS_DOH_TICK 沿用了历史上的 snake_case 值,未做改动以免与既有日志对不上。
+// 但 SETTINGS_DOH_TICK 沿用了历史上的 snake_case 值,未做改动以免与既有日志对不上。
 
 // 搜索 Flow(根级覆盖层):可见态用于一镜到底源图标隐藏与返回键分发。
 export const SEARCH_OVERLAY_VISIBLE_KEY: string = 'searchOverlayVisible';
@@ -22,6 +22,18 @@ export const SEARCH_OVERLAY_BACK_TICK_KEY: string = 'searchOverlayBackTick';
 // 首页分类筛选底部面板可见态。分类 tab 点击后置 true,面板打开期间隐藏底部 tab 栏;
 // 面板本体在 HomePage(后续任务实现),这里只负责信号,与 SEARCH_OVERLAY 同一套 AppStorage 机制。
 export const CATEGORY_SHEET_VISIBLE_KEY: string = 'categorySheetVisible';
+// 首页是否有非默认筛选条件生效,供底栏「版块」图标展示轻量激活指示点。
+export const HOME_FILTER_ACTIVE_KEY: string = 'homeFilterActive';
+// 本机常用版块收藏变更信号。
+export const CATEGORY_FAVORITES_TICK_KEY: string = 'categoryFavoritesTick';
+// 独立「版块」一级页状态同步信号與重按回顶信号。
+export const CATEGORIES_HOST_TICK: string = 'categoriesHostTick';
+export const CATEGORIES_SCROLL_TOP_TICK_KEY: string = 'categoriesScrollTopTick';
+// 从「版块」页选中版块或标签回灌给首页的待消费请求,以及带预填版块打开发帖编辑器的请求。
+export const HOME_PENDING_SCOPE_TICK_KEY: string = 'homePendingScopeTick';
+export const HOME_COMPOSE_CATEGORY_ID_KEY: string = 'homeComposeCategoryId';
+// 仅保存本机的列表显示偏好，不写入帖子或账号数据。
+export const HOME_PINS_COLLAPSED_KEY: string = 'homePinsCollapsed';
 
 // 图片预览(根级,层级最高,返回键优先消费)。
 export const IMAGE_VIEWER_VISIBLE_KEY: string = 'imageViewerVisible';
@@ -46,6 +58,8 @@ export const PROFILE_PM_BACK_TICK_KEY: string = 'profilePmComposerBackTick';
 export const DRAFTS_REFRESH_TICK_KEY: string = 'draftsRefreshTick';
 // 「我的」页草稿角标。单独绑定 AppStorage，避免页面藏在 Navigation 栈中时 @Prop 对象停留在旧快照。
 export const PROFILE_DRAFT_COUNT_KEY: string = 'profileDraftCount';
+// 底栏重按「我的」滚回顶部信号。
+export const PROFILE_SCROLL_TOP_TICK_KEY: string = 'profileScrollTopTick';
 
 // 根页账号/会话及宿主就绪状态变更,或消息中心重新可见。中心通过实时 getter 重读状态,
 // 不依赖 Navigation 保留子树中可能停在旧快照的输入属性,也不持久化私有账号数据。
@@ -69,9 +83,6 @@ export const QUICK_ACTION_KEY: string = 'quickAction';
 // tick 就此被吃掉,表现为"从图标点发帖进 App 什么也没发生"。布尔请求让首页**挂载时也查一次**
 // (aboutToAppear 里消费),两个时机都能接上,消费即置 false 保证只开一次。
 export const HOME_COMPOSER_REQUEST_KEY: string = 'homeComposerRequest';
-
-// 站点列表变更信号(站点管理页改动后通知首页抽屉重读)。
-export const SITES_TICK: string = 'sites_tick';
 
 // 当前论坛的根地址镜像。由 CurrentSite 在选定/切换时写入,是 UI 侧判断「有没有可用论坛」
 // 的唯一依据:Index 据此决定渲染引导页还是主界面。空串 = 尚未配置任何论坛。

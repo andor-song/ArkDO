@@ -71,7 +71,7 @@ function fixture(overrides = {}) {
     };
   }
   const evaluate = source => vm.runInContext(stripTypeScriptTypes(source, { mode: 'transform' }), context);
-  for (const path of ['common/theme/TopicListStylePrefs.ets', 'common/utils/RelativeTime.ets']) {
+  for (const path of ['common/theme/TopicListStylePrefs.ets', 'common/utils/RelativeTime.ets', 'services/topic/TopicMetadata.ets']) {
     evaluate(read(path).replace(/^import .*;\s*$/gm, '').replace(/^export /gm, ''));
   }
   const source = read('views/components/TopicListItem.ets');
@@ -79,6 +79,7 @@ function fixture(overrides = {}) {
     'canMarkRead', 'RowMenu', 'replyCountText', 'getRelativeTime', 'hasBadges', 'getTags'];
   const Page = evaluate(`class Page { ${lower(names.map(name => method(source, name)).join('\n'))} }; Page`);
   const page = Object.assign(new Page(), {
+    accent: { color: '#1264C5', surface: '#E8F1FE' },
     topic: { id: 1, title: '保留用户选择的大号标题', author: {}, tags: [{ name: '公告' }], pinned: true,
       postsCount: 5928, lastPostedAt: '2026-11-25T23:37:00Z' },
     category: { id: 2, name: '运营反馈' }, parentCategory: { id: 1, name: '社区' },
@@ -92,7 +93,7 @@ function fixture(overrides = {}) {
   page.build();
   const title = nodes.find(node => node.type === 'Text' && node.children.some(child => child.type === 'Span' && child.args[0] === page.topic.title));
   const badges = nodes.find(node => node.type === 'TopicMetadataBadges');
-  return { page, nodes, title, badges };
+  return { page, nodes, title, badges, evaluate };
 }
 
 // Conservative text advances are only used to exercise the width budget; this
@@ -135,7 +136,7 @@ for (const viewport of [320, 360]) for (const fontScale of [1, 1.3]) {
 test('long count and absolute date can wrap as complete trailing items', () => {
   const f = fixture({ topic: { id: 1, title: '长日期', tags: [{ name: '公告' }], pinned: true,
     postsCount: 123456, lastPostedAt: '2023-11-26T00:00:00Z' } });
-  const count = f.nodes.find(node => node.type === 'Text' && node.args[0] === '123456 回复');
+  const count = f.nodes.find(node => node.type === 'Text' && node.args[0] === '123455 回复');
   const date = f.nodes.find(node => node.type === 'Text' && node.args[0] === '2023年11月26日');
   assert.ok(count && date, 'all trailing metadata remains visible');
   assert.equal(count.parent, date.parent);
@@ -157,6 +158,17 @@ test('badge callbacks, category hierarchy and tag list are passed through unchan
 test('reply-only metadata survives when the timestamp and badges are absent', () => {
   const f = fixture({ category: undefined, topic: { id: 1, title: '只有回复', replyCount: 3 } });
   assert.ok(f.nodes.some(node => node.type === 'Text' && node.args[0] === '3 回复'));
+});
+
+test('list and detail count all responses, not just explicit replies or the opening post', () => {
+  for (const [postsCount, replyCount, expected] of [[268, 22, 267], [2, 0, 1], [1, undefined, 0], [9, undefined, 8], [undefined, 7, 7]]) {
+    const f = fixture({ topic: { id: 1, title: '回复统计', postsCount, replyCount } });
+    const text = f.nodes.find(n => n.type === 'Text' && / 回复$/.test(n.args[0]));
+    assert.equal(text?.args[0] ?? '', expected ? `${expected} 回复` : '');
+    const detail = f.evaluate(`new class { ${method(read('views/pages/TopicDetailPage.ets'), 'getTopicMetaText')} }()`);
+    Object.assign(detail, { detail: { postsCount, replyCount, highestPostNumber: 271 }, postCount: 3 });
+    assert.equal(detail.getTopicMetaText(), `${expected} 回复 · 0 赞 · 0 浏览`);
+  }
 });
 
 test('badge-only and empty topics avoid an empty metadata footer', () => {

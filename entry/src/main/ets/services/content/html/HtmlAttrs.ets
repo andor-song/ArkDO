@@ -2,12 +2,22 @@
 
 // 从标签文本取属性值,支持双引号 / 单引号 / 无引号三种写法。取不到返回空串。
 export function extractAttr(tag: string, attrName: string): string {
-  const pattern: RegExp = new RegExp(`${attrName}\\s*=\\s*("([^"]*)"|'([^']*)'|([^\\s>]+))`, 'i');
-  const match: RegExpMatchArray | null = tag.match(pattern);
-  if (!match) {
+  // 从标签名后逐项读属性，整段跳过引号值，避免把 data-href 或 title 中的字样认成 href。
+  const open: RegExpMatchArray | null = tag.match(/^<[a-z][^\s/>]*/i);
+  if (!open) {
     return '';
   }
-  return match[2] ? match[2] : (match[3] ? match[3] : (match[4] ? match[4] : ''));
+  const pattern: RegExp = /\s+([^\s/>=]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+)))?/y;
+  pattern.lastIndex = open[0].length;
+  const name: string = attrName.toLowerCase();
+  let match: RegExpExecArray | null = pattern.exec(tag);
+  while (match) {
+    if (match[1].toLowerCase() === name) {
+      return match[2] ?? match[3] ?? match[4] ?? '';
+    }
+    match = pattern.exec(tag);
+  }
+  return '';
 }
 
 // class 精确命中(整个 class 名相等)。

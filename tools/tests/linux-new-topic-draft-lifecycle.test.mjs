@@ -4,27 +4,35 @@ import { readFileSync } from 'node:fs';
 import { stripTypeScriptTypes } from 'node:module';
 import test from 'node:test';
 import vm from 'node:vm';
+import { draftPreferences } from './helpers/draft-disk.mjs';
 const root = new URL('../../entry/src/main/ets/', import.meta.url);
 const read = file => readFileSync(new URL(file,root),'utf8');
 const flush = () => new Promise(resolve => setImmediate(resolve));
 function method(source,name) { const m=new RegExp(`^  (?:private )?(?:async )?${name}\\(`,'m').exec(source); return m ? source.slice(m.index,source.indexOf('\n  }',m.index)+4) : ''; }
-function fixture() {
+function fixture(disk = new Map(), userId = 7) {
  const timers=new Map(),saves=[],deletes=[];let timerId=0,version=0;
  const site={epoch:1,isCurrentEpoch:epoch=>site.epoch===epoch};
  const context=vm.createContext({Log:{i(){}},CurrentSite:site,SessionEventBus:{getCurrentVersion:()=>version},
+   AppConstants:{BASE_URL:'https://linux.do'},preferences:draftPreferences(disk),promptToast(){},TOAST_SHORT_MS:1800,
    setTimeout:fn=>{timers.set(++timerId,fn);return timerId;},clearTimeout:id=>timers.delete(id),
    inputMethod:{getController:()=>({stopInputSession(){}})},KeyboardAvoidMode:{OFFSET:0,NONE:1},
    window:{getLastWindow:async()=>({on(){},off(){}})},DraftEventBus:{notifyDeleted:key=>deletes.push(key)}
  });
  const run=code=>vm.runInContext(stripTypeScriptTypes(code,{mode:'transform'}),context);
  run(read('services/draft/DraftPublishRaceGuard.ets').replace(/^export /gm,''));
+ run(read('utils/markdownInsert.ets').replace(/^export /gm,''));
+ run(read('services/draft/DraftRecoveryStore.ets').replace(/^import .*;\s*$/gm,'').replace(/^export /gm,''));
+ run('DraftRecoveryStore.init({})');
  const source=read('views/pages/ComposerPage.ets');
  run(source.slice(0,source.indexOf('@Component')).replace(/^import\s+[\s\S]*?\s+from\s+['"][^'"]+['"];\s*$/gm,'').replace(/^export /gm,''));
- run(`class Composer {${['aboutToAppear','aboutToDisappear','draftHasContent','scheduleDraftSave','saveDraftNow','captureDraftInput','bindDraftState','isDraftOwnerCurrent','drainDraftSaves','purgeLateDraft','deleteDraftAfterPublish','submit'].map(n=>method(source,n)).join('\n')}}`);
+ const methods = ['aboutToAppear','aboutToDisappear','draftHasContent','scheduleDraftSave','saveDraftNow',
+   'captureDraftInput','bindDraftState','isDraftOwnerCurrent','drainDraftSaves','purgeLateDraft','deleteDraftAfterPublish',
+   'submit','canSubmit','trimmedLength','explainBlockedSubmit','applyToolbarAction','runUploadBatch','canContinueUpload'];
+ run(`class Composer {${methods.map(n=>method(source,n)).join('\n')}}`);
  function page(initial={}) {
    const p=run('new Composer()');
    Object.assign(p,{composeTopic:true,draftPublished:false,draftDirty:false,draftSaving:false,draftKey:'',draftSequence:0,draftDebounceTimer:-1,tagDebounceTimer:-1,draftSaveInFlight:null,
-     initialText:'',initialTitle:'',initialCategoryId:-1,initialTags:[],initialDraftKey:'',initialDraftSequence:0,initialKeyboardHeight:0,
+     draftOwnerUserId:userId,initialText:'',initialTitle:'',initialCategoryId:-1,initialTags:[],initialDraftKey:'',initialDraftSequence:0,initialKeyboardHeight:0,
      title:'',text:'',categoryId:-1,selectedTags:[],appearTimeMs:0,firstTypeTimeMs:0,
      draftRaceGuard:run('new DraftPublishRaceGuard()'),mdService:{detach(){}},getUIContext:()=>({setKeyboardAvoidMode(){},getHostContext(){}}),refreshSelectedCategoryVisual(){},
      draftService:{saveTopicDraft(input){let resolve,reject;const task=new Promise((a,b)=>{resolve=a;reject=b;});saves.push({input:{...input,tags:[...input.tags]},resolve,reject});return task;},
@@ -35,6 +43,70 @@ function fixture() {
  const settle=async(index,success=true)=>{saves[index].resolve({success,statusCode:success?200:503,data:success?index+7:undefined});await flush();};
  return{page,edit,settle,saves,deletes,timers,site,changeSession:()=>version++};
 }
+
+test('toolbar-only edits reach the reply owner and survive new-topic restart without another keystroke', () => {
+ const disk = new Map(), f = fixture(disk), changes = [];
+ const p = f.page({ selStart: 0, selEnd: 3, onTextChange: text => changes.push(text) });
+ f.edit(p, 'abc'); p.applyToolbarAction({ kind: 'wrap', before: '**', after: '**' });
+ assert.deepEqual(changes, ['**abc**']);
+ assert.equal(fixture(disk).page().text, '**abc**');
+});
+
+test('a completed attachment is recoverable immediately and submission is blocked while uploading', async () => {
+ const disk = new Map(), f = fixture(disk), changes = [];
+ const p = f.page({ selStart: 3, selEnd: 3, minChars: 1, onTextChange: text => changes.push(text) });
+ f.edit(p, 'abc'); const upload = Promise.withResolvers();
+ const pending = p.runUploadBatch(['a'], '附件', () => upload.promise, () => '[file]');
+ const allowed = p.canSubmit(); upload.resolve({ file: {} }); await pending;
+ assert.deepEqual(changes, ['abc[file]']);
+ assert.equal(fixture(disk).page().text, 'abc[file]');
+ assert.equal(allowed, false); assert.equal(p.canSubmit(), true);
+});
+
+for (const boundary of ['closed', 'session']) test(`an upload finishing after ${boundary} cannot change the draft or start another file`, async () => {
+ const f = fixture(), p = f.page({ composeTopic: false, initialText: 'abc', selStart: 3, selEnd: 3 });
+ const upload = Promise.withResolvers(), calls = [];
+ const pending = p.runUploadBatch(['a', 'b'], '附件', uri => { calls.push(uri); return upload.promise; }, () => '[file]');
+ if (boundary === 'closed') p.aboutToDisappear(); else f.changeSession();
+ upload.resolve({ file: {} }); await pending;
+ assert.deepEqual(calls, ['a']); assert.equal(p.text, 'abc');
+});
+
+test('a successful publish cannot be sent again during cleanup, even if the delete then throws', async () => {
+ const f = fixture(), p = f.page({ minChars: 1 }); f.edit(p, 'publish once');
+ const deletion = Promise.withResolvers(); let sends = 0, exits = 0;
+ p.onSubmitTopic = async () => { sends++; return true; };
+ p.draftService.deleteDraftByServerState = () => deletion.promise;
+ p.onBack = () => exits++;
+ const first = p.submit(); await flush();
+ const second = p.submit(); await flush();
+ assert.equal(sends, 1);
+ assert.equal(p.canSubmit(), false);
+ deletion.reject(new Error('offline'));
+ await Promise.all([first, second]);
+ assert.equal(exits, 1);
+ assert.equal(p.canSubmit(), false);
+ assert.equal(f.page().text, '');
+});
+
+test('a completion from a closed composer cannot close its successor', async () => {
+ const f = fixture(), p = f.page({ minChars: 1 }); f.edit(p, 'first');
+ const send = Promise.withResolvers(); let exits = 0;
+ p.onSubmitTopic = () => send.promise; p.onBack = () => exits++;
+ const pending = p.submit(); p.aboutToDisappear();
+ const next = f.page(); f.edit(next, 'new draft');
+ send.resolve(true); await pending;
+ assert.equal(exits, 0);
+ assert.equal(f.page().text, 'new draft');
+});
+
+test('full-screen reply keeps later typing open when an earlier submission succeeds', async () => {
+ const f = fixture(), p = f.page({ composeTopic: false, minChars: 1, initialText: 'sent' });
+ const send = Promise.withResolvers(); let exits = 0;
+ p.onSubmit = () => send.promise; p.onBack = () => exits++;
+ const pending = p.submit(); p.text = 'unsent'; send.resolve(true); await pending;
+ assert.equal(exits, 0); assert.equal(p.canSubmit(), true);
+});
 
 test('closing a new topic during a previous save drains latest complete snapshot using returned sequence',async()=>{
  const f=fixture(),p=f.page();f.edit(p,'first');const pending=p.saveDraftNow();f.edit(p,'latest');p.aboutToDisappear();
@@ -54,7 +126,36 @@ test('reopening while prior close save is pending shares its sequence and retain
 
 for(const boundary of ['site','session'])test(`composer cannot drain writes or recover into another ${boundary}`,async()=>{
  const f=fixture(),p=f.page();f.edit(p,'old private');const pending=p.saveDraftNow();f.edit(p,'latest private');p.aboutToDisappear();
- if(boundary==='site')f.site.epoch++;else f.changeSession();await f.settle(0);await pending;assert.equal(f.saves.length,1);assert.equal(f.page().text,'');
+ if(boundary==='site')f.site.epoch++;else f.changeSession();await f.settle(0);await pending;assert.equal(f.saves.length,1);assert.equal(f.page({draftOwnerUserId:8}).text,'');
+});
+
+test('a new topic survives a process restart before its network debounce and only restores for its owner', async () => {
+ const disk = new Map(), first = fixture(disk), page = first.page();
+ first.edit(page, '未联网的草稿');
+ assert.equal(first.saves.length, 0);
+ assert.equal(fixture(disk, 8).page().text, '');
+ const restart = fixture(disk), restored = restart.page();
+ assert.equal(restored.text, '未联网的草稿'); assert.equal(restored.title, '未联网的草稿 title');
+ assert.equal(restored.categoryId, 2); assert.equal(restored.selectedTags[0].name, '未联网的草稿');
+ assert.equal(restored.draftKey, page.draftKey);
+ const pending = restored.saveDraftNow(); await restart.settle(0); await pending;
+ assert.equal(fixture(disk).page().text, '');
+});
+
+test('a late successful publication cannot erase the newer editor recovery on disk', async () => {
+ const disk = new Map(), f = fixture(disk), first = f.page(); f.edit(first, 'publication');
+ let resolve; first.canSubmit = () => true; first.onBack = () => {};
+ first.onSubmitTopic = () => new Promise(done => { resolve = done; });
+ const pending = first.submit(); first.aboutToDisappear();
+ const later = f.page(); f.edit(later, 'newer text');
+ resolve(true); await pending;
+ assert.equal(fixture(disk).page().text, 'newer text');
+});
+
+test('clearing both new topic fields removes the unsent recovery on disk', () => {
+ const disk = new Map(), f = fixture(disk), page = f.page(); f.edit(page, 'discarded');
+ page.title = ''; page.text = ''; page.scheduleDraftSave();
+ assert.equal(fixture(disk).page().text, '');
 });
 
 test('known publish success clears recovery immediately and waits for save before cleanup',async()=>{

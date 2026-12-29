@@ -1,6 +1,9 @@
+import { DEFAULT_ACCENT, THEME_ACCENT_KEY, ThemeAccent } from '../../common/theme/ThemeAccent';
 import { common } from '@kit.AbilityKit';
 import { HdsNavigation, HdsNavigationTitleMode } from '@kit.UIDesignKit';
-import { SYS_TOP_INSET_KEY } from '../../common/utils/ImmersiveWindow';
+import { SYS_BOTTOM_INSET_KEY, SYS_TOP_INSET_KEY } from '../../common/utils/ImmersiveWindow';
+import { bodyPresetIndex, ReadingPreset } from '../../common/theme/ReadingPresets';
+import { ReadingPresetPicker } from '../components/ReadingPresetPicker';
 import { CARD_GAP, CARD_PADDING, CARD_RADIUS, PAGE_MARGIN } from '../../common/theme/Metrics';
 import { immersiveTitleBarContentTopSpacer } from '../../common/ui/ImmersiveTitleBarLayout';
 import {
@@ -35,23 +38,26 @@ import { PostRichContent } from '../components/PostRichContent';
  */
 @Component
 export struct ReadingFontSizeSettingsPage {
+  @StorageProp(THEME_ACCENT_KEY) private accent: ThemeAccent = DEFAULT_ACCENT;
   // 窗口常驻全屏布局:内容层自行避让状态栏(背景层已天然铺满整屏,含状态栏条)。
   @StorageProp(SYS_TOP_INSET_KEY) private sysTopInset: number = 0;
+  @StorageProp(SYS_BOTTOM_INSET_KEY) private sysBottomInset: number = 0;
   onBack: () => void = () => {};
   // 两个可调值的页内镜像:滑块要双向绑定,故各存一份 @State,变更后同步进 prefs。
   @State private bodyFontSize: number = 15;
   @State private lineHeightRatio: number = 1.47;
   // 预览正文的示例稿(简单 Markdown 风 cooking):段落 + 小标题 + 列表,覆盖正文主要元素。
   // 经 CookedHtmlParser 的缓存链路,与真实楼层正文同一条渲染管线。
-  private previewHtml: string = '<p>这是一段示例正文。调整下方的「正文字号」与「行高」滑块，预览会即时变化。</p>' +
-    '<h2>小标题跟着正文比例缩放</h2>' +
-    '<p>调大字号，阅读更轻松；增加行高，让段落更舒展。标题、代码和列表会随正文一起调整。</p>' +
-    '<ul><li>列表项的行高与正文对齐</li><li>每一项都可以多行文字</li></ul>' +
-    '<p>你可以随时恢复默认，选择适合自己的阅读方式。</p>';
+  private previewHtml: string = '<h2>周末的城市漫步</h2>' +
+    '<p>沿着河岸往东走，穿过两座石桥，巷口就能闻到刚出炉的面包香。</p>' +
+    '<ul><li>清晨适合拍照，傍晚可以看落日。</li></ul>';
   private scroller: Scroller = new Scroller();
 
   aboutToAppear(): void {
-    const style: ReadingFontSizeStyle = ReadingFontSizePrefs.current();
+    this.showStyle(ReadingFontSizePrefs.current());
+  }
+
+  private showStyle(style: ReadingFontSizeStyle): void {
     this.bodyFontSize = style.bodyFontSize;
     this.lineHeightRatio = style.lineHeightRatio;
   }
@@ -98,7 +104,7 @@ export struct ReadingFontSizeSettingsPage {
 
   @Builder
   private PreviewCard() {
-    Column() {
+    Scroll() {
       PostRichContent({
         cookedHtml: this.previewHtml,
         onOpenLink: (url: string) => {
@@ -109,6 +115,11 @@ export struct ReadingFontSizeSettingsPage {
       .width('100%')
     }
     .cardStyle()
+    // 换档时预览会重新折行。固定视口，避免按钮和手指下的滑块跟着移动。
+    .height(190)
+    .constraintSize({ maxHeight: '38%' })
+    .scrollBar(BarState.Auto)
+    .align(Alignment.Center)
     .clip(true)
     .padding({ left: CARD_PADDING, right: CARD_PADDING, top: 8, bottom: 8 })
     .margin({ top: 0 })
@@ -120,6 +131,12 @@ export struct ReadingFontSizeSettingsPage {
   private ControlsScroll() {
     Scroll(this.scroller) {
       Column() {
+        ReadingPresetPicker({
+          selectedIndex: bodyPresetIndex({ bodyFontSize: this.bodyFontSize, lineHeightRatio: this.lineHeightRatio }),
+          onPick: (preset: ReadingPreset) => {
+            this.showStyle(ReadingFontSizePrefs.applyStyle(this.hostContext(), preset.body));
+          }
+        })
         Column() {
           this.SliderCell({
             label: '正文字号',
@@ -149,9 +166,9 @@ export struct ReadingFontSizeSettingsPage {
         }
         .cardStyle()
 
-        Text('设置会应用到各站点的原生阅读页面。')
+        Text('仅影响帖子正文与回复，列表标题可单独设置。')
           .fontSize(12)
-          .fontColor($r('app.color.text_faint'))
+          .fontColor($r('app.color.text_secondary'))
           .width('100%')
           .padding({ left: CARD_PADDING, right: CARD_PADDING, top: 10 })
 
@@ -159,7 +176,7 @@ export struct ReadingFontSizeSettingsPage {
 
         Row()
           .width('100%')
-          .height(40)
+          .height(this.sysBottomInset + 20)
       }
       .width('100%')
       .alignItems(HorizontalAlign.Start)
@@ -183,8 +200,9 @@ export struct ReadingFontSizeSettingsPage {
           .fontColor($r('app.color.text_primary'))
           .layoutWeight(1)
         Text(params.valueLabel)
-          .fontSize(13)
-          .fontColor($r('app.color.text_faint'))
+          .fontSize(14)
+          .fontWeight(FontWeight.Medium)
+          .fontColor(this.accent.color)
       }
       .width('100%')
 
@@ -200,7 +218,8 @@ export struct ReadingFontSizeSettingsPage {
           style: SliderStyle.OutSet
         })
           .layoutWeight(1)
-          .selectedColor($r('app.color.ld_accent'))
+          .accessibilityText(`${params.label}，${params.valueLabel}`)
+          .selectedColor(this.accent.color)
           .trackThickness(4)
           .onChange((sliderValue: number, mode: SliderChangeMode) => {
             params.onSliderChange(sliderValue,
@@ -229,9 +248,7 @@ export struct ReadingFontSizeSettingsPage {
       .borderRadius(CARD_RADIUS)
       .margin({ top: CARD_GAP })
       .onClick(() => {
-        const style: ReadingFontSizeStyle = ReadingFontSizePrefs.resetDefaults(this.hostContext());
-        this.bodyFontSize = style.bodyFontSize;
-        this.lineHeightRatio = style.lineHeightRatio;
+        this.showStyle(ReadingFontSizePrefs.resetDefaults(this.hostContext()));
       })
   }
 

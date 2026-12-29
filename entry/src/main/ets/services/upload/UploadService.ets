@@ -88,7 +88,7 @@ const PNG_CHUNK_SCAN_BYTES: number = 4096;
  * Web 侧 atob 还要再解一份,峰值内存大约是文件本身的 4 倍。站点上限是站长按服务器定的
  * (Discourse 允许配到 1 GB),照着它走会直接把 App 撑爆。
  *
- * 32 MB 能容下实测见过的最宽松配置(meta.discourse.org 的 30000 KB),又把峰值压在 ~128 MB。
+ * 32 MB 能容下历史实测的 30000 KB 上限,又把峰值压在 ~128 MB。
  */
 const CLIENT_MAX_UPLOAD_BYTES: number = 32 * 1024 * 1024;
 
@@ -217,7 +217,7 @@ export class UploadService {
       const documentPicker: picker.DocumentViewPicker = new picker.DocumentViewPicker(context);
       const options: picker.DocumentSelectOptions = new picker.DocumentSelectOptions();
       options.maxSelectNumber = Math.max(1, maxCount);
-      options.selectMode = picker.DocumentSelectMode.FILE;
+      // 默认即 FILE；不访问仅支持 FolderSelection 的可选模式。
       // 格式是 ['描述|.ext1,.ext2']。给一条即可,描述会显示在选择器的类型下拉里。
       const joined: string = suffixes.map((ext: string) => `.${ext}`).join(',');
       options.fileSuffixFilters = [`可上传的文件|${joined}`];
@@ -742,6 +742,7 @@ export class UploadService {
    * 同一条规则:readRaw 会 `new ArrayBuffer(size)` 再 base64(峰值约 2.3 倍文件体积),
    * 一个 80 MB 的动图会在「告诉用户传不了」之前先吃掉近 200 MB。
    * 重编码分支不在这里判:它的产物体积要编完才知道,由调用方在拿到结果后再判。
+   * @throws { Error } 读取或编码失败由 uploadImageUri 捕获并报告。
    */
   private async encodeForUpload(uri: string, limitKb: number): Promise<EncodeOutcome> {
     const file: fs.File = fs.openSync(uri, fs.OpenMode.READ_ONLY);
@@ -787,6 +788,7 @@ export class UploadService {
   }
 
   // 解码 → 按需缩放 → 编码。返回 undefined 表示调用方应退回原图(结果没比原图小)。
+  /** @throws { Error } 编码失败由 encodeForUpload 捕获并退回原图。 */
   private async optimize(file: fs.File, originalSize: number): Promise<EncodedFile | undefined> {
     let imageSource: image.ImageSource | undefined;
     let pixelMap: image.PixelMap | undefined;
@@ -914,6 +916,7 @@ export class UploadService {
 
   // 按文件头魔数判断真实格式。不能靠扩展名:相册返回的 uri 未必带真实后缀,
   // 之前 gif 就是靠 .gif 后缀识别的,一旦 uri 不带后缀就会被压成静帧。
+  /** @throws { Error } 读取失败交给 uploadImageUri 报告，不伪造格式。 */
   private sniffFormat(file: fs.File): string {
     const header: ArrayBuffer = new ArrayBuffer(SNIFF_BYTES);
     const read: number = fs.readSync(file.fd, header, { offset: 0 });
@@ -942,6 +945,7 @@ export class UploadService {
   }
 
   // APNG 在首个 IDAT 前带 acTL 块;解码器只会给首帧,压了就丢动画,故需提前识别并原样传。
+  /** @throws { Error } 读取失败交给 uploadImageUri 报告，不冒险丢弃动画。 */
   private isAnimatedPng(file: fs.File): boolean {
     const buffer: ArrayBuffer = new ArrayBuffer(PNG_CHUNK_SCAN_BYTES);
     const read: number = fs.readSync(file.fd, buffer, { offset: 0 });
@@ -964,6 +968,7 @@ export class UploadService {
   }
 
   // 原样读取文件字节并 base64。宽高交给服务端(/uploads.json 响应里带,故这里给 0 即可)。
+  /** @throws { Error } 读取失败交给上传入口报告，不上传不完整文件。 */
   private readRaw(file: fs.File, size: number, fileName: string, mimeType: string): EncodedFile {
     const buffer: ArrayBuffer = new ArrayBuffer(size);
     fs.readSync(file.fd, buffer, { offset: 0 });

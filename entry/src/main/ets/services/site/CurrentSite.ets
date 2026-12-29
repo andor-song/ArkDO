@@ -28,17 +28,17 @@ export class CurrentSite {
 
   /** 在任何网络初始化之前无损迁移到 Linux.DO，保留旧论坛及其分区数据。 */
   static init(context: common.Context): void {
-    CurrentSite.apply(CurrentSite.linuxForum(context));
+    CurrentSite.apply(ForumPrefs.linuxForum(context));
     Log.i(`${LOG_TAG} init: Linux.DO`);
   }
 
   /** 发行版不支持切换主站；旧回调也不能重新激活磁盘上保留的其他论坛。 */
   static switchTo(context: common.Context, forum: ForumDef): boolean {
-    if (forum.baseUrl !== 'https://linux.do') {
+    if (forum.baseUrl !== `https://${LINUX_DO_HOST}`) {
       return false;
     }
     const before: ForumDef | undefined = CurrentSite.active;
-    const picked: ForumDef = CurrentSite.linuxForum(context);
+    const picked: ForumDef = ForumPrefs.linuxForum(context);
     if (before && before.id === picked.id && before.baseUrl === picked.baseUrl) {
       return false;
     }
@@ -51,7 +51,7 @@ export class CurrentSite {
   /** 兼容旧版管理回调，但删除/编辑数据后仍只启用 Linux.DO。 */
   static reconcile(context: common.Context): void {
     const before: ForumDef | undefined = CurrentSite.active;
-    const picked: ForumDef = CurrentSite.linuxForum(context);
+    const picked: ForumDef = ForumPrefs.linuxForum(context);
     CurrentSite.apply(picked);
     if (!before || before.baseUrl !== picked.baseUrl || before.id !== picked.id) {
       CurrentSite.epochValue += 1;
@@ -63,29 +63,6 @@ export class CurrentSite {
     CurrentSite.reconcile(context);
   }
 
-  private static linuxForum(context: common.Context): ForumDef {
-    // 不过滤 ForumPrefs 的读接口：旧的 read-modify-write 调用仍须保全全部条目。
-    const forums: ForumDef[] = ForumPrefs.getForums(context);
-    let index: number = forums.findIndex((forum: ForumDef) =>
-      /^https?:\/\/linux\.do(?::(?:80|443))?(?:[/?#]|$)/i.test(forum.baseUrl));
-    const picked: ForumDef = {
-      id: index >= 0 ? forums[index].id : ForumPrefs.newId(),
-      name: 'Linux.DO',
-      baseUrl: 'https://linux.do'
-    };
-    if (index < 0) {
-      forums.push(picked);
-      ForumPrefs.setForums(context, forums);
-    } else if (forums[index].baseUrl !== picked.baseUrl || forums[index].name !== picked.name) {
-      forums[index] = picked;
-      ForumPrefs.setForums(context, forums);
-    }
-    if (ForumPrefs.getActiveId(context) !== picked.id) {
-      ForumPrefs.setActiveId(context, picked.id);
-    }
-    return picked;
-  }
-
   // ==================== 读取 ====================
 
   /** 是否已选定论坛。未选定时不应发起任何站点请求。 */
@@ -94,7 +71,9 @@ export class CurrentSite {
   }
 
   static get forum(): ForumDef | undefined {
-    return CurrentSite.active;
+    const active = CurrentSite.active;
+    if (!active) return undefined;
+    return { id: active.id, name: active.name, baseUrl: active.baseUrl };
   }
 
   /** 站点根地址,带协议、无尾斜杠。未配置时为空串。 */
@@ -126,7 +105,7 @@ export class CurrentSite {
 
   /** 当前站点是否为 linux.do。专属能力的判定基准,详见 SiteCapabilities。 */
   static get isLinuxDo(): boolean {
-    return CurrentSite.host === LINUX_DO_HOST;
+    return CurrentSite.baseUrl === `https://${LINUX_DO_HOST}`;
   }
 
   // ==================== 变更订阅 ====================

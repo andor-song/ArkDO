@@ -133,7 +133,8 @@ export class PushCoordinator {
         const guard: PushRegistrationGuard = {
           check: (): void => this.checkOperation(context, operation),
           registered: async (registration: PushRelayRegistration): Promise<void> => {
-            const reusedActive: boolean = known?.active === true && this.sameCredentials(known.registration, registration);
+            const reusedActive: boolean = stored.desiredEnabled && known?.active === true &&
+              this.sameCredentials(known.registration, registration);
             checkpoint.record = { source: operation.source, registration: registration, active: reusedActive };
             await PushCleanupStore.remember(context, operation.source, registration, reusedActive);
           }
@@ -220,7 +221,11 @@ export class PushCoordinator {
   }
 
   private async retryRecords(context: common.Context, desired?: PushRegistrationSource): Promise<boolean> {
-    try { await this.persistEmergency(context); } catch (_) { return false; }
+    try {
+      await this.persistEmergency(context);
+      await PushCleanupStore.migrate(context);
+      await PushSubscriptionStore.migrate(context);
+    } catch (_) { throw new Error('推送记录保存失败，请保留数据，解锁设备后重试'); }
     let complete: boolean = true;
     const user: User | undefined = this.getUser();
     const config: PushRelayConfig = desired?.config ?? resolvePushRelayConfig(context);
@@ -288,7 +293,9 @@ export class PushCoordinator {
     const accountKey: string = SiteScope.key(`${user.id}`);
     if (accountKey !== this.reconcileAccountKey) { this.reconcileAttempts = 0; }
     else if (!force && this.reconcileAttempts >= PUSH_RECONCILE_MAX_ATTEMPTS) { return; }
-    if (!PushSubscriptionStore.get(context, user.id).desiredEnabled) { this.reconcileAccountKey = accountKey; return; }
+    try {
+      if (!PushSubscriptionStore.get(context, user.id).desiredEnabled) { this.reconcileAccountKey = accountKey; return; }
+    } catch (_) { return; }
     if (!force && accountKey === this.reconcileAccountKey && this.reconcileAttempts === 0) { return; }
     this.reconcileInFlight = true;
     this.reconcileAccountKey = accountKey;
@@ -389,7 +396,8 @@ export class PushCoordinator {
     if (!record.active) { return false; }
     try {
       this.checkOperation(context, operation);
-      return PushSubscriptionStore.get(context, operation.source.user.userId, operation.source.siteHost).desiredEnabled;
+      // 已在登记前确认原订阅开启且凭据未变。关闭会同步作废 epoch，存储暂时不可读不代表用户撤回。
+      return true;
     } catch (_) { return false; }
   }
 

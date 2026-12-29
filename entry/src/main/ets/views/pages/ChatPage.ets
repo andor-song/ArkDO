@@ -10,9 +10,11 @@ import { ArkWebNetworkBridge } from '../../services/network/ArkWebNetworkBridge'
 import { friendlyFailure, rawFailure } from '../../services/network/UserFacingError';
 import {
   ChatMessageRaw,
+  ChatMessagesPage,
   ChatService,
   parseChatMessage
 } from '../../services/chat/ChatService';
+import { NetworkResult } from '../../services/network/NetworkTypes';
 import { MessageBusData, MessageBusEvent, MessageBusEventBus } from '../../services/message/MessageBusEventBus';
 import { UserAvatar } from '../components/UserAvatar';
 import { SYS_BOTTOM_INSET_KEY, SYS_TOP_INSET_KEY } from '../../common/utils/ImmersiveWindow';
@@ -54,12 +56,18 @@ export struct ChatPage {
   @State private isInitialLoading: boolean = false;
   @State private isLoadingMore: boolean = false;
   @State private hasMorePast: boolean = false;
+  @State private pastLoadFailed: boolean = false;
   @State private loadFailed: boolean = false;
   @State private stateMessage: string = '';
   @State private draft: string = '';
   private service?: ChatService = undefined;
   private loading: boolean = false;
   private scroller: Scroller = new Scroller();
+  private pageActive: boolean = false;
+  private pageEpoch: number = 0;
+  private bottomScrollTimer: number = -1;
+  private lastReadMessageId: number = 0;
+  private readRequestInFlight: boolean = false;
   private unsubscribeMessageBus?: () => void = undefined;
   private didSubscribe: boolean = false;
   // 键盘避让:键盘弹出高度(vp)。窗口常驻全屏,须关掉系统整页避让、自己按键盘高度
@@ -80,6 +88,8 @@ export struct ChatPage {
   private pendingStagedIds: Set<number> = new Set<number>();
 
   aboutToAppear(): void {
+    this.pageActive = true;
+    ++this.pageEpoch;
     if (this.bridge) {
       this.service = new ChatService(this.bridge);
     }
@@ -96,6 +106,14 @@ export struct ChatPage {
   }
 
   aboutToDisappear(): void {
+    this.pageActive = false;
+    ++this.pageEpoch;
+    this.cancelBottomScroll();
+    this.loading = false;
+    this.loadingMoreB = false;
+    this.isLoadingMore = false;
+    this.readRequestInFlight = false;
+    this.lastReadMessageId = 0;
     this.unsubscribeChannel();
     if (this.unsubscribeMessageBus) {
       this.unsubscribeMessageBus();
@@ -133,7 +151,7 @@ export struct ChatPage {
 
   // 只认本频道的 sent 事件:新消息追加 / 自己发的 optimistic 替换。
   private handleMessageBusEvent(event: MessageBusEvent): void {
-    if (event.type !== 'message' || event.channel !== `/chat/${this.channelId}`) {
+    if (!this.pageActive || event.type !== 'message' || event.channel !== `/chat/${this.channelId}`) {
       return;
     }
     if (!event.data || typeof event.data !== 'object') {
@@ -159,7 +177,7 @@ export struct ChatPage {
         this.messages = copy;
       }
       this.pendingStagedIds.delete(staged);
-      this.markReadTo(parsed.id);
+      this.markLatestAtEnd();
       return;
     }
     // 已存在(编辑/删除/重复回推)则按 id 幂等更新,不重复追加。
@@ -172,24 +190,19 @@ export struct ChatPage {
       this.messages = copy;
       return;
     }
-    // 新消息(自己或对方):追加到底部。
+    // 先读取追加前的实际位置；新气泡可能把列表撑离底部。
+    const follow: boolean = this.messages.length === 0 || this.scroller.isAtEnd();
     this.messages = this.messages.concat([parsed]);
     this.pendingStagedIds.delete(parsed.stagedId ?? -1);
-    // 自己发的 sent 回推:/chat/{id} 频道也会推给发送者,标记已读到最新。
-    if (parsed.user !== undefined && this.currentUser !== undefined &&
-      parsed.user.id === this.currentUser.id) {
-      this.markReadTo(parsed.id);
-      return;
+    if (follow) {
+      this.scheduleBottomScroll();
     }
-    // 对方消息:已读上报 + 滚到底(若用户本就贴在底部)。
-    this.markReadTo(parsed.id);
-    this.scrollToBottomIfAtEnd();
   }
 
   // ==================== 数据加载 ====================
 
   private async loadInitial(): Promise<void> {
-    if (!this.service || this.loading || this.channelId <= 0) {
+    if (!this.pageActive || !this.service || this.loading || this.channelId <= 0) {
       return;
     }
     this.loading = true;
@@ -197,7 +210,23 @@ export struct ChatPage {
     this.loadFailed = false;
     this.stateMessage = '';
 
-    const result = await this.service.fetchMessages(this.channelId);
+    const epoch: number = this.pageEpoch;
+    const channel: number = this.channelId;
+    let result: NetworkResult<ChatMessagesPage>;
+    try {
+      result = await this.service.fetchMessages(channel);
+    } catch (_) {
+      if (this.pageActive && this.pageEpoch === epoch && this.channelId === channel) {
+        this.loading = false;
+        this.isInitialLoading = false;
+        this.loadFailed = true;
+        this.stateMessage = '聊天记录加载失败，请重试';
+      }
+      return;
+    }
+    if (!this.pageActive || this.pageEpoch !== epoch || this.channelId !== channel) {
+      return;
+    }
     this.loading = false;
     this.isInitialLoading = false;
 
@@ -209,34 +238,47 @@ export struct ChatPage {
     }
     this.messages = result.data.messages;
     this.hasMorePast = result.data.hasMorePast;
-    // 标记已读到最新一条(重进聊天视为已读)。
-    const last: ChatMessage | undefined = this.messages.length > 0
-      ? this.messages[this.messages.length - 1] : undefined;
-    if (last !== undefined) {
-      this.markReadTo(last.id);
-    }
     Log.i(`${LOG_TAG} initial loaded count=${this.messages.length} hasMore=${this.hasMorePast}`);
-    // 首屏落到底部(最新消息)。
     if (this.messages.length > 0) {
-      setTimeout(() => {
-        this.scroller.scrollEdge(Edge.Bottom);
-      }, 80);
+      this.scheduleBottomScroll();
     }
   }
 
   // 上滑到顶加载更早历史:prepend 到列表,保持原首条位置。
   private async loadMorePast(): Promise<void> {
-    if (!this.service || this.loadingMoreB || !this.hasMorePast || this.messages.length === 0) {
+    if (!this.pageActive || !this.service || this.loadingMoreB || !this.hasMorePast || this.messages.length === 0) {
       return;
     }
     this.loadingMoreB = true;
     this.isLoadingMore = true;
+    this.pastLoadFailed = false;
     const before: number = this.messages[0].id;
-    const result = await this.service.fetchMessages(this.channelId, before);
-    this.loadingMoreB = false;
-    this.isLoadingMore = false;
+    const epoch: number = this.pageEpoch;
+    const channel: number = this.channelId;
+    const isCurrent = (): boolean => this.pageActive && this.pageEpoch === epoch && this.channelId === channel;
+    let result: NetworkResult<ChatMessagesPage>;
+    try {
+      result = await this.service.fetchMessages(channel, before);
+    } catch (_) {
+      if (isCurrent()) {
+        this.pastLoadFailed = true;
+      }
+      return;
+    } finally {
+      if (isCurrent()) {
+        this.loadingMoreB = false;
+        this.isLoadingMore = false;
+      }
+    }
 
-    if (!result.success || result.data === undefined || result.data.messages.length === 0) {
+    if (!isCurrent()) {
+      return;
+    }
+    if (!result.success || result.data === undefined) {
+      this.pastLoadFailed = true;
+      return;
+    }
+    if (result.data.messages.length === 0) {
       this.hasMorePast = false;
       return;
     }
@@ -263,7 +305,9 @@ export struct ChatPage {
     // prepend 了 older.length 条后,原首条(此前位于列表 index=2)现在位于 index=2+older.length。
     const keepFirstAtIndex: number = 2 + older.length;
     setTimeout(() => {
-      this.scroller.scrollToIndex(keepFirstAtIndex, false, ScrollAlign.START);
+      if (isCurrent()) {
+        this.scroller.scrollToIndex(keepFirstAtIndex, false, ScrollAlign.START);
+      }
     }, 50);
   }
 
@@ -294,9 +338,7 @@ export struct ChatPage {
     optimistic.stagedId = stagedId;
     this.pendingStagedIds.add(stagedId);
     this.messages = this.messages.concat([optimistic]);
-    setTimeout(() => {
-      this.scroller.scrollEdge(Edge.Bottom);
-    }, 40);
+    this.scheduleBottomScroll();
 
     // stagedId 与乐观气泡保持一致:服务端送回 sent 事件的 staged_id 才能命中替换。
     this.service.sendMessage(this.channelId, text, stagedId).then((result) => {
@@ -330,7 +372,7 @@ export struct ChatPage {
         const copy: ChatMessage[] = this.messages.slice();
         copy[idx] = formal;
         this.messages = copy;
-        this.markReadTo(formal.id);
+        this.markLatestAtEnd();
       }
       this.pendingStagedIds.delete(stagedId);
     });
@@ -365,20 +407,57 @@ export struct ChatPage {
     return -1;
   }
 
-  // 指到一条消息为已读(服务端记录 last_read_message_id)。
-  private markReadTo(messageId: number): void {
-    if (!this.service || messageId <= 0) {
+  private async markReadTo(messageId: number): Promise<void> {
+    if (!this.pageActive || !this.service || messageId <= this.lastReadMessageId || this.readRequestInFlight) {
       return;
     }
-    this.service.markRead(this.channelId, messageId);
+    const epoch: number = this.pageEpoch;
+    const channel: number = this.channelId;
+    this.readRequestInFlight = true;
+    let success: boolean = false;
+    try {
+      success = await this.service.markRead(channel, messageId);
+    } catch (_) {
+      // 保留已确认的水位，下次到达底部可重试。
+    }
+    if (!this.pageActive || this.pageEpoch !== epoch || this.channelId !== channel) {
+      return;
+    }
+    this.readRequestInFlight = false;
+    if (success) {
+      this.lastReadMessageId = messageId;
+      this.markLatestAtEnd();
+    }
   }
 
-  // 收到对方新消息时,若用户本就贴着底部才滚动,否则不动(避免抢视线)。
-  private scrollToBottomIfAtEnd(): void {
-    // MVP:直接滚到底。更精细的「贴近才滚」需要 onScrollIndex 跟踪,先保持简单。
-    setTimeout(() => {
+  private markLatestAtEnd(): void {
+    if (!this.pageActive || this.bottomScrollTimer !== -1 || !this.scroller.isAtEnd()) {
+      return;
+    }
+    let latest: number = 0;
+    for (const message of this.messages) {
+      latest = Math.max(latest, message.id);
+    }
+    this.markReadTo(latest);
+  }
+
+  private scheduleBottomScroll(): void {
+    if (this.bottomScrollTimer !== -1) {
+      return;
+    }
+    this.bottomScrollTimer = setTimeout(() => {
+      this.bottomScrollTimer = -1;
       this.scroller.scrollEdge(Edge.Bottom);
+      // 短列表原本就在底部时，scrollEdge 不一定再次触发 onReachEnd。
+      this.markLatestAtEnd();
     }, 60);
+  }
+
+  private cancelBottomScroll(): void {
+    if (this.bottomScrollTimer !== -1) {
+      clearTimeout(this.bottomScrollTimer);
+      this.bottomScrollTimer = -1;
+    }
   }
 
   // ==================== UI ====================
@@ -430,6 +509,12 @@ export struct ChatPage {
                     .width(18)
                     .height(18)
                     .margin({ top: 10, bottom: 2 })
+                } else if (this.pastLoadFailed) {
+                  Button('更早的消息加载失败，点此重试')
+                    .fontSize(13)
+                    .fontColor($r('app.color.text_secondary'))
+                    .backgroundColor(Color.Transparent)
+                    .onClick(() => { this.loadMorePast(); })
                 } else if (this.hasMorePast) {
                   Text('上滑加载更早')
                     .fontSize(12)
@@ -455,8 +540,10 @@ export struct ChatPage {
           .layoutWeight(1)
           .scrollBar(BarState.Off)
           .onReachStart(() => {
-            this.loadMorePast();
+            if (!this.pastLoadFailed) this.loadMorePast();
           })
+          .onScrollStart(() => { this.cancelBottomScroll(); })
+          .onReachEnd(() => { this.markLatestAtEnd(); })
         }
 
         this.ChatInput()

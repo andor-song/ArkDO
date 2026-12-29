@@ -229,7 +229,6 @@ export struct FollowingFeedPage {
               isLoading: this.isLoadingMore,
               hasMore: this.hasMore,
               endText: '已到底',
-              accentColor: $r('app.color.brand'),
               textColor: $r('app.color.text_secondary')
             })
           }

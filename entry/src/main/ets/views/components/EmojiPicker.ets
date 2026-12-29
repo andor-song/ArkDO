@@ -1,3 +1,4 @@
+import { DEFAULT_ACCENT, THEME_ACCENT_KEY, ThemeAccent } from '../../common/theme/ThemeAccent';
 import resourceManager from '@ohos.resourceManager';
 import { common } from '@kit.AbilityKit';
 import {
@@ -43,6 +44,7 @@ class EmojiPickerDataSource implements IDataSource {
 
 @Component
 export struct EmojiPicker {
+  @StorageProp(THEME_ACCENT_KEY) private accent: ThemeAccent = DEFAULT_ACCENT;
   onSelect: (emoji: EmojiItem) => void = (emoji: EmojiItem) => {};
   onDelete: () => void = () => {};
   @State private groups: EmojiGroup[] = [];
@@ -86,7 +88,7 @@ export struct EmojiPicker {
                 .height(34)
                 .padding({ left: 12, right: 12 })
                 .fontSize(13)
-                .fontColor(index === this.selectedGroupIndex ? $r('app.color.ld_accent') : $r('app.color.text_secondary'))
+                .fontColor(index === this.selectedGroupIndex ? this.accent.color : $r('app.color.text_secondary'))
                 .backgroundColor(index === this.selectedGroupIndex ? $r('app.color.immersive_input_field_bg') : Color.Transparent)
                 .borderRadius(6)
                 .focusable(false)

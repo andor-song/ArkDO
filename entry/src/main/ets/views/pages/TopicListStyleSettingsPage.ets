@@ -1,9 +1,13 @@
+import { DEFAULT_ACCENT, THEME_ACCENT_KEY, ThemeAccent } from '../../common/theme/ThemeAccent';
+import { AppConstants } from '../../common/constants/AppConstants';
 import { common } from '@kit.AbilityKit';
 import { HdsNavigation, HdsNavigationTitleMode } from '@kit.UIDesignKit';
 import { Topic, TopicCategory } from '../../models/Topic';
 import { User } from '../../models/User';
 import { TopicListItem } from '../components/TopicListItem';
-import { SYS_TOP_INSET_KEY } from '../../common/utils/ImmersiveWindow';
+import { SYS_BOTTOM_INSET_KEY, SYS_TOP_INSET_KEY } from '../../common/utils/ImmersiveWindow';
+import { listPresetIndex, ReadingPreset } from '../../common/theme/ReadingPresets';
+import { ReadingPresetPicker } from '../components/ReadingPresetPicker';
 import { CARD_GAP, CARD_PADDING, CARD_RADIUS, PAGE_MARGIN } from '../../common/theme/Metrics';
 import { immersiveTitleBarContentTopSpacer } from '../../common/ui/ImmersiveTitleBarLayout';
 import {
@@ -28,9 +32,6 @@ import {
   TopicListStyle,
   TopicListStylePrefs
 } from '../../common/theme/TopicListStylePrefs';
-
-// 预览容器高度的初始估计值。首帧过后由两行实测高度取代,只用来避免第一帧塌成 0 高度闪一下。
-const PREVIEW_FALLBACK_HEIGHT: number = 200;
 
 // 字重档位:字体里真实存在的就这三档,故用分段按钮而非滑块。
 interface FontWeightOption {
@@ -71,8 +72,10 @@ interface SliderCellParams {
  */
 @Component
 export struct TopicListStyleSettingsPage {
+  @StorageProp(THEME_ACCENT_KEY) private accent: ThemeAccent = DEFAULT_ACCENT;
   // 窗口常驻全屏布局:内容层自行避让状态栏(背景层已天然铺满整屏,含状态栏条)。
   @StorageProp(SYS_TOP_INSET_KEY) private sysTopInset: number = 0;
+  @StorageProp(SYS_BOTTOM_INSET_KEY) private sysBottomInset: number = 0;
   onBack: () => void = () => {};
   // 五个可调值的页内镜像:滑块要双向绑定,故各存一份 @State,变更后同步进 prefs。
   @State private titleFontSize: number = 17;
@@ -83,20 +86,19 @@ export struct TopicListStyleSettingsPage {
   // 预览用的假数据:两条覆盖了列表上会出现的全部元素(内联图标、未读药丸、蓝点、
   // 多行标题、分类标签、时间),调任一项都能立刻看出影响面。
   @State private previewTopics: Topic[] = [];
-  @State private previewHeight: number = PREVIEW_FALLBACK_HEIGHT;
-  // 两行各自的实测高度。存成普通字段而非 @State:它只是 previewHeight 的中间量,
-  // 自身变更不必触发重渲染(否则每次测量都白刷一帧)。
-  private previewItemHeights: number[] = [0, 0];
   private scroller: Scroller = new Scroller();
 
   aboutToAppear(): void {
-    const style: TopicListStyle = TopicListStylePrefs.current();
+    this.showStyle(TopicListStylePrefs.current());
+    this.previewTopics = this.buildPreviewTopics();
+  }
+
+  private showStyle(style: TopicListStyle): void {
     this.titleFontSize = style.titleFontSize;
     this.titleFontWeight = style.titleFontWeight;
     this.lineHeightRatio = style.lineHeightRatio;
     this.rowPadding = style.rowPadding;
     this.avatarSize = style.avatarSize;
-    this.previewTopics = this.buildPreviewTopics();
   }
 
   // 卡片分组容器:无描边,靠灰底衬托。
@@ -141,28 +143,21 @@ export struct TopicListStyleSettingsPage {
 
   @Builder
   private PreviewCard() {
-    Column() {
-      // TopicListItem 的根节点是 ListItem,只能挂在 List 下,故预览也得包一层 List。
-      // 高度由两行回传的实测值相加得出——行高随设置项变,估不准。
-      List() {
-        ForEach(this.previewTopics, (topic: Topic, index: number) => {
-          TopicListItem({
-            topic: topic,
-            category: index === 0 ? this.previewCategory() : undefined,
-            contentHorizontalPadding: CARD_PADDING,
-            onMeasured: (height: number) => {
-              this.handlePreviewMeasured(index, height);
-            }
-          })
-        }, (topic: Topic) => `${topic.id}`)
-      }
-      .width('100%')
-      .height(this.previewHeight)
-      .scrollBar(BarState.Off)
-      // 预览不是可操作的列表:滑动手势要留给下面的控件区,别让人以为这里能翻。
-      .enableScrollInteraction(false)
+    List() {
+      ForEach(this.previewTopics, (topic: Topic, index: number) => {
+        TopicListItem({
+          topic: topic,
+          category: index === 0 ? this.previewCategory() : undefined,
+          contentHorizontalPadding: CARD_PADDING
+        })
+      }, (topic: Topic) => `${topic.id}`)
     }
     .cardStyle()
+    // 预览高度不随字号和行距抖动；大字号与横屏下可以单独滚动预览。
+    .height(200)
+    .constraintSize({ maxHeight: '38%' })
+    .scrollBar(BarState.Auto)
+    .edgeEffect(EdgeEffect.None)
     // 行末的分割线正好压在卡片圆角上,不裁会溢出圆角。
     .clip(true)
     .margin({ top: 0 })
@@ -174,6 +169,15 @@ export struct TopicListStyleSettingsPage {
   private ControlsScroll() {
     Scroll(this.scroller) {
       Column() {
+        ReadingPresetPicker({
+          selectedIndex: listPresetIndex({
+            titleFontSize: this.titleFontSize, titleFontWeight: this.titleFontWeight,
+            lineHeightRatio: this.lineHeightRatio, rowPadding: this.rowPadding, avatarSize: this.avatarSize
+          }),
+          onPick: (preset: ReadingPreset) => {
+            this.showStyle(TopicListStylePrefs.applyStyle(this.hostContext(), preset.list));
+          }
+        })
         Column() {
           this.SliderCell({
             label: '标题字号',
@@ -231,9 +235,9 @@ export struct TopicListStyleSettingsPage {
         }
         .cardStyle()
 
-        Text('设置对首页、搜索结果和已读列表同时生效。')
+        Text('应用于首页、搜索结果和浏览历史中的帖子列表。')
           .fontSize(12)
-          .fontColor($r('app.color.text_faint'))
+          .fontColor($r('app.color.text_secondary'))
           .width('100%')
           .padding({ left: CARD_PADDING, right: CARD_PADDING, top: 10 })
 
@@ -241,7 +245,7 @@ export struct TopicListStyleSettingsPage {
 
         Row()
           .width('100%')
-          .height(40)
+          .height(this.sysBottomInset + 20)
       }
       .width('100%')
       .alignItems(HorizontalAlign.Start)
@@ -264,8 +268,9 @@ export struct TopicListStyleSettingsPage {
           .fontColor($r('app.color.text_primary'))
           .layoutWeight(1)
         Text(params.valueLabel)
-          .fontSize(13)
-          .fontColor($r('app.color.text_faint'))
+          .fontSize(14)
+          .fontWeight(FontWeight.Medium)
+          .fontColor(this.accent.color)
       }
       .width('100%')
 
@@ -281,7 +286,8 @@ export struct TopicListStyleSettingsPage {
           style: SliderStyle.OutSet
         })
           .layoutWeight(1)
-          .selectedColor($r('app.color.ld_accent'))
+          .accessibilityText(`${params.label}，${params.valueLabel}`)
+          .selectedColor(this.accent.color)
           .trackThickness(4)
           .onChange((sliderValue: number, mode: SliderChangeMode) => {
             params.onSliderChange(sliderValue,
@@ -313,13 +319,14 @@ export struct TopicListStyleSettingsPage {
             .fontSize(14)
             .fontWeight(option.value)
             .fontColor(this.titleFontWeight === option.value
-              ? $r('app.color.ld_accent') : $r('app.color.text_secondary'))
+              ? this.accent.color : $r('app.color.text_secondary'))
             .textAlign(TextAlign.Center)
             .layoutWeight(1)
-            .height(34)
+            .height(40)
+            .accessibilitySelected(this.titleFontWeight === option.value)
             .borderRadius(8)
             .backgroundColor(this.titleFontWeight === option.value
-              ? $r('app.color.surface_muted') : Color.Transparent)
+              ? this.accent.surface : Color.Transparent)
             .onClick(() => {
               this.titleFontWeight = TopicListStylePrefs.setTitleFontWeight(option.value);
               // 档位切换是离散动作,没有「拖动中」一说,当场落盘。
@@ -346,12 +353,7 @@ export struct TopicListStyleSettingsPage {
       .borderRadius(CARD_RADIUS)
       .margin({ top: CARD_GAP })
       .onClick(() => {
-        const style: TopicListStyle = TopicListStylePrefs.resetDefaults(this.hostContext());
-        this.titleFontSize = style.titleFontSize;
-        this.titleFontWeight = style.titleFontWeight;
-        this.lineHeightRatio = style.lineHeightRatio;
-        this.rowPadding = style.rowPadding;
-        this.avatarSize = style.avatarSize;
+        this.showStyle(TopicListStylePrefs.resetDefaults(this.hostContext()));
       })
   }
 
@@ -407,21 +409,6 @@ export struct TopicListStyleSettingsPage {
     }
   }
 
-  // 两行各自上报高度,累加即预览容器应有的高度。行高不依赖容器高度,故一轮测量即收敛。
-  private handlePreviewMeasured(index: number, height: number): void {
-    if (index < 0 || index >= this.previewItemHeights.length || height <= 0) {
-      return;
-    }
-    if (Math.abs(this.previewItemHeights[index] - height) < 0.5) {
-      return;
-    }
-    this.previewItemHeights[index] = height;
-    const total: number = this.previewItemHeights[0] + this.previewItemHeights[1];
-    if (total > 0) {
-      this.previewHeight = Math.ceil(total);
-    }
-  }
-
   private previewCategory(): TopicCategory {
     return {
       id: 1,
@@ -444,7 +431,8 @@ export struct TopicListStyleSettingsPage {
     // 第一条:长标题(必然折行,行高才看得出来)+ 未读药丸 + 分类标签 + 时间。
     const withUnread: Topic = new Topic();
     withUnread.id = -1;
-    withUnread.title = '这是一条用来预览的帖子标题，它足够长，好让你看清标题折行之后的行高与整体密度';
+    withUnread.title = '如何把收藏的帖子整理成个人知识库？';
+    withUnread.replyCount = 28;
     withUnread.author = this.previewAuthor('demo_user', '示例用户');
     withUnread.tags = [{ name: '教程' }, { name: '实用工具' }];
     withUnread.categoryId = 1;
@@ -454,8 +442,9 @@ export struct TopicListStyleSettingsPage {
     // 第二条:短标题 + 书签与已解决内联图标 + 蓝点,验证图标随字号缩放后是否还与文字对齐。
     const withMarks: Topic = new Topic();
     withMarks.id = -2;
-    withMarks.title = '一条较短的帖子标题';
-    withMarks.author = this.previewAuthor('arkdo', 'ArkDO');
+    withMarks.title = '一键跳到末楼';
+    withMarks.replyCount = 6;
+    withMarks.author = this.previewAuthor('lindo', AppConstants.APP_NAME);
     withMarks.bookmarked = true;
     withMarks.hasAcceptedAnswer = true;
     withMarks.unseen = true;

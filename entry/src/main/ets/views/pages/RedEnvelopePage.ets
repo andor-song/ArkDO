@@ -1,3 +1,4 @@
+import { DEFAULT_ACCENT, THEME_ACCENT_KEY, ThemeAccent } from '../../common/theme/ThemeAccent';
 import { LinuxDoConstants } from '../../common/constants/AppConstants';
 import { SYS_TOP_INSET_KEY, SYS_BOTTOM_INSET_KEY } from '../../common/utils/ImmersiveWindow';
 import { CARD_RADIUS, PAGE_MARGIN } from '../../common/theme/Metrics';
@@ -16,6 +17,7 @@ import { LdcCreditWebHost } from '../components/LdcCreditWebHost';
 
 @Component
 export struct RedEnvelopePage {
+  @StorageProp(THEME_ACCENT_KEY) private accent: ThemeAccent = DEFAULT_ACCENT;
   envelopeId: string = '';
   // 由搜索独立 Navigation 创建时，只有搜索浮层可见才读取；不依赖导航子树中的动态 Prop。
   searchHost: boolean = false;
@@ -143,7 +145,7 @@ export struct RedEnvelopePage {
               }
               Button('在网页中查看', { type: ButtonType.Normal })
                 .fontSize(14)
-                .fontColor($r('app.color.ld_accent'))
+                .fontColor(this.accent.color)
                 .backgroundColor(Color.Transparent)
                 .height(44)
                 .enabled(!this.claiming)
@@ -199,7 +201,7 @@ export struct RedEnvelopePage {
       .alignItems(HorizontalAlign.Start)
       Button(this.interactive ? '返回红包' : (this.loading ? '刷新中' : '刷新'), { type: ButtonType.Normal })
         .fontSize(14)
-        .fontColor($r('app.color.ld_accent'))
+        .fontColor(this.accent.color)
         .backgroundColor(Color.Transparent)
         .height(44)
         .enabled(!this.claiming && !this.loading)
@@ -254,7 +256,7 @@ export struct RedEnvelopePage {
         Text('到账已确认，以下记录可能尚未更新')
           .fontSize(13).fontColor($r('app.color.text_secondary')).width('100%')
         Button('重试记录（仅查询）', { type: ButtonType.Normal })
-          .fontColor($r('app.color.ld_accent')).backgroundColor(Color.Transparent)
+          .fontColor(this.accent.fill).backgroundColor(Color.Transparent)
           .enabled(!this.loading && !this.claiming).onClick(() => this.flow?.load())
       }
       if (detail.claims.length === 0) {
@@ -279,7 +281,7 @@ export struct RedEnvelopePage {
       }, (claim: RedEnvelopeClaim) => claim.id)
       if (detail.claims.length > this.visibleClaims) {
         Button('查看更多记录', { type: ButtonType.Normal })
-          .fontSize(14).fontColor($r('app.color.ld_accent'))
+          .fontSize(14).fontColor(this.accent.color)
           .backgroundColor(Color.Transparent).height(44)
           .onClick(() => { this.visibleClaims += 20; })
       }
@@ -294,7 +296,7 @@ export struct RedEnvelopePage {
   private EmptyState() {
     Column({ space: 16 }) {
       if (this.hostLoading || this.loading) {
-        LoadingProgress().width(36).height(36).color($r('app.color.ld_accent'))
+        LoadingProgress().width(36).height(36).color(this.accent.color)
       } else {
         Text('福').fontSize(40).fontWeight(FontWeight.Bold).fontColor('#A93330')
       }

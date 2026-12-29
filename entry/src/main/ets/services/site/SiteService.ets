@@ -25,6 +25,10 @@ interface DiscourseCategory {
   uploaded_logo?: string | DiscourseUploadedLogo;
   icon?: string;
   read_restricted?: boolean;
+  description_text?: string;
+  description_excerpt?: string;
+  topic_count?: number;
+  topics_week?: number;
 }
 
 interface DiscourseUploadedLogo {
@@ -129,7 +133,26 @@ export class SiteService {
     if (typeof sourceCategory.read_restricted === 'boolean') {
       category.readRestricted = sourceCategory.read_restricted;
     }
+    const desc: string = this.cleanDescription(sourceCategory.description_text ?? sourceCategory.description_excerpt);
+    if (desc.length > 0) {
+      category.descriptionText = desc;
+    }
+    if (typeof sourceCategory.topic_count === 'number' && Number.isFinite(sourceCategory.topic_count) &&
+      sourceCategory.topic_count >= 0) {
+      category.topicCount = sourceCategory.topic_count;
+    }
+    if (typeof sourceCategory.topics_week === 'number' && Number.isFinite(sourceCategory.topics_week) &&
+      sourceCategory.topics_week >= 0) {
+      category.topicsWeek = sourceCategory.topics_week;
+    }
     return category;
+  }
+
+  private cleanDescription(raw?: string): string {
+    if (!raw || typeof raw !== 'string') {
+      return '';
+    }
+    return raw.replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim();
   }
 
   private mapUploadedLogo(uploadedLogo?: string | DiscourseUploadedLogo): string {

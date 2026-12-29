@@ -1,10 +1,4 @@
-/**
- * 站点 URL 的规范化与校验。
- *
- * 从 SitePrefs 抽出来的:论坛列表(ForumPrefs)与生态站点列表(SitePrefs)都要用同一套规则,
- * 否则「同一个域名在两处被判定成不同结果」会出很隐蔽的 bug。SitePrefs 的同名静态方法
- * 保留为薄壳转发,故既有调用点无需改动。
- */
+/** 站点 URL 的规范化与校验。 */
 export class SiteUrl {
   /** 补全裸域名为 https:// 并去首尾空白。从论坛复制来的多是全 URL,手输的多是裸域名。 */
   static normalize(input: string): string {

@@ -1,3 +1,6 @@
+import { APP_IS_DARK_STORAGE_KEY } from '../../common/theme/ThemeManager';
+import { DEFAULT_ACCENT, THEME_ACCENT_KEY, ThemeAccent } from '../../common/theme/ThemeAccent';
+import { LengthMetrics } from '@ohos.arkui.node';
 import { Log } from '../../services/logging/Log';
 import { common } from '@kit.AbilityKit';
 import {
@@ -28,15 +31,21 @@ import {
 import { TopicPage, TopicService } from '../../services/topic/TopicService';
 import { TopicDataSource } from '../../services/topic/TopicDataSource';
 import { TopicRowActions } from '../../services/topic/TopicRowActions';
-import { hasPinnedBlock, partitionPinnedFirst } from '../../services/topic/TopicOrdering';
+import { partitionPinnedFirst } from '../../services/topic/TopicOrdering';
 import { CategoryIndex } from '../../services/site/CategoryIndex';
-import { FeedKey } from '../../services/site/FeedPrefs';
+import { FeedDef, FeedKey, FeedPrefs } from '../../services/site/FeedPrefs';
 import {
   cloneTopicListQuery,
   createDefaultTopicListQuery,
+  DEFAULT_TOP_PERIOD,
+  describeTopicListQuery,
   emptyStateForFeed,
+  filterRequiresLogin,
+  isDefaultTopicListQuery,
   sameTopicListQuery,
   topicListPrimaryTitle,
+  TOP_PERIOD_OPTIONS,
+  TopPeriodOption,
   TopicListQuery
 } from '../../services/topic/TopicListQuery';
 import { CategoryDrawer } from '../components/CategoryDrawer';
@@ -60,10 +69,17 @@ import { LoginGate } from '../../services/session/LoginGate';
 import { REALTIME_TOPICS_ENABLED_STORAGE_KEY } from '../../services/realtime/RealtimeTopicsPrefs';
 import { BADGE_FILTER_ENABLED_STORAGE_KEY } from '../../services/home/BadgeFilterPrefs';
 import { FaIconDefinition, FaIconView, getFaIcon } from '../components/FaIcon';
+import { ChoiceChip } from '../components/ChoiceChip';
+import { getCategoryColor, getCategoryIcon, getCategoryLogo, resolveBadgeAssetUrl } from '../components/TopicBadgeUtils';
+import { formatCount } from '../../common/utils/ProfileFormat';
 import { SEARCH_ICON_GEOMETRY_ID } from '../components/SearchOverlay';
 import {
   ACTIVE_FORUM_TICK,
   CATEGORY_SHEET_VISIBLE_KEY,
+  HOME_COMPOSE_CATEGORY_ID_KEY,
+  HOME_FILTER_ACTIVE_KEY,
+  HOME_PENDING_SCOPE_TICK_KEY,
+  HOME_PINS_COLLAPSED_KEY,
   SEARCH_OVERLAY_VISIBLE_KEY
 } from '../../common/constants/StorageKeys';
 import { SYS_BOTTOM_INSET_KEY, SYS_TOP_INSET_KEY } from '../../common/utils/ImmersiveWindow';
@@ -150,10 +166,15 @@ class NextFrameTask extends FrameCallback {
 
 @Component({ freezeWhenInactive: true })
 export struct HomePage {
+  @Prop @Watch('onHomeReselect') homeTopRequest: number = 0;
+  @StorageProp(THEME_ACCENT_KEY) private accent: ThemeAccent = DEFAULT_ACCENT;
+  @StorageProp(APP_IS_DARK_STORAGE_KEY) private appIsDark: boolean = false;
   @State private topics: Topic[] = [];
   // 完整刷新会替换整批 Topic 实例。版本变化后重建 TopicListItem，避免 @ObjectLink 仍绑定旧实例。
   @State private topicListVersion: number = 0;
   private topicDataSource: TopicDataSource = new TopicDataSource();
+  @State private pinnedCount: number = 0;
+  @StorageLink(HOME_PINS_COLLAPSED_KEY) private pinnedCollapsed: boolean = false;
   @State private isInitialLoading: boolean = false;
   @State private isRefreshing: boolean = false;
   @State private isLoadingMore: boolean = false;
@@ -166,6 +187,8 @@ export struct HomePage {
   @State private requiresChallenge: boolean = false;
   @State private loadFailed: boolean = false;
   @State private categories: TopicCategory[] = [];
+  @State private categoryState: string = 'waiting';
+  private categoryEpoch: number = 0;
   // 底部筛选面板展开态(由 animateDrawer 翻转;也供主体手势闸判定「面板是否已展开」)。
   @State private showSideBar: boolean = false;
   // 面板内容是否挂载。与 showSideBar 分开:开面板时先于动画置真,关面板时等滑出动画播完才置假,
@@ -186,7 +209,7 @@ export struct HomePage {
   // 个人中心手势按位移与方向判定,不依赖按下点;保留这份记录供后续手势/调试读取。
   private touchDownX: number = -1;
   // 当前生效的列表条件:过滤器 × 版块 × 标签三个维度正交(不是互斥的单选),拼装规则见 TopicListQuery。
-  @State private listQuery: TopicListQuery = createDefaultTopicListQuery();
+  @State @Watch('syncActiveFilterIndicator') private listQuery: TopicListQuery = createDefaultTopicListQuery();
   // 面板里正在编辑的那份草稿。放在本页而非面板内部:面板内容随开合挂载/卸载,状态留在里面会被一起丢掉
   // (与 drawerExpandedIds 同理)。开面板时从 listQuery 拷一份,点「查看结果」才提交回 listQuery。
   @State private draftQuery: TopicListQuery = createDefaultTopicListQuery();
@@ -229,14 +252,18 @@ export struct HomePage {
   @State private fabAlignRules: AlignRuleOption = smartReachBottomAlignRules(false);
   // 列表视口实测高度(vp):把滚动偏移换算成"滑过几屏"的分母,onAreaChange 量得。
   @State private listViewportH: number = 0;
-  // 发帖浮层开关。
+  // 发帖浮层开关与初始分类(从版块名片或当前版块进入时预填分类 id,-1=未指定)。
   @State private showComposer: boolean = false;
+  @State private composerInitialCategoryId: number = -1;
   // 返回键信号镜像:Index.onBackPress 在浮层可见时 bump,本页 @Watch 接住关闭。
   @StorageProp(HOME_COMPOSER_BACK_TICK_KEY) @Watch('onComposerBackTick') private composerBackTick: number = 0;
-  // 长按图标的「发帖」快捷入口:由根页发(RootTabPage.consumeQuickAction),它负责先清栈回首页。
-  // 用**布尔请求**而不是 tick 计数:父页 aboutToAppear 早于本页挂载,冷启动那次 bump 本页接不到
-  // (@Watch 不为初值触发),所以本页 aboutToAppear 也要主动查一次 —— 请求置真后由这里消费掉。
+  // 长按图标或「版块」页的「发帖」入口。
   @StorageProp(HOME_COMPOSER_REQUEST_KEY) @Watch('onComposerRequested') private composerRequested: boolean = false;
+  // 独立「版块」一级页选定版块/标签后的同步触发信号。
+  @StorageProp(HOME_PENDING_SCOPE_TICK_KEY) @Watch('onPendingScopeChanged') private pendingScopeTick: number = 0;
+  readPendingScope?: () => TopicListQuery | undefined = undefined;
+  onActiveScopeMirror?: (category?: TopicCategory, tag?: TopicTag) => void = undefined;
+  onOpenCategories?: () => void = undefined;
   bridge: ArkWebNetworkBridge = new ArkWebNetworkBridge();
   @Prop @Watch('handleArkWebReadyChanged') isArkWebReady: boolean = false;
   // 宿主真就绪信号:宿主每次真正就绪(onPageEnd,executor 已挂)时宿主自增此计数。
@@ -314,6 +341,8 @@ export struct HomePage {
 
   aboutToAppear(): void {
     this.pageActive = true;
+    this.syncActiveFilterIndicator();
+    this.onPendingScopeChanged();
     // 冷启动快捷入口:根页在本页挂载前就已把请求置真,这里补消费一次。
     this.onComposerRequested();
     // 页面可能在左手状态已生效后才重新挂载，首帧直接使用当前侧，避免先从右侧飞入。
@@ -424,6 +453,12 @@ export struct HomePage {
     this.teleportThenAnimate(runway, 0);
   }
 
+  private onHomeReselect(): void {
+    if (!this.drawerMounted && !this.showComposer && this.topics.length > 0 && this.listViewportH > 0) {
+      this.scrollToTop();
+    }
+  }
+
   // 瞬移到起跑线,并在下一帧确认它真的落地了再起动画。
   // 之所以要"确认":点击时列表可能还在惯性滑行,惯性会把瞬移顶回去,
   // 动画段于是又从几万 vp 外起跑——这正是回顶时灵时不灵的来源。
@@ -453,11 +488,15 @@ export struct HomePage {
     });
   }
 
-  private openComposer(): void {
+  private openComposer(presetCategoryId: number = -1): void {
     // 未登录先拦:LoginGate 弹登录页,登录后用户再自行点发帖(不自动续开,避免登录流程里突兀弹编辑器)。
     if (!LoginGate.ensureLoggedIn()) {
       return;
     }
+    const effectiveCatId: number = presetCategoryId > 0
+      ? presetCategoryId
+      : (this.listQuery.category !== undefined ? this.listQuery.category.id : -1);
+    this.composerInitialCategoryId = effectiveCatId;
     AppStorage.setOrCreate(HOME_COMPOSER_VISIBLE_KEY, true);
     this.getUIContext().animateTo({ duration: 220, curve: Curve.EaseOut }, () => {
       this.showComposer = true;
@@ -494,8 +533,32 @@ export struct HomePage {
     if (!requested) {
       return;
     }
+    const presetCat: number = (AppStorage.get(HOME_COMPOSE_CATEGORY_ID_KEY) as number | undefined) ?? -1;
     AppStorage.setOrCreate(HOME_COMPOSER_REQUEST_KEY, false);
-    this.openComposer();
+    AppStorage.setOrCreate(HOME_COMPOSE_CATEGORY_ID_KEY, -1);
+    this.openComposer(presetCat);
+  }
+
+  private onPendingScopeChanged(): void {
+    if (!this.readPendingScope) {
+      return;
+    }
+    const pending: TopicListQuery | undefined = this.readPendingScope();
+    if (!pending) {
+      return;
+    }
+    const next: TopicListQuery = {
+      filter: this.listQuery.filter,
+      topPeriod: this.listQuery.topPeriod,
+      category: pending.category,
+      tag: pending.tag
+    };
+    if (sameTopicListQuery(next, this.listQuery)) {
+      return;
+    }
+    this.listQuery = next;
+    this.draftQuery = cloneTopicListQuery(next);
+    this.resetAndReload();
   }
 
   // 发新主题:POST /posts。成功后跳进新帖详情;进审核队列则只提示。返回 true 令浮层关闭。
@@ -577,6 +640,8 @@ export struct HomePage {
               bridge: this.bridge,
               isArkWebReady: this.isArkWebReady,
               categories: this.categories,
+              categoryState: this.isHostConnecting ? 'waiting' : (this.hostLoadFailed ? 'failed' : this.categoryState),
+              onRetryCategories: () => { this.retryCategories(); },
               isLoggedIn: this.isLoggedIn,
               // 底部面板布局:圆角 / 底部安全区 / 顶部拖拽条由组件内部按此开关切换。
               panelMode: true,
@@ -611,6 +676,12 @@ export struct HomePage {
               onOpenFollowingFeed: () => {
                 this.onOpenFollowingFeed();
               },
+              onHeaderDragUpdate: (dy: number) => {
+                this.handleDrawerDragUpdate(dy);
+              },
+              onHeaderDragEnd: (dy: number, vy: number) => {
+                this.handleDrawerDragEnd(dy, vy);
+              }
 
             })
           }
@@ -634,6 +705,7 @@ export struct HomePage {
       if (this.showComposer) {
         ComposerPage({
           bridge: this.bridge,
+          draftOwnerUserId: this.accountUser.id,
           isArkWebReady: this.isArkWebReady,
           // 预览里的音视频要经下载委托过盾才拿得到字节(同详情页楼层)。
           onResolveMedia: (url: string): Promise<string> => {
@@ -643,6 +715,7 @@ export struct HomePage {
           placeholder: '正文（支持 Markdown）',
           minChars: 1,
           composeTopic: true,
+          initialCategoryId: this.composerInitialCategoryId,
           categories: this.categories,
           onBack: () => {
             this.closeComposer();
@@ -689,18 +762,47 @@ export struct HomePage {
           .opacity(this.incomingPromptOpacity)
           .clip(true)
 
-          // 置顶分区标题。判据是「第一行就是置顶帖」——partitionPinnedFirst 之后置顶块必然从 0 开始,
-          // 所以这里只看一条,O(1)。分区只画开头这一条:普通块没有自己的标题(它接着置顶块往下排,
-          // 再加一条「最新」标题会把信息密度已经很高的首页再切碎);单行上的「置顶」药丸负责逐条标识。
-          if (hasPinnedBlock(this.topics)) {
+          ListItem() {
+            this.QuickFeedStrip()
+          }
+
+          if (this.listQuery.category !== undefined) {
+            ForEach([`${this.listQuery.category.id}_${this.listQuery.tag?.name ?? ''}_${this.categories.length}`], (_k: string) => {
+              ListItem() {
+                this.CategoryContextHeader(this.listQuery.category as TopicCategory)
+              }
+            }, (k: string) => k)
+          } else if (this.listQuery.tag !== undefined) {
             ListItem() {
-              Row() {
-                Text('置顶')
+              this.ActiveFilterBar()
+            }
+          }
+
+          if (this.pinnedCount > 0) {
+            ListItem() {
+              Row({ space: 6 }) {
+                Text(`置顶 · ${this.pinnedCount}`)
                   .fontSize(13)
+                  .fontWeight(FontWeight.Medium)
                   .fontColor($r('app.color.text_secondary'))
+                Blank()
+                Text(this.pinnedCollapsed ? '展开' : '收起')
+                  .fontSize(13)
+                  .fontColor(this.accent.color)
+                SymbolGlyph($r('sys.symbol.chevron_down'))
+                  .fontSize(12)
+                  .fontColor([this.accent.color])
+                  .rotate({ angle: this.pinnedCollapsed ? 0 : 180 })
               }
               .width('100%')
-              .padding({ left: 12, right: 12, top: 6, bottom: 2 })
+              .constraintSize({ minHeight: 40 })
+              .padding({ left: 4, right: 4 })
+              .accessibilityGroup(true)
+              .accessibilityText(`${this.pinnedCollapsed ? '展开' : '收起'}${this.pinnedCount} 条置顶话题`)
+              .onClick(() => {
+                this.pinnedCollapsed = !this.pinnedCollapsed;
+                this.topicDataSource.setPinnedCollapsed(this.pinnedCollapsed);
+              })
             }
           }
 
@@ -768,7 +870,7 @@ export struct HomePage {
         .clip(false)
         .scrollBar(BarState.Off)
         .enableScrollInteraction(!this.incomingInsertActive)
-        .padding({ bottom: 0 })
+        .padding({ left: 10, right: 10, bottom: 0 })
         // 一级 tab 页底部有飞书式导航栏悬浮覆盖;给列表尾部留出 TabBar 高度,
         // 让最后一条帖子能滚到 TabBar 上方,不被遮挡。宽屏下 TabBar 隐藏,不预留封底空档。
         .contentEndOffset(this.appIsWide ? 0 : BOTTOM_TAB_BAR_HEIGHT)
@@ -922,27 +1024,31 @@ export struct HomePage {
         LoadingProgress()
           .width(30)
           .height(30)
-          .color($r('app.color.ld_accent'))
+          .color(this.accent.color)
           .margin({ bottom: 12 })
       }
 
       Text(this.isHostConnecting ? '正在重新连接…' : '暂时无法连接 Linux.DO')
-        .fontSize(15)
-        .fontColor($r('app.color.text_secondary'))
+        .fontSize(18)
+        .fontWeight(FontWeight.Medium)
+        .fontColor($r('app.color.text_primary'))
         .textAlign(TextAlign.Center)
 
       if (!this.isHostConnecting) {
         Text('请检查网络连接，稍后再试。若仍无法连接，可查看网络设置。')
-          .fontSize(13).lineHeight(20).fontColor($r('app.color.text_secondary'))
-          .textAlign(TextAlign.Center).margin({ top: 8 })
+          .fontSize(13)
+          .lineHeight(20)
+          .fontColor($r('app.color.text_secondary'))
+          .textAlign(TextAlign.Center)
+          .margin({ top: 8 })
         Button('重试')
           .fontSize(15)
-          .fontColor($r('app.color.ld_accent'))
-          .backgroundColor($r('app.color.fill_subtle'))
-          .height(38)
-          .padding({ left: 18, right: 18 })
-          .borderRadius(19)
-          .margin({ top: 16 })
+          .fontColor(Color.White)
+          .backgroundColor(this.accent.fill)
+          .height(44)
+          .padding({ left: 44, right: 44 })
+          .borderRadius(22)
+          .margin({ top: 22 })
           .onClick(() => {
             this.onRetryConnection();
           })
@@ -950,9 +1056,9 @@ export struct HomePage {
 
       Button('网络设置')
         .fontSize(15)
-        .fontColor($r('app.color.text_secondary'))
+        .fontColor(this.accent.color)
         .backgroundColor(Color.Transparent)
-        .height(38)
+        .height(44)
         .padding({ left: 18, right: 18 })
         .borderRadius(19)
         .margin({ top: 8 })
@@ -995,6 +1101,396 @@ export struct HomePage {
     return homeIncomingTopicsCount(this.incomingTopicsState);
   }
 
+  // 顶排常驻排序快切条:1 次点击秒切「最新 / 最新发布 / 热门 / 排行榜 / 未读 / 未读新帖」。
+  @Builder
+  private QuickFeedStrip() {
+    Column({ space: 2 }) {
+      List() {
+        ForEach(this.quickFeeds(), (feed: FeedDef) => {
+          ListItem() {
+            ChoiceChip({
+              label: feed.label,
+              compact: true,
+              selected: this.listQuery.filter === feed.key,
+              chipDisabled: filterRequiresLogin(feed.key) && !this.isLoggedIn,
+              onTap: () => {
+                this.selectQuickFeed(feed.key);
+              },
+              onBlockedTap: () => {
+                this.showToast('登录后可查看该列表');
+              }
+            })
+          }
+        }, (feed: FeedDef) => `qf_${feed.key}_${this.listQuery.filter === feed.key ? 1 : 0}_${this.isLoggedIn ? 1 : 0}`)
+      }
+      .listDirection(Axis.Horizontal)
+      .fadingEdge(true, { fadingEdgeLength: LengthMetrics.vp(16) })
+      .edgeEffect(EdgeEffect.Fade)
+      .scrollBar(BarState.Off)
+      .width('100%')
+      .height(38)
+
+      if (this.listQuery.filter === FeedKey.TOP) {
+        List() {
+          ForEach(TOP_PERIOD_OPTIONS, (option: TopPeriodOption) => {
+            ListItem() {
+              ChoiceChip({
+                label: option.label,
+                compact: true,
+                selected: (this.listQuery.topPeriod ?? DEFAULT_TOP_PERIOD) === option.value,
+                onTap: () => {
+                  this.selectQuickTopPeriod(option.value);
+                }
+              })
+            }
+          }, (option: TopPeriodOption) => `qtp_${option.value}_${(this.listQuery.topPeriod ?? DEFAULT_TOP_PERIOD) === option.value ? 1 : 0}`)
+        }
+        .listDirection(Axis.Horizontal)
+        .edgeEffect(EdgeEffect.Fade)
+        .scrollBar(BarState.Off)
+        .width('100%')
+        .height(38)
+      }
+    }
+    .width('100%')
+    .padding({ left: 2, right: 2, top: 4 })
+  }
+
+  // 逛进某个版块时的专属头卡 + 同级兄弟子版块一键横切条。
+  @Builder
+  private CategoryContextHeader(cat: TopicCategory) {
+    Column({ space: 8 }) {
+      Row({ space: 8 }) {
+        Row() {
+          if (getCategoryIcon(cat, this.rootCategoryOf(cat))) {
+            FaIconView({
+              icon: getCategoryIcon(cat, this.rootCategoryOf(cat)) as FaIconDefinition,
+              color: getCategoryColor(cat),
+              iconSize: 15
+            })
+          } else if (getCategoryLogo(cat, this.rootCategoryOf(cat)).length > 0) {
+            Image(resolveBadgeAssetUrl(getCategoryLogo(cat, this.rootCategoryOf(cat))))
+              .width(16)
+              .height(16)
+              .objectFit(ImageFit.Contain)
+          } else {
+            Circle()
+              .width(10)
+              .height(10)
+              .fill(getCategoryColor(cat))
+          }
+        }
+        .width(26)
+        .height(26)
+        .borderRadius(7)
+        .backgroundColor($r('app.color.surface_card'))
+        .justifyContent(FlexAlign.Center)
+
+        Column({ space: 2 }) {
+          Row({ space: 6 }) {
+            Text(this.categoryHeaderTitle(cat))
+              .fontSize(14)
+              .fontWeight(FontWeight.Bold)
+              .fontColor($r('app.color.text_primary'))
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+            if (this.listQuery.tag !== undefined) {
+              Text(`#${this.listQuery.tag.name}`)
+                .fontSize(11)
+                .fontWeight(FontWeight.Medium)
+                .fontColor(this.accent.color)
+                .padding({ left: 6, right: 6, top: 1, bottom: 1 })
+                .borderRadius(8)
+                .backgroundColor($r('app.color.surface_card'))
+                .onClick(() => {
+                  this.clearOnlyTag();
+                })
+            }
+          }
+          if (this.categoryHeaderSubtitle(cat).length > 0) {
+            Text(this.categoryHeaderSubtitle(cat))
+              .fontSize(11)
+              .fontColor($r('app.color.text_secondary'))
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+          }
+        }
+        .layoutWeight(1)
+        .alignItems(HorizontalAlign.Start)
+        .onClick(() => {
+          if (this.onOpenCategories) {
+            this.onOpenCategories();
+          } else {
+            AppStorage.setOrCreate(CATEGORY_SHEET_VISIBLE_KEY, true);
+          }
+        })
+
+        Row({ space: 3 }) {
+          SymbolGlyph($r('sys.symbol.plus'))
+            .fontSize(11)
+            .fontColor([this.accent.color])
+          Text('发帖')
+            .fontSize(12)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(this.accent.color)
+        }
+        .height(28)
+        .padding({ left: 9, right: 9 })
+        .borderRadius(14)
+        .backgroundColor($r('app.color.surface_card'))
+        .alignItems(VerticalAlign.Center)
+        .onClick(() => {
+          this.openComposer(cat.id);
+        })
+
+        Row({ space: 3 }) {
+          SymbolGlyph($r('sys.symbol.xmark'))
+            .fontSize(11)
+            .fontColor([$r('app.color.text_secondary')])
+          Text('全站')
+            .fontSize(12)
+            .fontWeight(FontWeight.Medium)
+            .fontColor($r('app.color.text_secondary'))
+        }
+        .height(28)
+        .padding({ left: 8, right: 9 })
+        .borderRadius(14)
+        .backgroundColor($r('app.color.surface_card'))
+        .alignItems(VerticalAlign.Center)
+        .accessibilityText('退出版块回到全站')
+        .onClick(() => {
+          this.clearScopeOnly();
+        })
+      }
+      .width('100%')
+      .padding({ left: 10, right: 8, top: 9, bottom: 9 })
+      .borderRadius(12)
+      .backgroundColor(this.bannerTintSurface(cat))
+      .border({ width: 0.5, color: this.bannerTintBorder(cat) })
+
+      // 若该版块所属大类有子版块,提供同级兄弟子版块横向一键快切条
+      if (this.siblingCategoriesOf(cat).length > 1) {
+        List() {
+          ForEach(this.siblingCategoriesOf(cat), (sib: TopicCategory) => {
+            ListItem() {
+              ChoiceChip({
+                label: sib.id === this.rootCategoryOf(cat).id ? `全部${sib.name}` : sib.name,
+                compact: true,
+                selected: cat.id === sib.id,
+                onTap: () => {
+                  this.handleCategoryClick(sib);
+                }
+              })
+            }
+          }, (sib: TopicCategory) => `sib_${sib.id}_${cat.id === sib.id ? 1 : 0}`)
+        }
+        .listDirection(Axis.Horizontal)
+        .edgeEffect(EdgeEffect.Fade)
+        .scrollBar(BarState.Off)
+        .width('100%')
+        .height(36)
+      }
+    }
+    .width('100%')
+    .margin({ top: 2, bottom: 4 })
+  }
+
+  // 生效筛选条件状态条:点主体打开版块导览页(无注入时回退筛选面板),点右侧「重置」一键恢复全站最新。
+  @Builder
+  private ActiveFilterBar() {
+    Row({ space: 8 }) {
+      Row({ space: 6 }) {
+        SymbolGlyph($r('sys.symbol.funnel'))
+          .fontSize(14)
+          .fontColor([this.accent.color])
+        Text(describeTopicListQuery(this.listQuery))
+          .fontSize(13)
+          .fontWeight(FontWeight.Medium)
+          .fontColor(this.accent.color)
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+          .layoutWeight(1)
+      }
+      .layoutWeight(1)
+      .height(36)
+      .alignItems(VerticalAlign.Center)
+      .accessibilityGroup(true)
+      .accessibilityText(`当前筛选：${describeTopicListQuery(this.listQuery)}，点击修改`)
+      .onClick(() => {
+        if (this.onOpenCategories) {
+          this.onOpenCategories();
+        } else {
+          AppStorage.setOrCreate(CATEGORY_SHEET_VISIBLE_KEY, true);
+        }
+      })
+
+      Row({ space: 4 }) {
+        Text('重置')
+          .fontSize(12)
+          .fontWeight(FontWeight.Medium)
+          .fontColor(this.accent.color)
+        SymbolGlyph($r('sys.symbol.xmark'))
+          .fontSize(11)
+          .fontColor([this.accent.color])
+      }
+      .height(28)
+      .padding({ left: 10, right: 8 })
+      .borderRadius(14)
+      .backgroundColor($r('app.color.surface_card'))
+      .alignItems(VerticalAlign.Center)
+      .accessibilityGroup(true)
+      .accessibilityText('重置筛选条件')
+      .onClick(() => {
+        this.clearActiveFilter();
+      })
+    }
+    .width('100%')
+    .padding({ left: 12, right: 6, top: 2, bottom: 2 })
+    .margin({ top: 4, bottom: 4 })
+    .backgroundColor(this.accent.surface)
+    .borderRadius(12)
+    .alignItems(VerticalAlign.Center)
+  }
+
+  private quickFeeds(): FeedDef[] {
+    // 顶排保留最高频 6 项(不含「已读」,「已读」在我的→浏览历史已有独立页)
+    const all: FeedDef[] = [FeedPrefs.latestFeed()].concat(FeedPrefs.optionalFeeds());
+    return all.filter((item: FeedDef) => item.key !== FeedKey.READ);
+  }
+
+  private selectQuickFeed(key: string): void {
+    if (this.listQuery.filter === key) {
+      return;
+    }
+    const next: TopicListQuery = cloneTopicListQuery(this.listQuery);
+    next.filter = key;
+    next.topPeriod = key === FeedKey.TOP ? (next.topPeriod ?? DEFAULT_TOP_PERIOD) : undefined;
+    this.listQuery = next;
+    this.draftQuery = cloneTopicListQuery(next);
+    this.resetAndReload();
+  }
+
+  private selectQuickTopPeriod(period: string): void {
+    if ((this.listQuery.topPeriod ?? DEFAULT_TOP_PERIOD) === period) {
+      return;
+    }
+    const next: TopicListQuery = cloneTopicListQuery(this.listQuery);
+    next.topPeriod = period;
+    this.listQuery = next;
+    this.draftQuery = cloneTopicListQuery(next);
+    this.resetAndReload();
+  }
+
+  private rootCategoryOf(cat: TopicCategory): TopicCategory {
+    if (cat.parentCategoryId !== undefined) {
+      const parent: TopicCategory | undefined = CategoryIndex.find(this.categories, cat.parentCategoryId);
+      if (parent) {
+        return parent;
+      }
+    }
+    return cat;
+  }
+
+  private siblingCategoriesOf(cat: TopicCategory): TopicCategory[] {
+    const root: TopicCategory = this.rootCategoryOf(cat);
+    const children: TopicCategory[] = CategoryIndex.childrenOf(this.categories, root.id);
+    if (children.length === 0) {
+      return [];
+    }
+    return [root].concat(children);
+  }
+
+  private categoryHeaderTitle(cat: TopicCategory): string {
+    const root: TopicCategory = this.rootCategoryOf(cat);
+    if (root.id !== cat.id) {
+      return `${root.name} · ${cat.name}`;
+    }
+    return cat.name;
+  }
+
+  private categoryHeaderSubtitle(cat: TopicCategory): string {
+    const parts: string[] = [];
+    if (cat.topicCount !== undefined && cat.topicCount > 0) {
+      parts.push(`${formatCount(cat.topicCount)} 话题`);
+    }
+    if (cat.topicsWeek !== undefined && cat.topicsWeek > 0) {
+      parts.push(`本周 +${formatCount(cat.topicsWeek)}`);
+    }
+    if (cat.descriptionText !== undefined && cat.descriptionText.length > 0) {
+      parts.push(cat.descriptionText);
+    }
+    return parts.join(' · ');
+  }
+
+  private bannerTintSurface(cat: TopicCategory): string {
+    const hex: string = (cat.color ?? '1264C5').replace('#', '').trim();
+    if (hex.length === 6) {
+      return `#${this.appIsDark ? '33' : '1E'}${hex}`;
+    }
+    return this.accent.surface;
+  }
+
+  private bannerTintBorder(cat: TopicCategory): string {
+    const hex: string = (cat.color ?? '1264C5').replace('#', '').trim();
+    if (hex.length === 6) {
+      return `#${this.appIsDark ? '55' : '38'}${hex}`;
+    }
+    return this.accent.color;
+  }
+
+  private clearScopeOnly(): void {
+    const next: TopicListQuery = cloneTopicListQuery(this.listQuery);
+    next.category = undefined;
+    next.tag = undefined;
+    this.listQuery = next;
+    this.draftQuery = cloneTopicListQuery(next);
+    this.resetAndReload();
+  }
+
+  private clearOnlyTag(): void {
+    const next: TopicListQuery = cloneTopicListQuery(this.listQuery);
+    next.tag = undefined;
+    this.listQuery = next;
+    this.draftQuery = cloneTopicListQuery(next);
+    this.resetAndReload();
+  }
+
+  private syncActiveFilterIndicator(): void {
+    AppStorage.setOrCreate(HOME_FILTER_ACTIVE_KEY, !isDefaultTopicListQuery(this.listQuery));
+    if (this.onActiveScopeMirror) {
+      this.onActiveScopeMirror(this.listQuery.category, this.listQuery.tag);
+    }
+  }
+
+  private clearActiveFilter(): void {
+    if (isDefaultTopicListQuery(this.listQuery)) {
+      return;
+    }
+    this.listQuery = createDefaultTopicListQuery();
+    this.draftQuery = createDefaultTopicListQuery();
+    this.resetAndReload();
+  }
+
+  private handleDrawerDragUpdate(dy: number): void {
+    if (!this.showSideBar || !this.drawerMounted) {
+      return;
+    }
+    const sheetH: number = Math.max(320, this.listViewportH * 0.92);
+    this.drawerProgress = clampUnit(1 - Math.max(0, dy) / sheetH);
+  }
+
+  private handleDrawerDragEnd(dy: number, vy: number): void {
+    if (!this.drawerMounted) {
+      return;
+    }
+    const sheetH: number = Math.max(320, this.listViewportH * 0.92);
+    if (dy > Math.min(110, sheetH * 0.2) || vy > 480) {
+      this.closeCategorySheet();
+    } else {
+      this.animateDrawer(true, 180, Curve.EaseOut);
+    }
+  }
+
   // 搜索放大镜图标:FaIcon 统一取图,未注册时回退到内嵌 SVG。
   private searchIcon(): FaIconDefinition {
     const def: FaIconDefinition | undefined = getFaIcon('magnifying-glass');
@@ -1002,7 +1498,6 @@ export struct HomePage {
   }
 
   // 顶栏:仅一条微信式搜索胶囊横条,常驻(未登录 / ArkWeb 未就绪也显示,搜索对匿名开放)。
-  // 移除了汉堡/分类标题/铃铛/头像:筛选入口已下沉到底部「分类」tab,账号/通知入口在个人中心。
   @Builder
   private HomeTitleBarContent() {
     Row() {
@@ -1026,7 +1521,7 @@ export struct HomePage {
         .layoutWeight(1)
         .margin({ left: 8 })
     }
-    .width('100%')
+    .width('calc(100% - 24vp)')
     .height(40)
     .padding({ left: 12, right: 12 })
     .backgroundColor($r('app.color.surface_muted'))
@@ -1074,7 +1569,7 @@ export struct HomePage {
           .height(44)
           .fontSize(15)
           .fontColor(Color.White)
-          .backgroundColor($r('app.color.ld_accent'))
+          .backgroundColor(this.accent.fill)
           .margin({ top: 16 })
           .onClick(() => {
             this.openAnnouncePost();
@@ -1089,6 +1584,9 @@ export struct HomePage {
   // 全程复用旧抽屉的状态机(drawerMounted / drawerProgress / showSideBar),动画源与旧版同一套。
   private onCategorySheetVisible(): void {
     if (this.categorySheetOpen) {
+      if (this.categoryState === 'waiting') {
+        this.loadSiteMetadataIfNeeded();
+      }
       this.prepareDrawerContent();
       this.animateDrawer(true);
     } else {
@@ -1145,10 +1643,6 @@ export struct HomePage {
   private hostContext(): common.Context {
     return this.getUIContext().getHostContext() as common.Context;
   }
-
-  // 面板配置统一重读:站点入口开关 + 要展示的站点。
-  // 子页改完 pop 回来不会重建本页,靠每次开面板重读 preferences 拿最新值(无需 AppStorage tick)。
-
 
   // 面板开合动画:在 animateTo 里把 drawerProgress 推到 0/1,面板上下位移、遮罩浓淡都跟着走;
   // showSideBar 同步翻转,供遮罩点击、主体手势闸判定「面板是否已展开」。
@@ -1250,6 +1744,7 @@ export struct HomePage {
     this.incomingPromptHeight = 0;
     this.incomingPromptOpacity = 0;
     this.topics = [];
+    this.pinnedCount = 0;
     this.topicDataSource.reset([]);
     this.currentPage = 0;
     this.hasMore = true;
@@ -1278,6 +1773,8 @@ export struct HomePage {
   private onActiveForumChanged(): void {
     Log.i(`${LOG_TAG} active forum changed, resetting site-scoped state`);
     this.categories = [];
+    this.categoryEpoch++;
+    this.categoryState = 'waiting';
     this.drawerExpandedIds = [];
     this.listQuery = createDefaultTopicListQuery();
     this.draftQuery = createDefaultTopicListQuery();
@@ -1393,7 +1890,7 @@ export struct HomePage {
     return new TopicService(this.bridge).getQueryPage(this.listQuery, page);
   }
 
-  // 当前列表条件的可读标题:版块名 → #标签名 → 过滤器名;全默认时显示应用名 ArkDO。
+  // 当前列表条件的可读标题:版块名 → #标签名 → 过滤器名;全默认时显示应用名。
   // 顶栏已改为搜索胶囊,不再渲染此标题;现仅用于加载文案(listMessage)的插值。
   private currentFeedTitle(): string {
     const title: string = topicListPrimaryTitle(this.listQuery);
@@ -1458,7 +1955,7 @@ export struct HomePage {
       if (result.success && result.data) {
         // 置顶在前、其余保持服务端顺序(稳定分区,理由见 TopicOrdering)。
         this.topics = partitionPinnedFirst(result.data.topics);
-        this.topicDataSource.reset(this.topics);
+        this.pinnedCount = this.topicDataSource.reset(this.topics, this.pinnedCollapsed);
         this.topicListVersion++;
         this.currentPage = 0;
         this.hasMore = result.data.hasMore;
@@ -1470,8 +1967,8 @@ export struct HomePage {
       }
 
       this.requiresChallenge = result.error?.requiresChallenge === true;
-      // 文案统一由映射层给:挑战态/断网/请求环境没就绪/论坛没选/站点限流各有各的引导,
-      // 原先这里只分「盾 or 网络」两档,把「还没选论坛」也说成「检查网络」。
+      // 文案统一由映射层给:挑战态/断网/请求环境没就绪/主站未就绪/站点限流各有各的引导,
+      // 原先这里只分「盾 or 网络」两档,把「主站未就绪」也说成「检查网络」。
       const friendlyMessage: string = friendlyFailure(result, { subject: '内容', action: '加载' });
       if (this.topics.length === 0) {
         this.loadFailed = true;
@@ -1479,7 +1976,7 @@ export struct HomePage {
         // 诊断:这块全屏"访问验证/加载失败"提示在什么情形下弹出。它只在列表为空时出现,
         // 关键要靠时间戳配合前后的既有日志(冷启动标志/前后台切换/上一笔 latest.json 是否返回空列表)还原
         // "使用中列表怎么变空的"。这里记本次失败的指纹:是 CF 拦截还是普通网络失败、状态码、错误信息。
-        // 统一用 rawFailure:它带着 failureKind,排查时能直接看出是「盾/断网/没选论坛/环境没就绪」
+        // 统一用 rawFailure:它带着 failureKind,排查时能直接看出是「盾/断网/主站未就绪/环境没就绪」
         // 哪一档,不必再靠 errMsg 的措辞去猜(那正是这次要消灭的做法)。
         Log.i(`${DIAG_TAG} stage=homeEmptyPromptShown isLoggedIn=${this.isLoggedIn} ${rawFailure(result)}`);
       } else {
@@ -1651,6 +2148,7 @@ export struct HomePage {
     this.incomingInsertActive = true;
     this.incomingInsertProgress = 0;
     this.topicDataSource.prependOrReplace(incomingTopics);
+    this.pinnedCount = this.topicDataSource.pinnedCount();
     this.topics = this.topicDataSource.getAll();
 
     // 先让“新布局 + 负偏移”完整落一帧，下一帧再收提示并归零偏移，方向才稳定为向下。
@@ -1819,11 +2317,10 @@ export struct HomePage {
     if (this.hostReadyEpoch <= 0) {
       return;
     }
+    this.loadSiteMetadataIfNeeded();
     if (this.pendingSessionRefresh) {
-      this.loadSiteMetadataIfNeeded();
       this.runPendingSessionRefresh();
     } else if (this.topics.length === 0 || this.loadFailed) {
-      this.loadSiteMetadataIfNeeded();
       this.refreshLatestTopics();
     }
     this.runPendingIncomingRefresh();
@@ -1935,11 +2432,37 @@ export struct HomePage {
     this.handleSessionChanged(SessionEventBus.getCurrentVersion());
   }
 
+  private retryCategories(): void {
+    if (this.isHostConnecting) {
+      return;
+    }
+    if (this.hostLoadFailed || !this.bridge.canFetch()) {
+      this.onRetryConnection();
+      return;
+    }
+    this.loadSiteMetadataIfNeeded();
+  }
+
   private async loadSiteMetadataIfNeeded(): Promise<void> {
+    if (this.categoryState === 'loading' || this.categoryState === 'ready') {
+      return;
+    }
+    if (!this.isArkWebReady || !this.bridge.canFetch()) {
+      this.categoryState = this.isArkWebReady ? 'failed' : 'waiting';
+      return;
+    }
+    const epoch: number = this.categoryEpoch;
+    this.categoryState = 'loading';
     const loaded: TopicCategory[] | null = await this.categoryIndex.loadIfNeeded(
-      this.bridge, this.isArkWebReady, this.categories.length > 0, LOG_TAG);
-    if (loaded) {
+      this.bridge, true, false, LOG_TAG);
+    if (epoch !== this.categoryEpoch) {
+      return;
+    }
+    if (loaded !== null) {
       this.categories = loaded;
+      this.categoryState = 'ready';
+    } else {
+      this.categoryState = 'failed';
     }
   }
 

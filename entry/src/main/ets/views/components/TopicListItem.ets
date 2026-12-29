@@ -1,4 +1,6 @@
+import { DEFAULT_ACCENT, THEME_ACCENT_KEY, ThemeAccent } from '../../common/theme/ThemeAccent';
 import { Topic, TopicCategory, TopicTag } from '../../models/Topic';
+import { topicReplyTotal } from '../../services/topic/TopicMetadata';
 import { RelativeTime } from '../../common/utils/RelativeTime';
 import {
   avatarGap,
@@ -48,6 +50,7 @@ interface BlurbSegment {
 
 @Component
 export struct TopicListItem {
+  @StorageProp(THEME_ACCENT_KEY) private accent: ThemeAccent = DEFAULT_ACCENT;
   // @ObjectLink 绑定 @Observed 的 Topic:点击已读 / 返回同步未读数时精准触发本行重渲染。
   // 由父组件 ForEach 传入,不能有默认值。
   @ObjectLink topic: Topic;
@@ -81,9 +84,6 @@ export struct TopicListItem {
   @Prop incomingInsertFadeIn: boolean = false;
   // 仅新增行回传自身实测高度，父组件累加得到插入块总高，用作旧行整块下滑的距离。
   onIncomingInsertMeasured: (topicId: number, height: number) => void = () => {};
-  // 无条件回传本行实测高度。样式设置页据此把预览容器高度贴合内容(行高随设置项变,估不准);
-  // 各真实列表不传,零影响。
-  onMeasured?: (height: number) => void = undefined;
   @StorageProp(APP_IS_DARK_STORAGE_KEY) private appIsDark: boolean = false;
   // 「帖子列表样式」设置的五个可调值。设置页拖动滑块 → AppStorage 变更 → 三处列表同步重排。
   // 次要文字、未读药丸、内联图标、内部间距均由这五个值派生,不单独持久化。
@@ -175,7 +175,7 @@ export struct TopicListItem {
             if (this.searchHighlights.length > 0) {
               ForEach(this.titleSegments(), (seg: BlurbSegment, index: number) => {
                 Span(seg.text)
-                  .fontColor(seg.hit ? $r('app.color.brand') : $r('app.color.text_body'))
+                  .fontColor(seg.hit ? this.accent.color : $r('app.color.text_primary'))
                   // 分段 Span 会盖掉父 Text 的字重,得把设置值原样落到每一段上。
                   .fontWeight(this.titleFontWeight)
               }, (seg: BlurbSegment, index: number) => `t${index}`)
@@ -189,20 +189,19 @@ export struct TopicListItem {
               Span(` ${this.topic.unreadPosts} `)
                 .fontSize(this.unreadBadgeFontSizeValue())
                 .fontColor(Color.White)
-                // 未读标记蓝:语义强调色,明暗底都成立,保留字面量(勿映射 ld_accent,白天会变深蓝)。
                 .textBackgroundStyle({
-                  color: '#66CCFF',
+                  color: this.accent.fill,
                   radius: unreadBadgeRadius(this.unreadBadgeFontSizeValue())
                 })
             } else if (this.topic.unseen === true) {
               Span(' ●')
                 .fontSize(unseenDotFontSize(this.titleFontSize))
-                .fontColor('#66CCFF')
+                .fontColor(this.accent.color)
             }
           }
           .fontSize(this.titleFontSize)
           .fontWeight(this.titleFontWeight)
-          .fontColor($r('app.color.text_body'))
+          .fontColor(this.topic.unseen || this.hasUnreadBadge() ? $r('app.color.text_primary') : $r('app.color.text_body'))
           .lineHeight(titleLineHeight(this.titleFontSize, this.lineHeightRatio))
           .textVerticalAlign(TextVerticalAlign.CENTER)
           .width('100%')
@@ -212,7 +211,7 @@ export struct TopicListItem {
             Text() {
               ForEach(this.blurbSegments(), (seg: BlurbSegment, index: number) => {
                 Span(seg.text)
-                  .fontColor(seg.hit ? $r('app.color.brand') : $r('app.color.text_secondary'))
+                  .fontColor(seg.hit ? this.accent.color : $r('app.color.text_secondary'))
                   .fontWeight(seg.hit ? FontWeight.Medium : FontWeight.Regular)
               }, (seg: BlurbSegment, index: number) => `${index}`)
             }
@@ -246,8 +245,8 @@ export struct TopicListItem {
               if (this.topic.pinned === true) {
                 Text('置顶')
                   .fontSize(11)
-                  .fontColor($r('app.color.brand'))
-                  .backgroundColor($r('app.color.info_soft_bg'))
+                  .fontColor(this.accent.color)
+                  .backgroundColor(this.accent.surface)
                   .borderRadius(4)
                   .padding({ left: 5, right: 5, top: 1, bottom: 1 })
                   .margin({ right: 6 })
@@ -301,7 +300,7 @@ export struct TopicListItem {
         .onTouch((event: TouchEvent) => {
           if (event.type === TouchType.Down) {
             this.pressed = true;
-          } else if (event.type === TouchType.Up || event.type === TouchType.Cancel) {
+          } else if (event.type === TouchType.Up || event.type === TouchType.Cancel || event.type === TouchType.Move) {
             this.pressed = false;
           }
         })
@@ -341,18 +340,14 @@ export struct TopicListItem {
         this.rowMenuAppearedAt = Date.now();
       }
     })
-    // 卡片模式:卡与卡之间上下各留半缝隙(两个相邻行拼出整缝),让浅灰底透出来(飞书式)。
-    // 3→1:卡缝再压到合计 2vp(0.9.x 级密排),配合卡内 rowPadding 默认降到 5,整屏信息量显著提升。
-    .margin({ top: this.cardMode ? 1 : 0, bottom: this.cardMode ? 1 : 0 })
+    // 卡片模式:卡与卡之间上下各留半缝隙(两个相邻行拼出 6vp 整缝),让浅灰底透出来。
+    .margin({ top: this.cardMode ? 3 : 0, bottom: this.cardMode ? 3 : 0 })
     .translate({ y: incomingInsertTranslateY(this.incomingInsertProgress, this.incomingInsertDistance) })
     .opacity(incomingInsertOpacity(this.incomingInsertProgress, this.incomingInsertFadeIn))
     .onAreaChange((_oldValue: Area, newValue: Area) => {
       // translate/opacity 不改 area，仅布局时触发一次；只有新增行需要把高度回传给父组件。
       if (this.incomingInsertFadeIn) {
         this.onIncomingInsertMeasured(this.topic.id, Number(newValue.height));
-      }
-      if (this.onMeasured !== undefined) {
-        this.onMeasured(Number(newValue.height));
       }
     })
   }
@@ -482,10 +477,9 @@ export struct TopicListItem {
     return segments;
   }
 
-  // 回复数字符串:优先 postsCount(帖子总数即楼层数),缺省回退 replyCount;都无或为 0 返回空串。
   private replyCountText(): string {
-    const n: number | undefined = this.topic.postsCount ?? this.topic.replyCount;
-    return (n !== undefined && n > 0) ? `${n} 回复` : '';
+    const n: number = topicReplyTotal(this.topic.postsCount, this.topic.replyCount);
+    return n > 0 ? `${n} 回复` : '';
   }
 
   private getRelativeTime(): string {

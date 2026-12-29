@@ -36,6 +36,7 @@ export function editPageFixture(name, options = {}) {
     immersiveTitleBarContentTopSpacer: () => 64, requiresHdsLayoutSafeAreaAvoidance: () => true,
     requiresHdsComponentSafeArea: () => true, buildImmersiveTitleBarStyle: () => ({})
   });
+  f.load('common/theme/ThemeAccent');
   f.load('common/theme/Metrics');
   for (const key of ['HdsNavigationTitleMode', 'NavigationMode', 'LayoutSafeAreaType', 'LayoutSafeAreaEdge', 'ImmersiveLightArea',
     'HitTestMode', 'ImageFit', 'FlexWrap']) f.context[key] = new Proxy({}, { get: (_, k) => k });

@@ -1,6 +1,7 @@
 import { common } from '@kit.AbilityKit';
 import { preferences } from '@kit.ArkData';
 import { PushRelayConfig } from './PushRelayConfig';
+import { PushSecretStore } from './PushSecretStore';
 import { PushRelayRegistration, PushRelayUser } from './PushSubscriptionService';
 
 // 来源固定在登记时，清理绝不能重新解析当前中继或拿当前账号替代旧账号。
@@ -22,7 +23,7 @@ const RECORDS_KEY: string = 'push_registration_journal_v1';
 /**
  * 中继返回后、站点 subscribe 前写入待清理记录，开启确认后标记 active。
  * active 记录保留原来源，便于换号／退出／改中继清理；待清理记录可在游客冷启动重试。
- * 不保存 device token，不记录内容或凭据；写入必须 await flush，失败恢复旧缓存并向上报错。
+ * 不保存 device token，其他凭据由系统资产库保管，偏好只存引用。
  */
 export class PushCleanupStore {
   private static queue: Promise<void> = Promise.resolve();
@@ -31,14 +32,24 @@ export class PushCleanupStore {
     try {
       const raw: string = PushCleanupStore.store(context).getSync(RECORDS_KEY, '') as string;
       if (raw.length === 0) { return []; }
-      const records: PushCleanupRecord[] = JSON.parse(raw) as PushCleanupRecord[];
+      const records: PushCleanupRecord[] = JSON.parse(PushSecretStore.read(RECORDS_KEY, raw)) as PushCleanupRecord[];
       if (Array.isArray(records) && !records.some((record: PushCleanupRecord) => !PushCleanupStore.valid(record))) {
         return records;
       }
     } catch (_) {
-      throw new Error('推送清理记录损坏，请保留数据并检查原中继订阅');
+      throw new Error('推送清理记录读取失败，请保留数据，解锁设备后重试');
     }
     throw new Error('推送清理记录损坏，请保留数据并检查原中继订阅');
+  }
+
+  static migrate(context: common.Context): Promise<void> {
+    return PushCleanupStore.enqueue(async (): Promise<void> => {
+      const store: preferences.Preferences = PushCleanupStore.store(context);
+      const raw: string = store.getSync(RECORDS_KEY, '') as string;
+      if (!raw || raw === '[]' || PushSecretStore.isReference(raw)) { return; }
+      PushCleanupStore.list(context); // 校验旧结构，异常时保留唯一来源。
+      await PushSecretStore.replace(store, RECORDS_KEY, raw);
+    });
   }
 
   static remember(context: common.Context, source: PushRegistrationSource,
@@ -58,21 +69,22 @@ export class PushCleanupStore {
   }
 
   private static update(context: common.Context, record: PushCleanupRecord, remove: boolean): Promise<void> {
-    const operation: Promise<void> = PushCleanupStore.queue.then(async (): Promise<void> => {
+    return PushCleanupStore.enqueue(async (): Promise<void> => {
       if (!PushCleanupStore.valid(record)) { throw new Error('推送清理记录无效'); }
       const records: PushCleanupRecord[] = PushCleanupStore.list(context)
         .filter((entry: PushCleanupRecord) => !PushCleanupStore.sameRegistration(entry, record));
       if (!remove) { records.push(record); }
       const store: preferences.Preferences = PushCleanupStore.store(context);
-      const previous: string = store.getSync(RECORDS_KEY, '') as string;
       try {
-        store.putSync(RECORDS_KEY, JSON.stringify(records));
-        await store.flush();
+        await PushSecretStore.replace(store, RECORDS_KEY, JSON.stringify(records), records.length > 0);
       } catch (_) {
-        try { store.putSync(RECORDS_KEY, previous); } catch (_) {}
         throw new Error('推送清理记录未能保存，请勿清除应用数据，联网后重试关闭');
       }
     });
+  }
+
+  private static enqueue(task: () => Promise<void>): Promise<void> {
+    const operation: Promise<void> = PushCleanupStore.queue.then(task);
     PushCleanupStore.queue = operation.then(() => {}, () => {});
     return operation;
   }

@@ -7,7 +7,7 @@ import { ChallengeState, NetworkErrorCode, NetworkResult } from '../main/ets/ser
 export default function architectureSkeletonTest() {
   describe('architectureSkeletonTest', () => {
     it('definesStableAppConstants', 0, () => {
-      expect(AppConstants.APP_NAME).assertEqual('ArkDO');
+      expect(AppConstants.APP_NAME).assertEqual('邻度');
       // 注意：这里不断言 BASE_URL/HOST —— 站点是运行时注入（CurrentSite.setActiveSite），
       // 测试进程的初始站点状态由执行顺序决定（PushSubscriptionKeys 等用例会改它并还原）。
       // 站点契约单独放 derivesSiteAddressesFromInjectedSite 用例里自管 set/还原，见下。

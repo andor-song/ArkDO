@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { lower, method, readEts, uiFixture } from './arkui-vm.mjs';
+import { draftPreferences } from './draft-disk.mjs';
 
 // Real services, routing callback, list row and detail/draft methods; only the
 // HTTP, platform and unrelated reading/metadata boundaries are replaced.
@@ -48,6 +49,7 @@ export function draftResumeFixture({ replyToPostNumber, action = 'reply',
     }
   };
   const f = uiFixture({
+    preferences: draftPreferences(new Map()),
     buildLinkClicks: () => [], TopicPost: class {}, CookedHtmlParser: { toPlainText: () => '' },
     LOG_TAG: 'draft', PAGE_PADDING: 16, REPLY_DRAFT_SAVE_DEBOUNCE_MS: 2000, COMPOSER_ANIM_MS: 220,
     COMPOSER_OVERLAY_VISIBLE_KEY: 'composer', POSTS_PAGE_SIZE: 20,
@@ -62,20 +64,22 @@ export function draftResumeFixture({ replyToPostNumber, action = 'reply',
     setTimeout(fn) { timers.set(++timerId, fn); return timerId; }, clearTimeout(id) { timers.delete(id); }
   });
   for (const path of ['models/Draft', 'services/network/NetworkTypes', 'services/network/NetworkResults',
-    'services/draft/DraftService', 'services/draft/DraftPublishRaceGuard', 'services/draft/TopicDraftRecovery',
+    'services/draft/DraftService', 'services/draft/DraftPublishRaceGuard', 'services/draft/TopicDraftRecovery', 'services/draft/DraftRecoveryStore',
     'navigation/AppRoutes', 'services/topic/TopicService', 'services/topic/PostStreamPager', 'services/topic/PostDataSource']) f.load(path);
   for (const name of ['DraftsPage', 'TopicDetailPage']) f.context[name] = f.component(name);
+  f.run('DraftRecoveryStore.init({})');
   const rootSource = readEts('views/pages/RootTabPage');
   const Root = f.run(`class Root { ${lower(method(rootSource, 'NavDestinationBuilder'))} }; Root`);
   const root = Object.assign(new Root(), { bridge, currentUser: { id: 7, username: 'tester' },
     isArkWebReady: true, navPathStack: { pushPath: route => routes.push(route) } });
   root.NavDestinationBuilder(f.run('AppRouteName.DRAFTS'), { username: 'tester' });
   const listProps = f.nodes.findLast(node => node.name === 'DraftsPage').args[0];
+  f.load('common/theme/ThemeAccent');
   const listSource = readEts('views/pages/DraftsPage');
   const List = f.run(`class ListPage { ${['loadInitial', 'openDraft', 'DraftRow', 'actionLabel']
     .map(name => lower(method(listSource, name))).join('\n')} }; ListPage`);
   const Service = f.run('DraftService');
-  const list = Object.assign(new List(), listProps, { service: new Service(bridge), drafts: [],
+  const list = Object.assign(new List(), listProps, { accent: f.run('DEFAULT_ACCENT'), service: new Service(bridge), drafts: [],
     loading: false, isInitialLoading: false, isRefreshing: false, deletingDraftKey: '' });
   const source = readEts('views/pages/TopicDetailPage');
   f.run((source.match(/^let topicComposerOverlay\w*: number = 0;/gm) || []).join('\n'));
@@ -85,9 +89,10 @@ export function draftResumeFixture({ replyToPostNumber, action = 'reply',
     'openComposerForEdit', 'resolveAuthorName', 'submitEdit', 'submitBoost', 'applyEditedPost',
     'beginDraftComposer', 'currentDraftRecoveryKey', 'bindDraftOwner', 'draftState', 'isDraftOwnerCurrent',
     'draftRecoveryKey', 'captureDraftSnapshot', 'queueDraftSnapshot', 'persistDraftSnapshot',
+    'localReplyRecoveryOwner', 'persistLocalReplyRecovery', 'storeLocalReplySnapshot', 'localRecoveryInput', 'localRecoveryMetadata', 'clearLocalReplySnapshot',
     'saveReplyDraftNow', 'saveEditDraftNow', 'flushComposerDraft', 'clearDraftTimers', 'closeComposer',
     'restoreRecoverableDraft', 'purgeLateDraft', 'submitReply', 'settleReplyDraftInFlight',
-    'deleteReplyDraft', 'deleteResumedDraftIfAny'];
+    'deleteReplyDraft', 'deleteResumedDraftIfAny', 'finishPublishedDraft', 'scheduleEditDraftSave', 'scheduleReplyDraftSave'];
   const Page = f.run(`class DetailPage { ${names.map(name => method(source, name)).join('\n')} }; DetailPage`);
   function newPage(props) {
     return Object.assign(new Page(), {

@@ -1,3 +1,4 @@
+import { DEFAULT_ACCENT, THEME_ACCENT_KEY, ThemeAccent } from '../../common/theme/ThemeAccent';
 import { common } from '@kit.AbilityKit';
 import { HdsNavigation, HdsNavigationTitleMode } from '@kit.UIDesignKit';
 import { DohManager, DohServer } from '../../services/network/DohManager';
@@ -17,6 +18,7 @@ import { buildImmersiveTitleBarStyle } from '../../common/ui/ImmersiveTitleBarSt
 // 过盾入口与刷新通行证同源(都在处理 CF 拦截),故归到一处。
 @Component
 export struct NetworkSettingsPage {
+  @StorageProp(THEME_ACCENT_KEY) private accent: ThemeAccent = DEFAULT_ACCENT;
   siteReader: boolean = false;
   // 窗口常驻全屏布局:内容层自行避让状态栏(背景层已天然铺满整屏,含状态栏条)。
   @StorageProp(SYS_TOP_INSET_KEY) private sysTopInset: number = 0;
@@ -226,7 +228,7 @@ export struct NetworkSettingsPage {
       .alignItems(HorizontalAlign.Start)
 
       Toggle({ type: ToggleType.Switch, isOn: this.challengeShortcutEnabled })
-        .selectedColor($r('app.color.ld_accent'))
+        .selectedColor(this.accent.fill)
         .onChange((isOn: boolean) => {
           this.challengeShortcutEnabled = isOn;
           ChallengeShortcutPrefs.setEnabled(this.hostContext(), isOn);
@@ -265,7 +267,7 @@ export struct NetworkSettingsPage {
     const active: DohServer = DohManager.getActiveServer(context);
     this.dohSummary = enabled ? active.name : '已关闭';
     this.dohSiteHint = enabled && !DohManager.isActiveServerAvailableForCurrentSite(context) ?
-      '当前站点使用系统 DNS；已保留 Linux.DO 专用配置' : '';
+      '当前使用系统 DNS，已保留 DoH 配置' : '';
   }
 
   private async loadChallengeShortcutEnabled(): Promise<void> {

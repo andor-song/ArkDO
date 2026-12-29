@@ -58,19 +58,18 @@ export function parseInlines(html: string): RichInlineNode[] {
   let buffer: string = '';
   let index: number = 0;
 
-  const appendText = (raw: string): void => {
-    let text: string = decodeHtmlEntities(raw);
+  const appendText = (raw: string, decoded: boolean = false): void => {
+    let text: string = decoded ? raw : decodeHtmlEntities(raw);
     if (text.length === 0) {
       return;
     }
-    // HTML 语义:源码里的换行/缩进/连续空格是不可见排版空白,浏览器折叠成单个空格。此前解析器
-    // 原样保留,导致 <br> 后紧跟的源码换行(<br>\n2.1)多出一个真换行,<br> 行距凭空翻倍。
-    // 折叠这类空白(nbsp   不在其列,予以保留)。
-    text = text.replace(/[ \t\r\n\f]+/g, ' ');
-    // 段首及 <br>/段落换行之后的行首空白不可见,去掉,避免每行多一个前导空格。
-    const prevNode: RichInlineNode | undefined = out.length > 0 ? out[out.length - 1] : undefined;
-    if (!prevNode || prevNode.type === RichInlineType.LINE_BREAK) {
-      text = text.replace(/^ /, '');
+    // 普通文本折叠源码空白；行内代码保留它的空格和缩进。
+    if (state.code === 0) {
+      text = text.replace(/[ \t\r\n\f]+/g, ' ');
+      const prevNode: RichInlineNode | undefined = out.length > 0 ? out[out.length - 1] : undefined;
+      if (!prevNode || prevNode.type === RichInlineType.LINE_BREAK) {
+        text = text.replace(/^ /, '');
+      }
     }
     if (text.length === 0) {
       return;
@@ -163,7 +162,8 @@ export function parseInlines(html: string): RichInlineNode[] {
         if (mathClose > tagEnd) {
           const latex: string = htmlToPlainText(html.substring(tagEnd + 1, mathClose));
           if (latex.length > 0) {
-            out.push({ type: RichInlineType.MATH, text: latex });
+            out.push({ type: RichInlineType.MATH, text: latex,
+              spoiler: state.currentSpoiler() || hasClassContaining(tag, 'spoiler') || hasClassContaining(tag, 'spoiled') });
           }
           const mathCloseEnd: number = findTagEnd(html, mathClose);
           index = mathCloseEnd >= 0 ? mathCloseEnd + 1 : mathClose;
@@ -174,7 +174,7 @@ export function parseInlines(html: string): RichInlineNode[] {
       if (closing) {
         state.spanSpoilerStack.pop();
       } else if (!selfClosing) {
-        state.spanSpoilerStack.push(hasClassContaining(tag, 'spoiler'));
+        state.spanSpoilerStack.push(hasClassContaining(tag, 'spoiler') || hasClassContaining(tag, 'spoiled'));
       }
     } else if (tagName === 'a') {
       flush();
@@ -207,13 +207,13 @@ export function parseInlines(html: string): RichInlineNode[] {
         }
         out.push(imageToken);
       } else if (alt.length > 0) {
-        appendText(alt);
+        appendText(alt, true);
       }
     } else if (!selfClosing && !closing && shouldReadChildrenAsPlainText(tagName)) {
       const closeStart: number = findClosingTag(html, tagEnd + 1, tagName);
       if (closeStart > tagEnd) {
         const inner: string = html.substring(tagEnd + 1, closeStart);
-        appendText(htmlToPlainText(inner));
+        appendText(htmlToPlainText(inner), true);
         const closeEnd: number = findTagEnd(html, closeStart);
         index = closeEnd >= 0 ? closeEnd + 1 : closeStart;
         continue;
@@ -228,22 +228,8 @@ export function parseInlines(html: string): RichInlineNode[] {
 }
 
 function compactInlines(inlines: RichInlineNode[]): RichInlineNode[] {
-  const compacted: RichInlineNode[] = [];
-  for (let index: number = 0; index < inlines.length; index++) {
-    const token: RichInlineNode = inlines[index];
-    if (token.type !== RichInlineType.LINE_BREAK) {
-      compacted.push(token);
-      continue;
-    }
-
-    const last: RichInlineNode | undefined = compacted.length > 0 ? compacted[compacted.length - 1] : undefined;
-    if (last && last.type === RichInlineType.LINE_BREAK) {
-      continue;
-    }
-    compacted.push(token);
-  }
   const filtered: RichInlineNode[] =
-    compacted.filter((token: RichInlineNode) => token.type !== RichInlineType.TEXT || token.text.length > 0);
+    inlines.filter((token: RichInlineNode) => token.type !== RichInlineType.TEXT || token.text.length > 0);
   return trimInlineEdges(filtered);
 }
 

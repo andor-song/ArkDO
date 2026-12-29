@@ -151,7 +151,7 @@ export class TopicReadController {
           challengeState: ChallengeState.NONE,
           error: {
             code: NetworkErrorCode.NETWORK_FAILURE,
-            message: '已切换论坛,丢弃上一个论坛的阅读上报。',
+            message: '阅读会话已更新，已忽略过期的阅读记录。',
             requiresChallenge: false,
             // 这次上报是被我们自己丢掉的(换了论坛,旧批次不再有意义),既不是网络坏也不是服务端错。
             // 不标这一档,界面会把它当断网,让用户去检查网络 —— 而重试也永远不会成功。

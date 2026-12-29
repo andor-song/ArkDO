@@ -4,10 +4,10 @@ import test from 'node:test';
 import { readEts, method, lower, uiFixture } from './helpers/arkui-vm.mjs';
 import { messagePageFixture } from './helpers/message-page-vm.mjs';
 
-test('bottom navigation renders 话题/板块/消息/我的 with stable destinations and a message icon', () => {
+test('bottom navigation renders 话题/版块/消息/我的 with stable destinations and a message icon', () => {
   const f = messagePageFixture('BottomTabBar'), selected = [];
   f.page.onSelect = id => selected.push(id); f.mount();
-  assert.deepEqual(f.labels(), ['话题', '板块', '消息', '我的']);
+  assert.deepEqual(f.labels(), ['话题', '版块', '消息', '我的']);
   const items = f.nodes.filter(n => n.name === 'Column' && n.props.onClick);
   for (const item of items) item.props.onClick();
   assert.deepEqual(selected, [1, 2, 3]);
@@ -21,6 +21,18 @@ test('desktop quick action says 消息 while its installed action ID remains com
   const shortcut = config.shortcuts.find(x => x.shortcutId === 'notifications');
   assert.equal(shortcut.label, '$string:shortcut_notifications');
   assert.equal(shortcut.wants[0].parameters.arkdo_action, 'notifications');
+});
+
+test('reselecting 话题 requests scroll only on the active home tab; other selections do not lose the feed position', () => {
+  const f = messagePageFixture('BottomTabBar'), changes = [];
+  f.page.onSelect = id => changes.push(id);
+  f.page.onHomeReselect = () => changes.push('top');
+  f.mount();
+  const tap = label => f.find('Text', label).parent.props.onClick();
+  tap('话题');
+  f.page.current = 3; f.render();
+  tap('话题');
+  assert.deepEqual(changes, ['top', 0]);
 });
 
 function center(props = {}) {
@@ -53,6 +65,30 @@ test('guests, checking sessions and unready host never mount private data reader
       f.find('Button', '立即登录').props.onClick(); assert.equal(f.loginRequests(), 1);
     }
   }
+});
+
+test('guest login uses the same reachable action in both tabs and waits for profile session checks', () => {
+  const f = center({ isLoggedIn: false, username: '' });
+  f.mount();
+  const message = f.find('Button', '立即登录');
+  assert.ok(message.props.height >= 42);
+  let logins = 0;
+  const profile = f.run(`new (class { ${lower(method(readEts('views/pages/ProfilePage'), 'AnonymousContent'))} })()`);
+  Object.assign(profile, { getAnonymousTitle: () => '登录 LINUX DO', getAnonymousSubtitle: () => '游客',
+    isCheckingSession: true, hasCheckedSession: false, onLoginClick: () => logins++ });
+  f.nodes.length = 0;
+  profile.AnonymousContent();
+  assert.equal(f.find('Button', '立即登录'), undefined);
+  assert.ok(f.find('LoadingProgress'));
+  profile.hasCheckedSession = true;
+  f.nodes.length = 0;
+  profile.AnonymousContent();
+  const button = f.find('Button', '立即登录');
+  assert.equal(button.props.height, message.props.height);
+  assert.deepEqual({ ...button.props.padding }, { ...message.props.padding });
+  assert.ok(f.labels().includes('跨设备同步阅读进度'));
+  button.props.onClick();
+  assert.equal(logins, 1);
 });
 
 test('an unconfirmed session failure hides all account readers and offers an explicit session retry', () => {
@@ -92,12 +128,6 @@ test('private compose, following feed and all native destinations stay connected
     ['topic', 43, undefined, '私信'], ['chat', 9, '群聊'], ['compose'], ['user', 'carol'], ['feed'], ['back']]);
 });
 
-test('legacy private-message entry opens the private section of the same center', () => {
-  const f = center(); f.page.initialSection = f.sections.PRIVATE; f.mount();
-  assert.equal(f.find('MessageInboxPage').args[0].inboxKind, 'private');
-  assert.equal(f.find('ChoiceChip', '私信').args[0].selected, true);
-});
-
 test('center owns one top spacer and one bottom reserve, excluding the tab bar on wide screens', () => {
   const f = center(); f.page.sysBottomInset = 24; f.mount();
   assert.deepEqual(f.nodes.filter(n => n.name === 'Blank').map(n => n.props.height), [64, 76]);
@@ -122,10 +152,10 @@ function rootFixture() {
   f.load('navigation/AppRoutes'); f.load('common/constants/StorageKeys');
   f.context.MessageCenterSection = { REMINDERS: 0, PRIVATE: 1, CHAT: 2, FOLLOWING: 3 };
   f.context.BottomTabId = { HOME: 0, CATEGORIES: 1, NOTIFICATIONS: 2, PROFILE: 3 };
-  for (const name of ['MessageCenterPage', 'NotificationPage', 'MessageInboxPage']) f.context[name] = f.component(name);
+  for (const name of ['CategoriesPage', 'MessageCenterPage', 'NotificationPage', 'MessageInboxPage', 'ProfilePage']) f.context[name] = f.component(name);
   const source = readEts('views/pages/RootTabPage');
   const Root = f.run(`class Root {${lower(method(source, 'NavDestinationBuilder'))}\n${[
-    'syncBottomTabForTop', 'onMessageCenterHostChanged', 'readMessageCenterHostState'
+    'handleBottomTabSelect', 'syncBottomTabForTop', 'onMessageCenterHostChanged', 'readMessageCenterHostState'
   ].map(name => method(source, name)).join('\n')}}; Root`);
   const calls = [];
   const page = Object.assign(new Root(), { currentUser: { id: 1, username: 'alice' }, hasCheckedSession: true, isCheckingSession: false,
@@ -142,20 +172,24 @@ function rootFixture() {
   return { ...f, page, calls, state, listeners, disk };
 }
 
-test('Root uses current account for both center routes and keeps the message bottom tab selected', () => {
-  const f = rootFixture();
-  for (const route of ['NOTIFICATIONS', 'MESSAGES']) {
-    f.nodes.length = 0;
-    const name = f.run(`AppRouteName.${route}`);
-    f.page.NavDestinationBuilder(name, route === 'MESSAGES' ? { username: 'stale-user' } : { source: 'bottomTab' });
-    const node = f.nodes.find(n => n.name === 'MessageCenterPage');
-    assert.ok(node, `${route} mounts unified center`);
-    assert.equal(node.args[0].username, 'alice'); assert.equal(node.args[0].isLoggedIn, true);
-    assert.equal(node.args[0].initialSection, route === 'MESSAGES' ? f.context.MessageCenterSection.PRIVATE : f.context.MessageCenterSection.REMINDERS);
-    f.page.syncBottomTabForTop({ pathInfo: { name } });
-    assert.equal(f.page.showBottomTab, true); assert.equal(f.page.bottomTabIndex, 2);
-    node.args[0].onComposePrivateMessage(); assert.equal(f.calls.at(-1)[1].name, f.run('AppRouteName.PM_COMPOSE'));
-  }
+test('the message bottom tab opens the current account and reaches the private inbox and compose action', () => {
+  const root = rootFixture();
+  root.page.handleBottomTabSelect(root.context.BottomTabId.NOTIFICATIONS);
+  const [, route] = root.calls.at(-1);
+  assert.equal(route.name, root.run('AppRouteName.NOTIFICATIONS'));
+  root.page.NavDestinationBuilder(route.name, route.param);
+  root.page.syncBottomTabForTop({ pathInfo: route });
+  assert.equal(root.page.showBottomTab, true);
+  assert.equal(root.page.bottomTabIndex, root.context.BottomTabId.NOTIFICATIONS);
+  const props = root.nodes.find(n => n.name === 'MessageCenterPage').args[0];
+  const f = center(props); f.mount();
+  assert.equal(f.find('ChoiceChip', '提醒').args[0].selected, true);
+  f.find('ChoiceChip', '私信').args[0].onTap(); f.render();
+  const inbox = f.find('MessageInboxPage').args[0];
+  assert.equal(inbox.username, 'alice');
+  assert.equal(inbox.inboxKind, 'private');
+  f.find('HdsNavigation').props.titleBar.content.menu.value.find(x => x.content.label === '新建私信').content.action();
+  assert.equal(root.calls.at(-1)[1].name, root.run('AppRouteName.PM_COMPOSE'));
 });
 
 test('live Root host state reaches an already-mounted destination for account switches, checking, ready recovery and logout', () => {
@@ -180,8 +214,9 @@ test('live Root host state reaches an already-mounted destination for account sw
 });
 
 test('returning from a native conversation refreshes the active center panel without losing its selected section', () => {
-  const root = rootFixture(); root.page.NavDestinationBuilder(root.run('AppRouteName.MESSAGES'), { username: 'alice' });
+  const root = rootFixture(); root.page.NavDestinationBuilder(root.run('AppRouteName.NOTIFICATIONS'), { source: 'bottomTab' });
   const props = root.nodes.find(n => n.name === 'MessageCenterPage').args[0], f = center(props); f.mount();
+  f.find('ChoiceChip', '私信').args[0].onTap(); f.render();
   const previousKey = f.keys.at(-1);
   const previousRefresh = f.find('MessageInboxPage').args[0].refreshVersion;
   root.listeners.push((_key, value) => { f.storage('MESSAGE_CENTER_HOST_TICK', value); f.render(); });

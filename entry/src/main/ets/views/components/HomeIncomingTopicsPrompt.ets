@@ -1,3 +1,4 @@
+import { DEFAULT_ACCENT, THEME_ACCENT_KEY, ThemeAccent } from '../../common/theme/ThemeAccent';
 import { BRAND_BLUE } from '../../common/theme/Palette';
 
 // kind 取值：'stable'(静态) / 'roll'(滚动换字) / 'enter'(增位新前导列) / 'exit'(减位要离开的前导列)。
@@ -107,6 +108,7 @@ const NUMBER_ANIMATION_MS: number = 260;
 
 @Component
 export struct HomeIncomingTopicsPrompt {
+  @StorageProp(THEME_ACCENT_KEY) private accent: ThemeAccent = DEFAULT_ACCENT;
   @Prop @Watch('onCountChanged') count: number = 0;
   @Prop loading: boolean = false;
   onPromptClick: () => void = () => {};
@@ -188,7 +190,7 @@ export struct HomeIncomingTopicsPrompt {
     .height(PROMPT_HEIGHT)
     .width('100%')
     .justifyContent(FlexAlign.Center)
-    .backgroundColor($r('app.color.info_soft_bg'))
+    .backgroundColor(this.accent.surface)
     .border({
       width: { bottom: 1 },
       color: $r('app.color.border')

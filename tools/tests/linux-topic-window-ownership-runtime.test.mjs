@@ -34,7 +34,7 @@ function fixture(numbers = [1, 2]) {
   f.load('services/topic/PostDataSource');
   const source = readEts('views/pages/TopicDetailPage');
   const names = ['loadTopicDetail', 'loadMorePosts', 'rewindowToPost', 'prefetchEarlierPosts',
-    'invalidateEarlierPrefetch', 'tryFlushEarlierPosts', 'aboutToDisappear', 'toggleAcceptedAnswer'];
+    'invalidateEarlierPrefetch', 'tryFlushEarlierPosts', 'aboutToDisappear', 'resetCreatedPostFetch', 'toggleAcceptedAnswer'];
   const Page = f.run(`class Page {
     ${names.map(name => method(source, name)).join('\n')}
   }; Page`);
@@ -48,7 +48,7 @@ function fixture(numbers = [1, 2]) {
     initialListIndex: 0, initialListStartOffset: 0, listEpochEven: true,
     lastVisitedSnapshot: 0, lastVisitedAnchorPostId: 0, currentStartListIndex: 1,
     realtimePostsEnabled: true, pendingPosts: [], sysTopInset: 0,
-    replyDraftTimer: -1, editDraftTimer: -1, createdFetchTimer: -1, flashClearTimerId: -1,
+    replyDraftTimer: -1, editDraftTimer: -1, createdFetchTimer: -1, createdFetchGeneration: 0, flashClearTimerId: -1,
     showComposer: false, showFullComposer: false,
     bridge: { unsubscribeTopicChannel() {} },
     readController: { detach() { effects.push('detach'); } },

@@ -31,9 +31,10 @@ import { TopicListStylePrefs } from '../common/theme/TopicListStylePrefs';
 import { ReadingFontSizePrefs } from '../common/theme/ReadingFontSizePrefs';
 import { AnimatedAvatarPrefs } from '../services/avatar/AnimatedAvatarPrefs';
 import { RedEnvelopeAttemptStore } from '../services/credit/RedEnvelopeAttemptStore';
+import { DraftRecoveryStore } from '../services/draft/DraftRecoveryStore';
 import { VideoTranscoder } from '../services/upload/VideoTranscoder';
 import { parseQuickAction, stampQuickAction } from '../services/quickaction/QuickAction';
-import { QUICK_ACTION_KEY } from '../common/constants/StorageKeys';
+import { HOME_PINS_COLLAPSED_KEY, QUICK_ACTION_KEY } from '../common/constants/StorageKeys';
 
 const DOMAIN = 0x0000;
 
@@ -60,6 +61,8 @@ export default class EntryAbility extends UIAbility {
     // 登录态镜像绑定磁盘,须早于任何页面读取 AppStorage:冷启动即恢复上次登录态,
     // 避免已登录用户在首个会话检查回来前被误判为游客(阅读追踪不启动、写操作被拦)。
     LoginGate.initPersist();
+    DraftRecoveryStore.init(this.context);
+    PersistentStorage.persistProp<boolean>(HOME_PINS_COLLAPSED_KEY, false);
     ThemeManager.init(this.context);
     // 响应式断点监听:决定平板横屏双栏 / 竖屏单栏,须早于首页渲染写入初始值。手机恒为非宽屏。
     BreakpointManager.init();
@@ -136,12 +139,12 @@ export default class EntryAbility extends UIAbility {
     try {
       ImmersiveWindow.init(windowStage.getMainWindowSync());
     } catch (err) {
-      hilog.error(DOMAIN, 'testTag', 'immersive init failed: %{public}s', JSON.stringify(err));
+      hilog.error(DOMAIN, 'testTag', 'immersive init failed');
     }
 
     windowStage.loadContent('pages/Index', (err) => {
       if (err.code) {
-        hilog.error(DOMAIN, 'testTag', 'Failed to load the content. Cause: %{public}s', JSON.stringify(err));
+        hilog.error(DOMAIN, 'testTag', 'Failed to load the content');
         return;
       }
       hilog.info(DOMAIN, 'testTag', 'Succeeded in loading the content.');
@@ -177,18 +180,17 @@ export default class EntryAbility extends UIAbility {
     WebSessionManager.saveCookies('onBackground');
   }
 
-  // 全局未捕获异常:崩溃堆栈写入日志并立即刷盘,导出日志里保留闪退现场。
+  // 异常只记录发生时间和类别，避免把原始堆栈里的用户数据带入导出文件。
   private registerCrashHandler(): void {
     try {
       this.crashObserverId = errorManager.on('error', {
-        onUnhandledException: (errMsg: string): void => {
-          Log.e(`[ArkDO][Crash] unhandledException: ${errMsg}`);
+        onUnhandledException: (): void => {
+          Log.e('[ArkDO][Crash] unhandledException');
           FileLogger.flush();
         }
       });
     } catch (err) {
-      const error: BusinessError = err as BusinessError;
-      hilog.error(DOMAIN, 'testTag', 'register crash handler failed: %{public}s', JSON.stringify(error));
+      hilog.error(DOMAIN, 'testTag', 'register crash handler failed');
     }
   }
 
@@ -199,8 +201,7 @@ export default class EntryAbility extends UIAbility {
     try {
       errorManager.off('error', this.crashObserverId);
     } catch (err) {
-      const error: BusinessError = err as BusinessError;
-      hilog.error(DOMAIN, 'testTag', 'unregister crash handler failed: %{public}s', JSON.stringify(error));
+      hilog.error(DOMAIN, 'testTag', 'unregister crash handler failed');
     }
     this.crashObserverId = -1;
   }
@@ -211,8 +212,7 @@ export default class EntryAbility extends UIAbility {
       const iconCount: number = loadFaIconsFromRawContent(rawContent);
       hilog.info(DOMAIN, 'testTag', 'Loaded Linux.do FontAwesome symbols: %{public}d', iconCount);
     } catch (err) {
-      hilog.error(DOMAIN, 'testTag', 'Failed to load Linux.do FontAwesome symbols. Cause: %{public}s',
-        JSON.stringify(err));
+      hilog.error(DOMAIN, 'testTag', 'Failed to load Linux.do FontAwesome symbols');
     }
 
     try {
@@ -220,8 +220,7 @@ export default class EntryAbility extends UIAbility {
       const tagIconCount: number = loadTagIconsFromRawContent(rawContent);
       hilog.info(DOMAIN, 'testTag', 'Loaded Linux.do tag icons: %{public}d', tagIconCount);
     } catch (err) {
-      hilog.error(DOMAIN, 'testTag', 'Failed to load Linux.do tag icons. Cause: %{public}s',
-        JSON.stringify(err));
+      hilog.error(DOMAIN, 'testTag', 'Failed to load Linux.do tag icons');
     }
 
     // 表情表不在这里加载:它已改为按当前论坛从 /emojis.json 动态获取(EmojiCatalogService),
@@ -251,7 +250,7 @@ export default class EntryAbility extends UIAbility {
       });
     } catch (err) {
       const error: BusinessError = err as BusinessError;
-      Log.i(`[ArkDO][EntryAbility] push tokenUpdate subscribe failed code=${error.code} message=${error.message ?? ''}`);
+      Log.i(`[ArkDO][EntryAbility] push tokenUpdate subscribe failed code=${error.code}`);
     }
   }
 
@@ -264,7 +263,7 @@ export default class EntryAbility extends UIAbility {
     try {
       const route: PushNotificationRoute | undefined = parseArkDoUriToRoute(uri);
       if (!route) {
-        Log.i(`[ArkDO][EntryAbility] deeplink ${source} no route uri=${uri}`);
+        Log.i(`[ArkDO][EntryAbility] deeplink ${source} no route`);
         return true;
       }
       Log.i(`[ArkDO][EntryAbility] deeplink ${source} route path=${describePushNotificationRoute(route)}`);

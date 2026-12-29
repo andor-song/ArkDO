@@ -1,38 +1,29 @@
 import { fileIo as fs } from '@kit.CoreFileKit';
 import { common } from '@kit.AbilityKit';
-import { preferences } from '@kit.ArkData';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 
-// 本机日志落盘:钩住 console.info/warn/error,把与 hdc 抓取格式一致的日志行缓冲后异步批量写入
-// 应用沙箱,支持大小轮转与合并导出。用于用户脱机跑一天后从设置里导出日志给开发者分析(CF 挑战等)。
+// 旧日志可能包含响应正文，新摘要使用独立文件名。只允许当前进程主动开启记录。
 const HILOG_DOMAIN: number = 0x0000;
 const LOG_DIR_NAME: string = 'app_logs';
-const CURRENT_FILE_NAME: string = 'arkdo.log';
-const EXPORT_FILE_NAME: string = 'arkdo-log-export.txt';
+const CURRENT_FILE_NAME: string = 'summary.log';
+const EXPORT_FILE_NAME: string = 'summary-export.txt';
 // 单文件封顶 1MB,归档保留 9 个(current + 9 = 10 份),总占用 ≤10MB。
 const MAX_FILE_BYTES: number = 1 * 1024 * 1024;
-// 归档份数:1MB × (1 + 9) ≈ 10MB。原先只留 2 份(约 3MB),开着 verbose 时几小时就滚掉——
-// 「昨天出现、今天想查」的场景直接没证据(2026-10-15 排查「Wi-Fi 下刷不出来」就踩了这个)。
 const MAX_ARCHIVE_FILES: number = 9;
 // 攒够 64KB 或每 5 秒刷盘一次:批量写避免高峰期(列表刷新)频繁同步 IO 卡主线程。
 const FLUSH_INTERVAL_MS: number = 5000;
 const FLUSH_SIZE_THRESHOLD: number = 64 * 1024;
 const COPY_BUFFER_BYTES: number = 256 * 1024;
-const PREF_STORE_NAME: string = 'app_settings';
-const PREF_KEY_ENABLED: string = 'fileLogEnabled';
-const PREF_KEY_VERBOSE: string = 'fileLogVerbose';
-
 export class FileLogger {
   private static logDir: string = '';
   private static initialized: boolean = false;
-  private static enabled: boolean = true;
-  private static verbose: boolean = false;
+  private static enabled: boolean = false;
   private static buffer: string[] = [];
   private static bufferBytes: number = 0;
   private static currentFileBytes: number = 0;
   private static flushTimer: number = -1;
 
-  // 应用启动时调用(EntryAbility.onCreate):建目录、读当前文件大小与偏好开关。
+  // 仅初始化目录和文件大小；不读取旧版日志开关。
   static init(context: common.Context): void {
     if (FileLogger.initialized) {
       return;
@@ -46,11 +37,9 @@ export class FileLogger {
       if (fs.accessSync(currentPath)) {
         FileLogger.currentFileBytes = fs.statSync(currentPath).size;
       }
-      FileLogger.loadPreferences(context);
       FileLogger.initialized = true;
-      hilog.info(HILOG_DOMAIN, 'FileLogger', 'init ok dir=%{public}s bytes=%{public}d', FileLogger.logDir, FileLogger.currentFileBytes);
     } catch (error) {
-      hilog.error(HILOG_DOMAIN, 'FileLogger', 'init failed: %{public}s', JSON.stringify(error));
+      hilog.error(HILOG_DOMAIN, 'FileLogger', 'init failed');
     }
   }
 
@@ -85,20 +74,22 @@ export class FileLogger {
       }
       const file: fs.File = fs.openSync(FileLogger.currentFilePath(),
         fs.OpenMode.CREATE | fs.OpenMode.READ_WRITE | fs.OpenMode.APPEND);
-      const written: number = fs.writeSync(file.fd, chunk);
-      fs.closeSync(file);
-      FileLogger.currentFileBytes += written;
+      try {
+        FileLogger.currentFileBytes += fs.writeSync(file.fd, chunk);
+      } finally {
+        fs.closeSync(file);
+      }
     } catch (error) {
-      hilog.error(HILOG_DOMAIN, 'FileLogger', 'flush failed: %{public}s', JSON.stringify(error));
+      hilog.error(HILOG_DOMAIN, 'FileLogger', 'flush failed');
     }
   }
 
-  // 合并当前 + 归档为单个导出文件(旧→新按时间顺序),返回沙箱路径;失败返回空串。
   /**
    * 取最近 maxLines 行日志(含尚未落盘的缓冲)。供「网络快照」这类一键诊断把现场一起带走。
    * 当前文件 ≤1MB,整读再做切片足够快,不为它单开环形读取。
    */
   static tailLines(maxLines: number): string[] {
+    if (!FileLogger.initialized || maxLines <= 0) return [];
     const lines: string[] = [];
     try {
       const path: string = FileLogger.currentFilePath();
@@ -122,7 +113,7 @@ export class FileLogger {
 
   static exportToFile(): string {
     FileLogger.flush();
-    if (!FileLogger.initialized) {
+    if (!FileLogger.initialized || FileLogger.getTotalSizeBytes() === 0) {
       return '';
     }
     const exportPath: string = `${FileLogger.logDir}/${EXPORT_FILE_NAME}`;
@@ -139,31 +130,28 @@ export class FileLogger {
       }
       return exportPath;
     } catch (error) {
-      hilog.error(HILOG_DOMAIN, 'FileLogger', 'export failed: %{public}s', JSON.stringify(error));
+      hilog.error(HILOG_DOMAIN, 'FileLogger', 'export failed');
       return '';
     }
   }
 
-  static clear(): void {
+  static clear(): boolean {
     FileLogger.buffer = [];
     FileLogger.bufferBytes = 0;
     FileLogger.clearFlushTimer();
-    if (!FileLogger.initialized) {
-      return;
+    if (!FileLogger.initialized) return false;
+    const dir: string = FileLogger.logDir;
+    let removed: boolean = FileLogger.unlinkIfExists(FileLogger.currentFilePath());
+    if (removed) FileLogger.currentFileBytes = 0;
+    // 清空时也处理旧版文件，但不读取旧版内容。
+    const paths: string[] = [`${dir}/${EXPORT_FILE_NAME}`, `${dir}/arkdo.log`, `${dir}/arkdo-log-export.txt`];
+    for (let index: number = 1; index <= MAX_ARCHIVE_FILES; index++) {
+      paths.push(FileLogger.archivePath(index), `${dir}/arkdo.${index}.log`);
     }
-    try {
-      // 单份删不掉只跳过它,不影响其余;当前日志确实删掉了才把计数归零。
-      const currentRemoved: boolean = FileLogger.unlinkIfExists(FileLogger.currentFilePath());
-      for (let index: number = 1; index <= MAX_ARCHIVE_FILES; index++) {
-        FileLogger.unlinkIfExists(FileLogger.archivePath(index));
-      }
-      FileLogger.unlinkIfExists(`${FileLogger.logDir}/${EXPORT_FILE_NAME}`);
-      if (currentRemoved) {
-        FileLogger.currentFileBytes = 0;
-      }
-    } catch (error) {
-      hilog.error(HILOG_DOMAIN, 'FileLogger', 'clear failed: %{public}s', JSON.stringify(error));
+    for (const path of paths) {
+      if (!FileLogger.unlinkIfExists(path)) removed = false;
     }
+    return removed;
   }
 
   static getTotalSizeBytes(): number {
@@ -183,7 +171,7 @@ export class FileLogger {
         }
       }
     } catch (error) {
-      hilog.error(HILOG_DOMAIN, 'FileLogger', 'size failed: %{public}s', JSON.stringify(error));
+      hilog.error(HILOG_DOMAIN, 'FileLogger', 'size failed');
     }
     return total;
   }
@@ -192,43 +180,11 @@ export class FileLogger {
     return FileLogger.enabled;
   }
 
-  static isVerbose(): boolean {
-    return FileLogger.verbose;
+  static setEnabled(value: boolean): void {
+    FileLogger.enabled = value && FileLogger.initialized;
+    if (!FileLogger.enabled) FileLogger.flush();
   }
 
-  static setEnabled(context: common.Context, value: boolean): void {
-    FileLogger.enabled = value;
-    FileLogger.persist(context, PREF_KEY_ENABLED, value);
-  }
-
-  static setVerbose(context: common.Context, value: boolean): void {
-    FileLogger.verbose = value;
-    FileLogger.persist(context, PREF_KEY_VERBOSE, value);
-  }
-
-  // 刻意不走 AppSettingsStore:它经 Log 门面写日志,而 Log 又要回头调 FileLogger.append,
-  // 在 init 尚未完成时形成循环依赖。这里是全 app 唯一还直接开 preferences 的地方。
-  private static loadPreferences(context: common.Context): void {
-    try {
-      const store: preferences.Preferences = preferences.getPreferencesSync(context, { name: PREF_STORE_NAME });
-      FileLogger.enabled = store.getSync(PREF_KEY_ENABLED, true) as boolean;
-      FileLogger.verbose = store.getSync(PREF_KEY_VERBOSE, false) as boolean;
-    } catch (error) {
-      hilog.error(HILOG_DOMAIN, 'FileLogger', 'load prefs failed: %{public}s', JSON.stringify(error));
-    }
-  }
-
-  private static persist(context: common.Context, key: string, value: boolean): void {
-    try {
-      const store: preferences.Preferences = preferences.getPreferencesSync(context, { name: PREF_STORE_NAME });
-      store.putSync(key, value);
-      store.flush();
-    } catch (error) {
-      hilog.error(HILOG_DOMAIN, 'FileLogger', 'persist failed: %{public}s', JSON.stringify(error));
-    }
-  }
-
-  // current → arkdo.1.log → arkdo.2.log;超出的最老一份被丢弃。
   private static rotate(): void {
     try {
       FileLogger.unlinkIfExists(FileLogger.archivePath(MAX_ARCHIVE_FILES));
@@ -243,7 +199,7 @@ export class FileLogger {
         fs.renameSync(current, FileLogger.archivePath(1));
       }
     } catch (error) {
-      hilog.error(HILOG_DOMAIN, 'FileLogger', 'rotate failed: %{public}s', JSON.stringify(error));
+      hilog.error(HILOG_DOMAIN, 'FileLogger', 'rotate failed');
     }
   }
 
@@ -270,8 +226,7 @@ export class FileLogger {
         offset += readLen;
       }
     } catch (error) {
-      hilog.error(HILOG_DOMAIN, 'FileLogger', 'append %{public}s failed: %{public}s',
-        sourcePath, JSON.stringify(error));
+      hilog.error(HILOG_DOMAIN, 'FileLogger', 'append');
     } finally {
       // close 单独兜一层:finally 里抛出的异常不会被上面那个 catch 接住,会顶替掉正常返回往外冒。
       // 关不掉也没什么可做的——内容已经拼完,句柄最终由进程退出回收,记一条日志即可。
@@ -279,8 +234,7 @@ export class FileLogger {
         try {
           fs.closeSync(src);
         } catch (error) {
-          hilog.error(HILOG_DOMAIN, 'FileLogger', 'close %{public}s failed: %{public}s',
-            sourcePath, JSON.stringify(error));
+          hilog.error(HILOG_DOMAIN, 'FileLogger', 'close');
         }
       }
     }
@@ -297,8 +251,7 @@ export class FileLogger {
       }
       return true;
     } catch (error) {
-      hilog.error(HILOG_DOMAIN, 'FileLogger', 'unlink %{public}s failed: %{public}s',
-        path, JSON.stringify(error));
+      hilog.error(HILOG_DOMAIN, 'FileLogger', 'unlink');
       return false;
     }
   }
@@ -308,7 +261,7 @@ export class FileLogger {
   }
 
   private static archivePath(index: number): string {
-    return `${FileLogger.logDir}/arkdo.${index}.log`;
+    return `${FileLogger.logDir}/summary.${index}.log`;
   }
 
   private static ensureFlushTimer(): void {

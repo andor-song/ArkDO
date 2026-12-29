@@ -187,7 +187,7 @@ export struct PostRichContent {
     this.renderablePolls = this.polls;
     heroTokenSeq++;
     this.heroToken = heroTokenSeq.toString(36);
-    this.prepareMath();
+    this.prepareMath(this.getRenderableBlocks());
     this.prepareBlockedImages();
   }
 
@@ -200,15 +200,16 @@ export struct PostRichContent {
   }
 
   // 扫描全部块收集数学公式;有则 retain 引擎并逐条请求出图。无公式则完全不碰引擎(零成本)。
-  private prepareMath(): void {
+  private prepareMath(blocks: RichBlock[]): void {
     const nodes: MathNode[] = [];
-    this.collectMath(this.getRenderableBlocks(), nodes);
+    this.collectMath(blocks, nodes);
     if (nodes.length === 0) {
       return;
     }
-    const service: MathRenderService = MathRenderService.getInstance();
-    service.retain();
-    this.mathRetained = true;
+    if (!this.mathRetained) {
+      MathRenderService.getInstance().retain();
+      this.mathRetained = true;
+    }
     for (let i: number = 0; i < nodes.length; i++) {
       this.requestMath(nodes[i].latex, nodes[i].display);
     }
@@ -222,12 +223,16 @@ export struct PostRichContent {
     this.mathRequested.add(key);
     MathRenderService.getInstance().render(latex, display)
       .then((img: MathImage) => {
+        if (!this.isActive) {
+          return;
+        }
         const next: Map<string, MathImage> = new Map(this.mathImages);
         next.set(key, img);
         this.mathImages = next;
       })
       .catch(() => {
         // 失败保持占位(裸 LaTeX),不阻断其余公式。
+        this.mathRequested.delete(key);
       });
   }
 
@@ -273,6 +278,9 @@ export struct PostRichContent {
       }
       this.collectInlineMath(block.inlines, out);
       this.collectInlineMath(block.titleInlines, out);
+      if (block.type === RichBlockType.TOPIC_QUOTE) {
+        this.collectMath(this.quotePreviewBlocks(block), out);
+      }
       if (block.items) {
         for (let j: number = 0; j < block.items.length; j++) {
           this.collectInlineMath(block.items[j].inlines, out);
@@ -337,7 +345,7 @@ export struct PostRichContent {
     } else if (block.type === RichBlockType.LIST) {
       this.ListBlock(block, index > 0 ? 10 : 0, path)
     } else if (block.type === RichBlockType.DISCLOSURE) {
-      this.DisclosureBlock(block, index, index > 0 ? 12 : 0, path)
+      this.DisclosureBlock(block, index > 0 ? 12 : 0, path)
     } else if (block.type === RichBlockType.SPOILER) {
       this.SpoilerBlock(block, index > 0 ? 12 : 0, path)
     } else if (block.type === RichBlockType.DIVIDER) {
@@ -678,7 +686,7 @@ export struct PostRichContent {
       Column() {
         // key 带展开态(p 预览 / f 全文),避免 snippet 与全文段落 key 撞车导致 ForEach 不重建。
         ForEach(this.quoteBodyBlocks(block, path), (child: RichBlock, index: number) => {
-          this.BlockView(child, index, `${path}-tq${index}`)
+          this.BlockView(child, index, `${this.quoteBodyPrefix(path)}${index}`)
         }, (child: RichBlock, index: number) => `${this.isQuoteExpanded(path) ? 'f' : 'p'}-${this.blockKey(child, index)}`)
       }
       .width('100%')
@@ -759,6 +767,7 @@ export struct PostRichContent {
     // 全文到手(LOADED)即解析一次并缓存,后续重绘经 quoteBodyBlocks 直接复用,不再每帧 parse。
     if (status === QuoteFullStatus.LOADED && html.length > 0) {
       entry.blocks = CookedHtmlParser.parse(html);
+      this.prepareMath(entry.blocks);
     }
     next.push(entry);
     this.quoteFulls = next;
@@ -825,8 +834,15 @@ export struct PostRichContent {
         return blocks;
       }
     }
-    // 折叠/加载中走截断预览。这条分支原先每帧都重解析一次 aside 里的 blockquote
-    // (展开分支有 quoteFullBlocksCached 兜着,唯独预览分支漏了缓存),按 path 记忆化。
+    return this.quotePreviewBlocks(block);
+  }
+
+  // 预览与全文的同一位置可能是不同折叠区或剧透，不能共用展开状态。
+  private quoteBodyPrefix(path: string): string {
+    return `${path}-tq${this.isQuoteExpanded(path) ? 'f' : 'p'}`;
+  }
+
+  private quotePreviewBlocks(block: RichBlock): RichBlock[] {
     const key: string = block.text ? block.text : '';
     const cached: RichBlock[] | undefined = this.quotePreviewCache.get(key);
     if (cached !== undefined) {
@@ -846,7 +862,9 @@ export struct PostRichContent {
   // 与正文 InlineToken 区分——后者把普通文字硬编码成 #374151,会盖掉标题主色。
   @Builder
   private CalloutTitleToken(token: RichInlineNode, path: string, accent: string) {
-    if (token.type === RichInlineType.IMAGE && token.src && token.src.length > 0) {
+    if ((token.spoiler && !this.isSpoilerRevealed(path)) || token.type === RichInlineType.MATH) {
+      this.InlineToken(token, path, 0)
+    } else if (token.type === RichInlineType.IMAGE && token.src && token.src.length > 0) {
       ImageSpan(token.src)
         .width(18)
         .height(18)
@@ -1339,27 +1357,18 @@ export struct PostRichContent {
           Flex({ direction: FlexDirection.Row, alignItems: ItemAlign.Stretch }) {
             ForEach(row.cells, (cell: RichTableCell, c: number) => {
               Column() {
-                if (cell.header) {
-                  Text(this.tableCellText(cell))
-                    .fontSize(14)
-                    .lineHeight(20)
-                    .fontWeight(FontWeight.Bold)
-                    .fontColor($r('app.color.text_primary'))
-                    .textAlign(TextAlign.Start)
-                    .width('100%')
-                } else {
-                  Text() {
-                    ForEach(cell.inlines, (token: RichInlineNode, t: number) => {
-                      this.InlineToken(token, `${path}-r${r}c${c}`, 0)
-                    }, (token: RichInlineNode, t: number) => this.inlineKey(token, t))
-                  }
-                  .fontSize(14)
-                  .lineHeight(20)
-                  .fontColor($r('app.color.text_body'))
-                  .textAlign(TextAlign.Start)
-                  .width('100%')
-                  .copyOption(CopyOptions.LocalDevice)
+                Text() {
+                  ForEach(cell.inlines, (token: RichInlineNode, t: number) => {
+                    this.InlineToken(token, `${path}-r${r}c${c}`, 0)
+                  }, (token: RichInlineNode, t: number) => this.inlineKey(token, t))
                 }
+                .fontSize(14)
+                .lineHeight(20)
+                .fontWeight(cell.header ? FontWeight.Bold : FontWeight.Normal)
+                .fontColor($r('app.color.text_body'))
+                .textAlign(TextAlign.Start)
+                .width('100%')
+                .copyOption(CopyOptions.LocalDevice)
               }
               .width(TABLE_COL_WIDTH)
               .padding({ left: 10, right: 10, top: 8, bottom: 8 })
@@ -1407,16 +1416,6 @@ export struct PostRichContent {
     return maxCols * TABLE_COL_WIDTH;
   }
 
-  // 表头单元格用纯文本(拼接行内文字)以稳定加粗;换行折成空格。
-  private tableCellText(cell: RichTableCell): string {
-    let text: string = '';
-    for (let i: number = 0; i < cell.inlines.length; i++) {
-      const token: RichInlineNode = cell.inlines[i];
-      text += token.type === RichInlineType.LINE_BREAK ? ' ' : token.text;
-    }
-    return text;
-  }
-
   @Builder
   private UnsupportedBlock(block: RichBlock, marginTop: number) {
     Column() {
@@ -1448,7 +1447,7 @@ export struct PostRichContent {
   }
 
   @Builder
-  private DisclosureBlock(block: RichBlock, index: number, marginTop: number, path: string) {
+  private DisclosureBlock(block: RichBlock, marginTop: number, path: string) {
     Column() {
       Row() {
         Text('▼')
@@ -1456,7 +1455,7 @@ export struct PostRichContent {
           .fontColor($r('app.color.text_primary'))
           .width(28)
           .textAlign(TextAlign.Center)
-          .rotate({ angle: this.isDisclosureExpanded(index) ? 0 : -90 })
+          .rotate({ angle: this.isDisclosureExpanded(path) ? 0 : -90 })
 
         Text(this.getDisclosureTitle(block))
           .fontSize(16)
@@ -1468,10 +1467,10 @@ export struct PostRichContent {
       .height(40)
       .alignItems(VerticalAlign.Center)
       .onClick(() => {
-        this.toggleDisclosure(index);
+        this.toggleDisclosure(path);
       })
 
-      if (this.isDisclosureExpanded(index)) {
+      if (this.isDisclosureExpanded(path)) {
         Column() {
           ForEach(this.safeBlocks(block), (inner: RichBlock, childIndex: number) => {
             this.BlockView(inner, childIndex, `${path}-d${childIndex}`)
@@ -1763,26 +1762,14 @@ export struct PostRichContent {
     return '详情';
   }
 
-  private isDisclosureExpanded(index: number): boolean {
-    return this.expandedDisclosures.indexOf(index.toString()) >= 0;
+  private isDisclosureExpanded(path: string): boolean {
+    return this.expandedDisclosures.includes(path);
   }
 
-  private toggleDisclosure(index: number): void {
-    const key: string = index.toString();
-    const next: string[] = [];
-    let removed: boolean = false;
-    for (let itemIndex: number = 0; itemIndex < this.expandedDisclosures.length; itemIndex++) {
-      const item: string = this.expandedDisclosures[itemIndex];
-      if (item === key) {
-        removed = true;
-        continue;
-      }
-      next.push(item);
-    }
-    if (!removed) {
-      next.push(key);
-    }
-    this.expandedDisclosures = next;
+  private toggleDisclosure(path: string): void {
+    this.expandedDisclosures = this.isDisclosureExpanded(path)
+      ? this.expandedDisclosures.filter((item: string) => item !== path)
+      : this.expandedDisclosures.concat([path]);
   }
 
   private headingFontSize(level: number): number {
@@ -1929,15 +1916,12 @@ export struct PostRichContent {
       return;
     }
     const clickedUrl: string = this.primaryImageUrl(block);
-    let index: number = 0;
     for (let i: number = 0; i < images.length; i++) {
       if (images[i].url === clickedUrl) {
-        index = i;
-        break;
+        this.onOpenImages(images, i);
+        return;
       }
     }
-    // 交给上层页面在页面级渲染图片浏览器
-    this.onOpenImages(images, index);
   }
 
   // 收集当前 post 内所有块级图片（含嵌在引用/折叠块里的），按出现顺序，
@@ -1963,6 +1947,9 @@ export struct PostRichContent {
           result.push({ url: primary, fallbackUrl: optimized, heroId: this.heroIdOf(block) });
         }
       }
+      if (block.type === RichBlockType.TOPIC_QUOTE) {
+        this.collectImagesFrom(this.quoteBodyBlocks(block, path), result, this.quoteBodyPrefix(path));
+      }
       // 列表项内的块级图(item.blocks)也要进浏览器,否则点开只有它自己、无法左右翻页。
       if (block.type === RichBlockType.LIST && block.items) {
         for (let j: number = 0; j < block.items.length; j++) {
@@ -1981,6 +1968,8 @@ export struct PostRichContent {
           this.collectImagesFrom(block.blocks, result, `${path}-q`);
         } else if (block.type === RichBlockType.DISCLOSURE) {
           this.collectImagesFrom(block.blocks, result, `${path}-d`);
+        } else if (block.type === RichBlockType.CALLOUT) {
+          this.collectImagesFrom(block.blocks, result, `${path}-c`);
         } else {
           this.collectImagesFrom(block.blocks, result, `${path}-x`);
         }
@@ -1991,8 +1980,7 @@ export struct PostRichContent {
   /**
    * 图片浏览器 hero 转场用的源节点 id：实例号 + 图片 URL 的哈希。
    * 挂 .id() 与收集 ViewerImage 两处必须用同一个值,浏览器才能按 id 反查回源节点。
-   * 用 URL 而非块路径,是因为 BlockView 的渲染路径与 collectImagesFrom 的收集路径
-   * 在通用嵌套(-c/-tq vs -x)上并不一致,对不齐。
+   * 用 URL 而非块路径，让图集和渲染节点共享标识。
    */
   private heroIdOf(block: RichBlock): string {
     const url: string = this.primaryImageUrl(block);

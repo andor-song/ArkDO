@@ -21,6 +21,7 @@ export class RedEnvelopeAttemptStore {
     }
   }
 
+  /** @throws { Error } 存储或记录异常必须向上传播，领取控制器据此禁止提交。 */
   static read(owner: string, id: string): RedEnvelopeAttempt | undefined {
     const key: string = RedEnvelopeAttemptStore.key(owner, id);
     const store: preferences.Preferences = RedEnvelopeAttemptStore.requireStore();
@@ -76,6 +77,7 @@ export class RedEnvelopeAttemptStore {
     return RedEnvelopeAttemptStore.store;
   }
 
+  /** @throws { Error } 读取或持久化失败必须拒绝，调用方不得继续领取。 */
   private static async write(owner: string, id: string, value?: RedEnvelopeAttempt): Promise<void> {
     const key: string = RedEnvelopeAttemptStore.key(owner, id);
     const store: preferences.Preferences = RedEnvelopeAttemptStore.requireStore();

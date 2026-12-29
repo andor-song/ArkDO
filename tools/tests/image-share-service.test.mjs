@@ -9,7 +9,7 @@ import test from 'node:test';
 import vm from 'node:vm';
 
 const serviceRoot = new URL('../../entry/src/main/ets/services/', import.meta.url);
-const publicUrl = 'https://attach.52pojie.cn/forum/202611/21/sample.png';
+const publicUrl = 'https://linux.do/uploads/default/original/2X/s/sample.png';
 const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=', 'base64');
 const flush = () => new Promise(resolve => setImmediate(resolve));
 
@@ -34,7 +34,7 @@ function harness(t) {
   };
   const writeFile = (fd, body) => {
     if (state.writeError) throw state.writeError;
-    return writeSync(fd, Buffer.from(body));
+    return writeSync(fd, Buffer.from(body).subarray(0, state.writeLimit ?? body.byteLength));
   };
   const closeFile = file => { closeSync(file.fd); state.handles.delete(file.fd); };
   const context = vm.createContext({ ArrayBuffer, Uint8Array,
@@ -48,7 +48,7 @@ function harness(t) {
     fileUri: { getUriFromPath: path => pathToFileURL(path).href },
     http: { RequestMethod: { GET: 'GET' }, HttpDataType: { ARRAY_BUFFER: 'arraybuffer' }, ResponseCode: { OK: 200 },
       createHttp() {
-        const request = { destroyed: false, enableAutoCookie() {},
+        const request = { destroyed: false, enableAutoCookie(value) { this.autoCookie = value; },
           async request(url, options) {
             state.requests.push({ url, options, request });
             if (state.downloadError) throw state.downloadError;
@@ -87,7 +87,7 @@ function harness(t) {
     ['FileLogger', 'logging/FileLogger.ets'], ['Log', 'logging/Log.ets'],
     ['DownloadService', 'content/DownloadService.ets'], ['BlockedImageHosts', 'network/BlockedImageHosts.ets'],
     ['BridgeImageLoader', 'network/BridgeImageLoader.ets'], ['ContentImageCache', 'network/ContentImageCache.ets'],
-    ['PublicSiteImageCache', 'site/reader/PublicSiteImageCache.ets'], ['ImageShareService', 'content/ImageShareService.ets']
+    ['ImageShareService', 'content/ImageShareService.ets']
   ]) loadProduction(context, name, path);
   const device = { cacheDir: directory };
   t.after(() => {
@@ -135,8 +135,8 @@ test('image sharing waits for the system panel and passes the completed local PN
 });
 
 // Break caught: treating rejected show() as success, throwing its error to callers,
-// or making the cached image unavailable for a subsequent share attempt.
-test('system panel launch failures return false and allow a cached-image retry', async t => {
+// or making the image unavailable for a subsequent share attempt.
+test('system panel launch failures return false and allow a new download and retry', async t => {
   const h = harness(t);
   for (const code of [401, 1003702001, 1003702002]) {
     h.state.showError = { code, message: 'controlled ShareKit failure' };
@@ -144,7 +144,7 @@ test('system panel launch failures return false and allow a cached-image retry',
   }
   h.state.showError = undefined;
   assert.equal(await h.Service.share(h.device, publicUrl, '重试'), true);
-  assert.equal(h.state.requests.length, 1);
+  assert.equal(h.state.requests.length, 4);
   assert.equal(h.state.panels.length, 4);
   assert.equal(h.state.panels.at(-1).data.getRecords()[0].title, '重试');
 });
@@ -169,7 +169,7 @@ test('canceling an opened image share panel preserves the preview and permits sh
   component.shareCurrent();
   await flush();
   assert.equal(h.state.panels.length, 2);
-  assert.equal(h.state.requests.length, 1);
+  assert.equal(h.state.requests.length, 2);
   assert.equal(component.sharing, false);
 });
 
@@ -214,7 +214,7 @@ test('image storage failure closes the file and prevents sharing partial bytes',
   assert.equal(await h.Service.share(h.device, publicUrl, '原图'), false);
   assert.equal(h.state.panels.length, 0);
   assert.equal(h.state.handles.size, 0);
-  assert.deepEqual(readdirSync(join(h.directory, 'public_site_images')), []);
+  assert.deepEqual(readdirSync(join(h.directory, 'share_images')), []);
   h.state.writeError = undefined;
   assert.equal(await h.Service.share(h.device, publicUrl, '原图'), true);
   assert.deepEqual(readFileSync(fileURLToPath(h.state.panels[0].data.getRecords()[0].uri)), png);
@@ -238,3 +238,18 @@ test('text sharing rejects blank payloads and recovers from a system panel failu
   assert.equal(record.title, undefined);
   assert.equal(h.state.requests.length, 0);
 });
+
+for (const limit of [0, 7]) {
+  test(`share handles ${limit}-byte filesystem writes without exposing a truncated image`, async t => {
+    const h = harness(t); h.state.writeLimit = limit;
+    assert.equal(await h.Service.share(h.device, publicUrl, '原图'), limit > 0);
+    assert.equal(h.state.requests[0].request.autoCookie, false);
+    assert.equal(h.state.handles.size, 0);
+    if (limit === 0) {
+      assert.equal(h.state.panels.length, 0);
+      assert.deepEqual(readdirSync(join(h.directory, 'share_images')), []);
+    } else {
+      assert.deepEqual(readFileSync(fileURLToPath(h.state.panels[0].data.getRecords()[0].uri)), png);
+    }
+  });
+}

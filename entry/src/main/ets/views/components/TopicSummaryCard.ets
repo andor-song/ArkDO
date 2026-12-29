@@ -37,8 +37,8 @@ export struct TopicSummaryCard {
         }
         Span(this.title)
       }
-        // 17:详情摘要标题。原 22 过大,收敛到 17,与列表标题/顶栏层级更协调。
-        .fontSize(17)
+        .fontSize(19)
+        .lineHeight(26)
         .fontWeight(FontWeight.Bold)
         .fontColor($r('app.color.text_primary'))
         .width('100%')
@@ -59,7 +59,7 @@ export struct TopicSummaryCard {
         .margin({ top: 8 })
     }
     .width('100%')
-    .padding({ left: 10, right: 10, top: 20, bottom: 16 })
+    .padding({ left: 16, right: 16, top: 20, bottom: 16 })
     .border({
       width: { bottom: 1 },
       color: $r('app.color.border')

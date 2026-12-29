@@ -5,7 +5,7 @@ import { readEts, method, lower, uiFixture } from './helpers/arkui-vm.mjs';
 function rootFixture() {
   const f = uiFixture({ TAB_CATEGORY: 0, SiteCapabilities: { ecosystemSites: true },
     AppConstants: { HOST: 'linux.do', BASE_URL: 'https://linux.do' }, LOG_TAG: '[Test]', Log: { i() {} } });
-  f.load('services/site/SiteUrl'); f.load('services/site/ForumProvider'); f.load('navigation/AppRoutes');
+  f.load('services/site/SiteUrl'); f.load('navigation/AppRoutes');
   f.load('services/credit/RedEnvelopeLink'); f.load('services/content/LinkRouter');
   const pushSource = readEts('services/push/PushNotificationNavigation').replace(/^import .*$/gm, '').replace(/^export /gm, '');
   Object.assign(f.context, f.run(`(() => {${pushSource}\nreturn {parsePushNotificationRouteFromParameters, parseArkDoUriToRoute, describePushNotificationRoute, extractRouteFromDiscoursePayload, buildPushClickData};})()`));
@@ -13,7 +13,7 @@ function rootFixture() {
   const Page = f.run(`class Root { ${lower(method(source, 'NavDestinationBuilder'))}
     ${['redirectPushRouteToItsForum', 'handlePushNotificationRoute', 'openWebPage'].map(x => method(source, x)).join('\n')}
   }; Root`);
-  for (const name of ['SettingsPage', 'ForumsPage', 'SitesPage', 'NexusSitePage', 'WebViewPage']) f.context[name] = f.component(name);
+  for (const name of ['CategoriesPage', 'SettingsPage', 'ForumsPage', 'SitesPage', 'NexusSitePage', 'WebViewPage']) f.context[name] = f.component(name);
   const routes = [], cleared = [], switches = [];
   f.context.NavPathInfo = class { constructor(name, param) { Object.assign(this, { name, param }); } };
   f.context.PushNotificationNavigationEventBus = { clearPending: id => cleared.push(id) };
@@ -32,7 +32,7 @@ function rootFixture() {
 test('Index always mounts the Linux root even if old storage mirrors are stale', () => {
   const f = uiFixture();
   for (const name of ['RootTabPage', 'SiteForumRoot', 'ForumOnboardingPage']) f.context[name] = f.component(name);
-  f.load('services/site/ForumProvider'); f.load('services/site/SiteUrl');
+  f.load('services/site/SiteUrl');
   const Page = f.run(`class Index { ${lower(method(readEts('pages/Index'), 'build'))} }; Index`);
   for (const activeForumUrl of ['', 'https://www.tangpt.top', 'https://linux.do']) {
     f.nodes.length = 0; Object.assign(new Page(), { activeForumUrl }).build();
@@ -41,11 +41,20 @@ test('Index always mounts the Linux root even if old storage mirrors are stale',
 });
 test('release settings builder has no forum switch or ecosystem site action', () => {
   const f = uiFixture({ SiteCapabilities: { ecosystemSites: true, lotteryTopics: true } });
+  f.load('common/constants/AppConstants'); f.load('common/theme/Metrics');
   const Page = f.run(`class Settings { ${lower(method(readEts('views/pages/SettingsPage'), 'SettingsContent'))} }; Settings`);
   const calls = [], labels = [];
   const page = new Proxy(new Page(), { get: (target, key) => key in target ? target[key] :
-    key === 'SettingCell' ? (_icon, label) => labels.push(label) : () => calls.push(key) });
-  page.siteReader = false; page.fabGlassEnabled = false; page.SettingsContent();
+    key === 'SettingCell' ? ({ label }) => labels.push(label) : () => calls.push(key) });
+  page.accent = { color: '#123456' }; page.siteReader = false; page.fabGlassEnabled = false; page.SettingsContent();
+  const address = f.nodes.filter(n => n.name === 'Text' && n.args[0] === '论坛地址');
+  assert.equal(address.length, 1);
+  const row = address[0].parent;
+  assert.equal(row.name, 'Row');
+  const children = f.nodes.filter(n => n.parent === row);
+  assert.deepEqual(children.filter(n => n.name === 'Text').map(n => n.args[0]), ['论坛地址', 'linux.do']);
+  assert.equal(children.some(n => n.name === 'Button' || n.args[0] === 'sys.symbol.chevron_right'), false);
+  for (const node of [row, ...children]) assert.equal(node.props.onClick, undefined);
   assert.equal(calls.includes('ForumCell'), false);
   assert.equal(labels.includes('我的站点'), false);
   assert.ok(labels.includes('通知')); assert.ok(labels.includes('网络与连接')); assert.ok(calls.includes('AboutGroup'));
@@ -62,7 +71,8 @@ test('category drawer keeps filters and confirmation but never consumes saved ec
 test('saved forum and site routes are not mounted by the release navigation builder', () => {
   const f = rootFixture();
   for (const name of ['Forums', 'Sites']) {
-    f.nodes.length = 0; f.page.NavDestinationBuilder(f.run(`AppRouteName.${name.toUpperCase()}`), {});
+    assert.equal(f.run(`AppRouteName.${name.toUpperCase()}`), undefined);
+    f.nodes.length = 0; f.page.NavDestinationBuilder(name.toLowerCase(), {});
     assert.equal(f.nodes.some(n => ['ForumsPage', 'SitesPage'].includes(n.name)), false);
   }
   f.page.NavDestinationBuilder(f.run('AppRouteName.SETTINGS'), {});
@@ -72,7 +82,9 @@ test('saved forum and site routes are not mounted by the release navigation buil
 test('ordinary web links stay available and a legacy native site flag never mounts its reader', () => {
   const f = rootFixture();
   f.page.openWebPage('https://example.test/article', '文章');
-  const route = f.routes[0]; f.page.NavDestinationBuilder(route.name, { ...route.param, siteId: 'old', native: true });
+  const route = f.routes[0];
+  assert.deepEqual(Object.keys(route.param).sort(), ['title', 'url']);
+  f.page.NavDestinationBuilder(route.name, { ...route.param, siteId: 'old', native: true });
   assert.ok(f.nodes.some(n => n.name === 'WebViewPage' && n.args[0].url === 'https://example.test/article'));
   assert.equal(f.nodes.some(n => n.name === 'NexusSitePage'), false);
 });

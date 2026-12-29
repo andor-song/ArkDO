@@ -170,7 +170,7 @@ export struct CfChallengePage {
           }
           const url: string = this.safeRequestUrl(event.request);
           const code: number = this.safeErrorCode(event.error);
-          Log.i(`${LOG_TAG} load error url=${this.safeUrlLabel(url)} code=${code} info=${this.safeErrorInfo(event.error)}`);
+          Log.i(`${LOG_TAG} load error code=${code}`);
           this.logDiagnostic('loadError', `url=${this.safeUrlLabel(url)} code=${code}`);
           this.countChallengeResourceFailure(url);
           this.retryOnChallengeResourceFailure(url);
@@ -180,11 +180,8 @@ export struct CfChallengePage {
           const statusCode: number = this.safeResponseCode(event.response);
           const isMainFrame: boolean = this.safeIsMainFrame(event.request);
           const cfMitigatedHeader: string = this.safeResponseHeader(event.response, 'cf-mitigated');
-          Log.i(`${LOG_TAG} http error url=${this.safeUrlLabel(url)} status=${statusCode} mainFrame=${isMainFrame} cfMitigated=${this.safeHeaderLabel(cfMitigatedHeader)} reason=${this.safeReasonMessage(event.response)}`);
-          // 【测量】打全 CF 关键响应头原始值 + 完整 url:cf-mitigated=challenge 表示 CF 在质询;
-          // 过盾成功后回跳的 404,这里能看到 CF 带回来的完整 url(是否带 __cf_chl_ 查询参数)。
-          Log.i(`${LOG_TAG} [MEASURE] status=${statusCode} url="${url}" cf-mitigated="${cfMitigatedHeader}" server="${this.safeResponseHeader(event.response, 'server')}" cf-ray="${this.safeResponseHeader(event.response, 'cf-ray')}"`);
-          this.logDiagnostic('httpError', `url=${this.safeUrlLabel(url)} status=${statusCode} mainFrame=${isMainFrame} cfMitigated="${cfMitigatedHeader}"`);
+          Log.i(`${LOG_TAG} http error status=${statusCode}`);
+          this.logDiagnostic('httpError', `url=${this.safeUrlLabel(url)} status=${statusCode} mainFrame=${isMainFrame} cfMitigated=${this.safeHeaderLabel(cfMitigatedHeader)}`);
           this.noteChallengeResourceReachable(url);
           if (this.resolveIfChallengeCompletionResponse(url, statusCode, isMainFrame, cfMitigatedHeader)) {
             return;
@@ -400,27 +397,11 @@ export struct CfChallengePage {
     }
   }
 
-  private safeErrorInfo(error: WebResourceError): string {
-    try {
-      return error.getErrorInfo();
-    } catch (err) {
-      return '';
-    }
-  }
-
   private safeResponseCode(response: WebResourceResponse): number {
     try {
       return response.getResponseCode();
     } catch (error) {
       return 0;
-    }
-  }
-
-  private safeReasonMessage(response: WebResourceResponse): string {
-    try {
-      return response.getReasonMessage();
-    } catch (error) {
-      return '';
     }
   }
 

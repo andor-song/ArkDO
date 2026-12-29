@@ -12,7 +12,8 @@ function fixture(file, names) {
   const source=readEts(`views/pages/${file}`), phase=source.match(/enum LdcEntryPhase \{[\s\S]*?\n\}/)?.[0] || '';
   f.context.RedEnvelopePhase={LOADING:'loading',LOGIN:'login',READY:'ready',ERROR:'error'};
   const Page=f.run(`${phase}\nclass Page {${names.map(n=>lower(method(source,n))).join('\n')}}; Page`);
-  return {...f,page:new Page(),Session:f.run('LdcCreditSession')};
+  f.load('common/theme/ThemeAccent');
+  return {...f,page:Object.assign(new Page(), { accent: f.run('DEFAULT_ACCENT') }),Session:f.run('LdcCreditSession')};
 }
 function redFixture() {
   const wait=deferred(),f=creditPageFixture('RedEnvelopePage',{userInfo:()=>wait.promise});

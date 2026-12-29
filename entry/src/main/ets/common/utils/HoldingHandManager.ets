@@ -21,7 +21,7 @@ export class HoldingHandManager {
 
   private static readonly holdingHandChanged: Callback<motion.HoldingHandStatus> =
     (status: motion.HoldingHandStatus): void => {
-      if (HoldingHandManager.isSupported()) {
+      if (canIUse('SystemCapability.MultimodalAwareness.Motion')) {
         // 双手、未持握和未知状态不触发换边，沿用上一次明确结果，避免短暂识别抖动导致控件来回跳。
         if (status === motion.HoldingHandStatus.LEFT_HAND_HELD) {
           HoldingHandManager.publishLeftHanded(true);
@@ -138,7 +138,7 @@ export class HoldingHandManager {
       Log.i(`${LOG_TAG} capability unavailable, keep right-side layout`);
       return;
     }
-    {
+    if (canIUse('SystemCapability.MultimodalAwareness.Motion')) {
       try {
         motion.on('holdingHandChanged', HoldingHandManager.holdingHandChanged);
         HoldingHandManager.subscribed = true;
@@ -159,7 +159,7 @@ export class HoldingHandManager {
     if (!HoldingHandManager.subscribed) {
       return;
     }
-    if (HoldingHandManager.isSupported()) {
+    if (canIUse('SystemCapability.MultimodalAwareness.Motion')) {
       try {
         motion.off('holdingHandChanged', HoldingHandManager.holdingHandChanged);
       } catch (err) {

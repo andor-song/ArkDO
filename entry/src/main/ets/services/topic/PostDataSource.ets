@@ -17,7 +17,7 @@ export class PostDataSource implements IDataSource {
     return this.posts[index];
   }
 
-  // 一楼(楼主楼):主题级操作的挂点(整主题书签、采纳等都用它)。楼流可能尚未载入时返回 undefined。
+  // 当前已加载窗口的首项。按楼号打开长帖时，它不一定是 1 楼。
   firstPost(): TopicPost | undefined {
     return this.posts.length > 0 ? this.posts[0] : undefined;
   }

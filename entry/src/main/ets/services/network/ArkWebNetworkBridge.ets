@@ -8,7 +8,6 @@ import { SessionEventBus } from '../session/SessionEventBus';
 import { ChallengeEventBus } from '../challenge/ChallengeEventBus';
 import { DownloadEventBus } from '../content/DownloadEventBus';
 import { detectChallenge } from './ChallengeDetector';
-import { FileLogger } from '../logging/FileLogger';
 import { ChallengeState, HttpHeaderEntry, JsonNetworkClient, JsonRequestOptions, NetworkErrorCode,
   NetworkFailureKind, NetworkResult } from './NetworkTypes';
 import { discourseErrorMessage } from './DiscourseErrors';
@@ -35,19 +34,12 @@ const MEDIA_DOWNLOAD_TIMEOUT_MS: number = 120000;
 // 早先按媒体下载超时(120s+)来取是把两件事搞混了,后果是最常见的那条路径根本盖不住:
 // 下载起不来、用户立刻重试时,死意图才几秒大、不会被清掉,照样错位。
 const DOWNLOAD_INTENT_TTL_MS: number = 15000;
-const BODY_LOG_CHUNK_SIZE: number = 3000;
-// 响应体转储上限:仅对挑战/错误/异常响应保留头部证据(判定是挑战页还是数据),截断以控制日志体积。
-const BODY_LOG_MAX_CHARS: number = 1500;
 // 单个请求最多为「宿主重载」让路几轮。每轮各自带 HOST_RELOAD_READY_TIMEOUT_MS 超时,
 // 所以这也是等待时长的硬上限,防止连环重载把请求无限期压住。
 const HOST_READY_MAX_ROUNDS: number = 3;
 
 function logNetwork(message: string): void {
   Log.i(`[ArkDO][Network] ${message}`);
-}
-
-function logNetworkBody(message: string): void {
-  Log.i(`[ArkDO][Network][Body] ${message}`);
 }
 
 // 注入脚本只报「CSRF 没读到」这一事实,是否算会话过期由这里判定:
@@ -264,7 +256,7 @@ class WebviewJsonExecutor implements ArkWebJsonExecutor, ArkWebResultReceiver {
       return;
     }
 
-    logNetwork(`ArkWeb executor reject requestId=${requestId} reason=${failure.message} kind=${failure.kind}`);
+    logNetwork(`ArkWeb executor reject requestId=${requestId} kind=${failure.kind}`);
     // 超时由上面的回调自己计数;其余失败(脚本抛错)同样证明执行器有响应,链断开。
     if (failure.kind !== NetworkFailureKind.TIMEOUT) {
       this.consecutiveTimeouts = 0;
@@ -337,17 +329,17 @@ export class ArkWebNetworkBridge implements JsonNetworkClient, RedEnvelopeNetwor
             fs.unlinkSync(`${dir}/${names[index]}`);
             removed++;
           } catch (fileError) {
-            Log.i(`[ArkDO][Network] media cache file remove failed name=${names[index]} error=${JSON.stringify(fileError)}`);
+            Log.i(`[ArkDO][Network] media cache file remove failed`);
           }
         }
         // 全删干净才值得补一刀目录本身;有残留就留着,下次冷启动再试。
         if (removed === names.length && names.length > 0) {
           fs.rmdirSync(dir);
         }
-        Log.i(`[ArkDO][Network] media cache cleared dir=${dir} removed=${removed}/${names.length}`);
+        Log.i(`[ArkDO][Network] media cache cleared removed=${removed}/${names.length}`);
       }
     } catch (error) {
-      Log.i(`[ArkDO][Network] media cache clear failed error=${JSON.stringify(error)}`);
+      Log.i(`[ArkDO][Network] media cache clear failed`);
     }
   }
 
@@ -372,7 +364,7 @@ export class ArkWebNetworkBridge implements JsonNetworkClient, RedEnvelopeNetwor
       // pop() 弹的是队尾，会把别人的意图弹掉，导致后续 onBeforeDownload 按 FIFO 错位。
       this.removeQueuedIntent(url, false);
       const err: BusinessError = error as BusinessError;
-      Log.i(`[ArkDO][Network] startDownload failed code=${err.code} msg=${err.message}`);
+      Log.i(`[ArkDO][Network] startDownload failed code=${err.code}`);
       return false;
     }
   }
@@ -505,7 +497,7 @@ export class ArkWebNetworkBridge implements JsonNetworkClient, RedEnvelopeNetwor
         const mediaUrl: string | undefined = this.mediaGuidUrl.get(guid);
         if (mediaUrl !== undefined) {
           this.mediaGuidUrl.delete(guid);
-          Log.i(`[ArkDO][Network] media download finished path=${fullPath}`);
+          Log.i(`[ArkDO][Network] media download finished`);
           this.settleMediaSuccess(mediaUrl, fullPath);
           return;
         }
@@ -784,14 +776,14 @@ export class ArkWebNetworkBridge implements JsonNetworkClient, RedEnvelopeNetwor
   // 正常路径上 Index 会用引导页顶掉主界面,不该走到这里;这里是兜住推送/通知等
   // 不经页面的后台链路,让它们拿到一条明确的失败而不是一串诡异报错。
   private noActiveSiteFailure(verb: string, requestPath: string): NetworkResult<string> {
-    logNetwork(`${verb} ${requestPath} skipped: no active site`);
+    logNetwork(`${verb} skipped: no active site`);
     return {
       success: false,
       statusCode: 0,
       challengeState: ChallengeState.NONE,
       error: {
         code: NetworkErrorCode.NETWORK_FAILURE,
-        message: '尚未选择论坛。',
+        message: 'Linux.DO 尚未就绪，请稍后重试。',
         requiresChallenge: false,
         // 只标 failureKind、**不**再标 userReason:两个都标会让分类层先命中 USER_REASON,
         // NO_ACTIVE_SITE 那一档于是永远走不到(文案恰好一样,所以肉眼看不出来)。
@@ -806,7 +798,7 @@ export class ArkWebNetworkBridge implements JsonNetworkClient, RedEnvelopeNetwor
   }
 
   private hostNotReadyFailure(verb: string, requestPath: string): NetworkResult<string> {
-    logNetwork(`${verb} ${requestPath} skipped: ArkWeb host is not ready`);
+    logNetwork(`${verb} skipped: ArkWeb host is not ready`);
     return {
       success: false,
       statusCode: 0,
@@ -858,11 +850,10 @@ export class ArkWebNetworkBridge implements JsonNetworkClient, RedEnvelopeNetwor
     try {
       const rawResult: string = await executor.run(buildScript());
       if (!isCurrent()) return this.staleRequestFailure();
-      logNetwork(`${verb} ${requestPath} raw envelope received length=${rawResult.length}`);
       return this.convertEnvelope(requestPath, JSON.parse(rawResult) as WebFetchEnvelope, method, options);
     } catch (error) {
       if (!isCurrent()) return this.staleRequestFailure();
-      logNetwork(`${verb} ${requestPath} failed before response envelope`);
+      logNetwork('request failed');
       // executor 抛的是带分类的 ExecutorFailure;其它异常(主要是 JSON.parse 失败)归到
       // SCRIPT_FAILURE —— 回执来了但不是能读的 JSON,同样是「环境没给出可用结果」,不是断网。
       const failure: ExecutorFailure | undefined = error instanceof ExecutorFailure ? error : undefined;
@@ -891,7 +882,6 @@ export class ArkWebNetworkBridge implements JsonNetworkClient, RedEnvelopeNetwor
 
   async getJson(path: string, options?: JsonRequestOptions): Promise<NetworkResult<string>> {
     const requestPath: string = this.normalizePath(path);
-    logNetwork(`GET ${requestPath} start`);
     return this.execute('GET', requestPath, 'GET', (): string => createFetchScript(requestPath), options);
   }
 
@@ -903,7 +893,6 @@ export class ArkWebNetworkBridge implements JsonNetworkClient, RedEnvelopeNetwor
   async getJsonWithHeaders(path: string, headers: HttpHeaderEntry[], referrer: string,
     options?: JsonRequestOptions): Promise<NetworkResult<string>> {
     const requestPath: string = this.normalizePath(path);
-    logNetwork(`GET(headered) ${requestPath} start headerCount=${headers.length}`);
     // 不查「有没有选论坛」:这条路是给副站点(credit.linux.do)的桥实例用的,它的地址
     // 不由当前论坛派生。
     return this.execute('GET(headered)', requestPath, 'GET',
@@ -967,7 +956,6 @@ export class ArkWebNetworkBridge implements JsonNetworkClient, RedEnvelopeNetwor
   async postForm(path: string, body: string, options?: JsonRequestOptions): Promise<NetworkResult<string>> {
     const requestPath: string = this.normalizePath(path);
     const referrer: string = options?.referrer ? options.referrer : '';
-    logNetwork(`POST ${requestPath} start bodyLength=${body.length} referrer=${referrer}`);
     return this.execute('POST', requestPath, 'POST',
       (): string => createFormScript('POST', requestPath, body, referrer), options);
   }
@@ -975,7 +963,6 @@ export class ArkWebNetworkBridge implements JsonNetworkClient, RedEnvelopeNetwor
   async postJson(path: string, body: string, options?: JsonRequestOptions): Promise<NetworkResult<string>> {
     const requestPath: string = this.normalizePath(path);
     const referrer: string = options?.referrer ? options.referrer : '';
-    logNetwork(`POST(json) ${requestPath} start bodyLength=${body.length} referrer=${referrer}`);
     return this.execute('POST(json)', requestPath, 'POST',
       (): string => createPostJsonScript(requestPath, body, referrer), options);
   }
@@ -985,7 +972,6 @@ export class ArkWebNetworkBridge implements JsonNetworkClient, RedEnvelopeNetwor
   async uploadImage(base64: string, fileName: string, mimeType: string, options?: JsonRequestOptions): Promise<NetworkResult<string>> {
     const requestPath: string = '/uploads.json';
     const referrer: string = options?.referrer ? options.referrer : '';
-    logNetwork(`UPLOAD ${requestPath} start fileName=${fileName} base64Length=${base64.length}`);
     return this.execute('UPLOAD', requestPath, 'POST',
       (): string => createUploadScript(base64, fileName, mimeType, referrer), options);
   }
@@ -993,7 +979,6 @@ export class ArkWebNetworkBridge implements JsonNetworkClient, RedEnvelopeNetwor
   async putJson(path: string, options?: JsonRequestOptions): Promise<NetworkResult<string>> {
     const requestPath: string = this.normalizePath(path);
     const referrer: string = options?.referrer ? options.referrer : '';
-    logNetwork(`PUT ${requestPath} start referrer=${referrer}`);
     return this.execute('PUT', requestPath, 'PUT',
       (): string => createPutScript(requestPath, referrer), options);
   }
@@ -1011,7 +996,6 @@ export class ArkWebNetworkBridge implements JsonNetworkClient, RedEnvelopeNetwor
   private async sendFormWithBody(method: string, path: string, body: string, options?: JsonRequestOptions): Promise<NetworkResult<string>> {
     const requestPath: string = this.normalizePath(path);
     const referrer: string = options?.referrer ? options.referrer : '';
-    logNetwork(`${method} ${requestPath} start bodyLength=${body.length} referrer=${referrer}`);
     return this.execute(method, requestPath, method,
       (): string => createFormScript(method, requestPath, body, referrer), options);
   }
@@ -1031,22 +1015,8 @@ export class ArkWebNetworkBridge implements JsonNetworkClient, RedEnvelopeNetwor
   }
 
   private convertEnvelope(path: string, envelope: WebFetchEnvelope, method: string, options?: JsonRequestOptions): NetworkResult<string> {
-    // POST 专属诊断:打印本次 CSRF token 的来源与长度,用于比对成功/403 时 token 是否不同,定位 CSRF 问题。
-    if (method === 'POST' && envelope.csrfSource !== undefined) {
-      const csrfSource: string = envelope.csrfSource ? envelope.csrfSource : 'unknown';
-      const csrfLength: number = envelope.csrfLength ? envelope.csrfLength : 0;
-      // 正常路径(session)只留一行短日志;非 session 才把读取现场一并打出来,
-      // 否则每次写请求都多出一串没人看的字段。
-      const csrfDetail: string = csrfSource === 'session' ? '' :
-        ` attempts=${envelope.csrfAttempts ? envelope.csrfAttempts : 0}` +
-        ` lastStatus=${envelope.csrfLastStatus ? envelope.csrfLastStatus : 0}` +
-        ` lastError=${envelope.csrfLastError ? envelope.csrfLastError : ''}` +
-        ` cache=${envelope.csrfUsedCache ? 'yes' : 'no'}`;
-      logNetwork(`POST ${path} csrf source=${csrfSource} length=${csrfLength}${csrfDetail}`);
-    }
-
     if (envelope.errorMessage) {
-      logNetwork(`${method} ${path} envelope error=${envelope.errorMessage}`);
+      logNetwork('request failed');
       // 脚本给的是现场事实,分类在 classifyScriptFailure 里按正面证据做。
       // 不按 errorMessage 里有没有 'CSRF' 去猜 —— 改一次措辞判定就静默失真。
       const scriptKind: NetworkFailureKind = classifyScriptFailure(envelope);
@@ -1073,14 +1043,13 @@ export class ArkWebNetworkBridge implements JsonNetworkClient, RedEnvelopeNetwor
     // 「服务端判本次凭据失效」的正面证据。上游在 BAD_TOKEN 时回该头,同时 Set-Cookie 删掉 `_t`,
     // 因此这一份 cookie 里的令牌已经救不回来了 —— 日志里单独打一行,是排查「谁把我顶下线」的关键。
     const loggedOut: boolean = (envelope.loggedOut ? envelope.loggedOut : '').length > 0;
-    logNetwork(`${method} ${path} response status=${statusCode} contentType=${contentType} bodyLength=${body.length} challenge=${challengeState}`);
+    logNetwork(`${method} response status=${statusCode}`);
     if (loggedOut) {
-      logNetwork(`${method} ${path} server reported Discourse-Logged-Out (auth token rejected)`);
+      logNetwork(`${method} server reported Discourse-Logged-Out (auth token rejected)`);
     }
-    this.logResponseBody(path, contentType, body, method, statusCode, challengeState);
 
     if (challengeState !== ChallengeState.NONE) {
-      logNetwork(`${method} ${path} requires challenge state=${challengeState}`);
+      logNetwork('challenge required');
       if (options?.notifyChallenge !== false) {
         ChallengeEventBus.notifyChallengeRequired(path, statusCode, challengeState);
       }
@@ -1098,7 +1067,6 @@ export class ArkWebNetworkBridge implements JsonNetworkClient, RedEnvelopeNetwor
     }
 
     if (statusCode < 200 || statusCode >= 300) {
-      logNetwork(`${method} ${path} unexpected status=${statusCode}`);
       // 鉴权失败识别:Discourse 对未登录请求回 403 + JSON {"error_type":"not_logged_in",
       // "errors":["您需要登录才能执行此操作。"]}。这是**账号层**判定,与 CF 挑战(流量层)正交。
       // 在桥这一层统一解析(它握着原始 body),任何调用方都能从 result.notLoggedIn 区分
@@ -1141,7 +1109,6 @@ export class ArkWebNetworkBridge implements JsonNetworkClient, RedEnvelopeNetwor
       data: body
     };
 
-    logNetwork(`${method} ${path} success status=${statusCode} bodyLength=${body.length}`);
     return result;
   }
 
@@ -1158,66 +1125,5 @@ export class ArkWebNetworkBridge implements JsonNetworkClient, RedEnvelopeNetwor
       return true;
     }
     return body.indexOf('您需要登录才能执行此操作') >= 0;
-  }
-
-  private logResponseBody(path: string, contentType: string, body: string, method: string, statusCode: number, challengeState: ChallengeState): void {
-    // 成功的 JSON 响应体积大且无排查价值(status 行已记 bodyLength);仅在挑战/错误/异常响应时转储。
-    if (!this.shouldLogResponseBody(contentType, body, statusCode, challengeState)) {
-      return;
-    }
-
-    const formattedBody: string = this.formatBodyForLog(contentType, body);
-    // 详细日志开关(设置里可开):开启时完整转储不截断,用于深挖某个具体响应;默认截断控制体积。
-    const loggedBody: string = FileLogger.isVerbose() || formattedBody.length <= BODY_LOG_MAX_CHARS
-      ? formattedBody
-      : `${formattedBody.substring(0, BODY_LOG_MAX_CHARS)}...(truncated ${formattedBody.length - BODY_LOG_MAX_CHARS} chars)`;
-    const chunkCount: number = Math.max(1, Math.ceil(loggedBody.length / BODY_LOG_CHUNK_SIZE));
-
-    logNetworkBody(`${method} ${path} body begin contentType=${contentType} rawLength=${body.length} loggedLength=${loggedBody.length} chunks=${chunkCount}`);
-    if (loggedBody.length === 0) {
-      logNetworkBody(`${method} ${path} body chunk 1/1: `);
-    }
-
-    for (let start: number = 0; start < loggedBody.length; start += BODY_LOG_CHUNK_SIZE) {
-      const chunkIndex: number = Math.floor(start / BODY_LOG_CHUNK_SIZE) + 1;
-      const chunk: string = loggedBody.substring(start, start + BODY_LOG_CHUNK_SIZE);
-      logNetworkBody(`${method} ${path} body chunk ${chunkIndex}/${chunkCount}: ${chunk}`);
-    }
-    logNetworkBody(`${method} ${path} body end`);
-  }
-
-  // 是否值得转储响应体:挑战页/HTTP 错误/成功但非 JSON 的意外响应(可能是未识别的软拦截页)才留;
-  // 成功 JSON 和空体(如 timings 上报)一律跳过——这两类占日志体积绝大头且无排查价值。
-  private shouldLogResponseBody(contentType: string, body: string, statusCode: number, challengeState: ChallengeState): boolean {
-    if (FileLogger.isVerbose()) {
-      return true;
-    }
-    if (challengeState !== ChallengeState.NONE || statusCode >= 400) {
-      return true;
-    }
-    if (body.length === 0) {
-      return false;
-    }
-    return contentType.toLowerCase().indexOf('application/json') < 0;
-  }
-
-  private formatBodyForLog(contentType: string, body: string): string {
-    const normalizedContentType: string = contentType.toLowerCase();
-    const trimmedBody: string = body.trim();
-    const looksJson: boolean = normalizedContentType.indexOf('application/json') >= 0 ||
-      trimmedBody.startsWith('{') ||
-      trimmedBody.startsWith('[');
-
-    if (!looksJson) {
-      return body;
-    }
-
-    try {
-      const parsedBody: Object = JSON.parse(body) as Object;
-      const formattedBody: string = JSON.stringify(parsedBody, null, 2);
-      return formattedBody;
-    } catch (error) {
-      return body;
-    }
   }
 }

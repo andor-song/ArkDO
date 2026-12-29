@@ -1,8 +1,10 @@
+import { DEFAULT_ACCENT, THEME_ACCENT_KEY, ThemeAccent } from '../../common/theme/ThemeAccent';
 import { Log } from '../../services/logging/Log';
 import { HdsNavigation, HdsNavigationTitleMode } from '@kit.UIDesignKit';
 import { TopicCategory } from '../../models/Topic';
 import { UserHistoryItem, UserHistoryPage } from '../../models/UserProfile';
 import { RelativeTime } from '../../common/utils/RelativeTime';
+import { showToast } from '../../common/utils/Toast';
 import { ChallengeState, JsonNetworkClient, NetworkErrorCode, NetworkFailureKind, NetworkResult } from '../../services/network/NetworkTypes';
 import { friendlyFailure, rawFailure } from '../../services/network/UserFacingError';
 import { CategoryIndex } from '../../services/site/CategoryIndex';
@@ -31,6 +33,7 @@ const PAGE_PADDING: number = 16;
 // 行结构对齐 SolvedPostsPage:图标 + 标题 + 分类/时间 + 摘要,点击跳对应主题。
 @Component
 export struct UserHistoryListPage {
+  @StorageProp(THEME_ACCENT_KEY) private accent: ThemeAccent = DEFAULT_ACCENT;
   // 窗口常驻全屏布局:根列自行避让状态栏(padding 在带背景的根列上,背景填满状态栏条)。
   @StorageProp(SYS_TOP_INSET_KEY) private sysTopInset: number = 0;
   bridge: JsonNetworkClient | undefined = undefined;
@@ -167,7 +170,7 @@ export struct UserHistoryListPage {
   @Builder
   private HistoryRow(item: UserHistoryItem) {
     Row() {
-      FaIconView({ icon: this.kindIcon(), color: $r('app.color.ld_accent'), iconSize: 15 })
+      FaIconView({ icon: this.kindIcon(), color: this.accent.color, iconSize: 15 })
         .margin({ top: 2, right: 7 })
 
       Column() {
@@ -210,7 +213,7 @@ export struct UserHistoryListPage {
             .lineHeight(21)
             .width('100%')
             .padding({ left: 10 })
-            .border({ width: { left: 2 }, color: { left: $r('app.color.ld_accent') } })
+            .border({ width: { left: 2 }, color: { left: this.accent.color } })
             .margin({ top: 8 })
         }
       }
@@ -244,7 +247,8 @@ export struct UserHistoryListPage {
     this.isRefreshing = !isFirstLoad;
     this.loadFailed = false;
 
-    const result: NetworkResult<UserHistoryPage> = await this.fetchPage();
+    // 刷新总从首屏取数，成功前保留原列表的续页位置，失败后仍能继续翻页。
+    const result: NetworkResult<UserHistoryPage> = await this.fetchPage(0);
     this.loading = false;
     this.isInitialLoading = false;
     this.isRefreshing = false;
@@ -252,12 +256,14 @@ export struct UserHistoryListPage {
     if (!result.success || result.data === undefined) {
       this.loadFailed = true;
       this.message = friendlyFailure(result, { subject: '内容', action: '加载' });
+      if (!isFirstLoad) showToast(this.getUIContext(), this.message);
       Log.i(`${LOG_TAG} initial load failed user=${this.username} kind=${this.kind} ${rawFailure(result)}`);
       return;
     }
 
     this.items = result.data.items;
     this.hasMore = result.data.hasMore;
+    this.nextCursor = 0;
     this.updateCursor(result.data);
     this.message = '';
     Log.i(`${LOG_TAG} initial loaded user=${this.username} kind=${this.kind} count=${this.items.length} hasMore=${this.hasMore}`);
@@ -270,11 +276,12 @@ export struct UserHistoryListPage {
     this.loading = true;
     this.isLoadingMore = true;
 
-    const result: NetworkResult<UserHistoryPage> = await this.fetchPage();
+    const result: NetworkResult<UserHistoryPage> = await this.fetchPage(this.nextCursor);
     this.loading = false;
     this.isLoadingMore = false;
 
     if (!result.success || result.data === undefined) {
+      showToast(this.getUIContext(), friendlyFailure(result, { subject: '内容', action: '加载' }));
       Log.i(`${LOG_TAG} load more failed user=${this.username} kind=${this.kind} status=${result.statusCode}`);
       return;
     }
@@ -289,11 +296,11 @@ export struct UserHistoryListPage {
     // 这里不额外去重——游标正确时不会重复;万一重复也只是同一行多显示一次,不影响跳转。
   }
 
-  // 三种数据源的分页取数统一在这里,入参游标由 nextCursor 持有:
+  // 三种数据源的分页取数统一在这里:
   // - boosts   :before_boost_id = 上一页最后一条 boost 的 id;首页 0。
   // - reactions:before_reaction_user_id = 上一页最后一条 ref 的 id;首页 0。
   // - votes    :page = 0 起的页码(标准 topic list 翻页)。
-  private async fetchPage(): Promise<NetworkResult<UserHistoryPage>> {
+  private async fetchPage(cursor: number): Promise<NetworkResult<UserHistoryPage>> {
     if (!this.service) {
       return {
         success: false,
@@ -306,11 +313,11 @@ export struct UserHistoryListPage {
       };
     }
     if (this.kind === 'reactions') {
-      return this.service.getReactionsGiven(this.username, this.nextCursor);
+      return this.service.getReactionsGiven(this.username, cursor);
     } else if (this.kind === 'votes') {
-      return this.service.getVotedTopics(this.username, this.nextCursor);
+      return this.service.getVotedTopics(this.username, cursor);
     }
-    return this.service.getBoostsGiven(this.username, this.nextCursor);
+    return this.service.getBoostsGiven(this.username, cursor);
   }
 
   // 加载成功后推进游标:boost/reaction 取本页最后一条 item 的 cursor(服务层已把源 id 塞进去),

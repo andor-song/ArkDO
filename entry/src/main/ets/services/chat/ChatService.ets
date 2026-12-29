@@ -194,18 +194,18 @@ export class ChatService {
     }
   }
 
-  // 标记已读:把我读到的位置推到指定消息。聊天页在(重)进页与收到新消息时调用。
-  async markRead(channelId: number, messageId: number): Promise<void> {
+  // 标记已读：聊天页确认最新消息已到视口时调用。
+  async markRead(channelId: number, messageId: number): Promise<boolean> {
     if (!Number.isFinite(messageId) || messageId <= 0) {
-      return;
+      return false;
     }
     const path: string = `/chat/api/channels/${channelId}/read?message_id=${messageId}`;
     const response: NetworkResult<string> = await this.bridge.putJson(path, {
       referrer: `${AppConstants.BASE_URL}/chat/c/${channelId}`
     });
     if (!response.success) {
-      // 已读上报失败不致命:只影响未读角标,下次进页/收消息再补。
       console.info(`${LOG_TAG} markRead failed status=${response.statusCode}`);
     }
+    return response.success;
   }
 }

@@ -1,5 +1,6 @@
 import { ChallengeState, JsonNetworkClient, NetworkFailureKind, NetworkResult } from '../network/NetworkTypes';
 import { forwardFailure, unexpectedResponse } from '../network/NetworkResults';
+import { HtmlText } from '../content/HtmlText';
 
 /**
  * 用户卡片:点头像弹的小浮层。
@@ -17,24 +18,20 @@ export interface UserCard {
   name?: string;
   avatarTemplate?: string;
   bioExcerpt: string;
-  postCount: number;
-  topicCount: number;
-  likesReceived: number;
-  totalFollowers: number;
-  totalFollowing: number;
+  postCount?: number;
+  topicCount?: number;
+  likesReceived?: number;
+  totalFollowers?: number;
+  totalFollowing?: number;
   canFollow: boolean;
   isFollowed: boolean;
   canSendPrivateMessage: boolean;
 }
 
-interface RawUserCardUser {
+interface RawUserCardFields {
   username?: string;
   name?: string;
   avatar_template?: string;
-}
-
-interface RawUserCard {
-  user?: RawUserCardUser;
   bio_excerpt?: string;
   post_count?: number;
   topic_count?: number;
@@ -44,6 +41,14 @@ interface RawUserCard {
   can_follow?: boolean;
   is_followed?: boolean;
   can_send_private_message_to_user?: boolean;
+}
+
+interface RawUserCard extends RawUserCardFields {
+  user?: RawUserCardFields;
+}
+
+function cardCount(value?: number): number | undefined {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 0 ? value : undefined;
 }
 
 export class UserCardService {
@@ -69,7 +74,9 @@ export class UserCardService {
     }
     try {
       const payload: RawUserCard = JSON.parse(response.data) as RawUserCard;
-      const user: RawUserCardUser = payload.user ? payload.user : {};
+      // Discourse 通常将卡片字段放在 user 下，旧响应的插件字段也可能在顶层。
+      const user: RawUserCardFields = payload.user ?? payload;
+      const bio: string | undefined = user.bio_excerpt ?? payload.bio_excerpt;
       return {
         success: true,
         statusCode: response.statusCode,
@@ -79,15 +86,15 @@ export class UserCardService {
           name: typeof user.name === 'string' && user.name.length > 0 ? user.name : undefined,
           avatarTemplate: typeof user.avatar_template === 'string' && user.avatar_template.length > 0
             ? user.avatar_template : undefined,
-          bioExcerpt: typeof payload.bio_excerpt === 'string' ? payload.bio_excerpt.trim() : '',
-          postCount: typeof payload.post_count === 'number' ? payload.post_count : 0,
-          topicCount: typeof payload.topic_count === 'number' ? payload.topic_count : 0,
-          likesReceived: typeof payload.likes_received === 'number' ? payload.likes_received : 0,
-          totalFollowers: typeof payload.total_followers === 'number' ? payload.total_followers : 0,
-          totalFollowing: typeof payload.total_following === 'number' ? payload.total_following : 0,
-          canFollow: payload.can_follow === true,
-          isFollowed: payload.is_followed === true,
-          canSendPrivateMessage: payload.can_send_private_message_to_user === true
+          bioExcerpt: typeof bio === 'string' ? HtmlText.toPlainText(bio).trim() : '',
+          postCount: cardCount(user.post_count ?? payload.post_count),
+          topicCount: cardCount(user.topic_count ?? payload.topic_count),
+          likesReceived: cardCount(user.likes_received ?? payload.likes_received),
+          totalFollowers: cardCount(user.total_followers ?? payload.total_followers),
+          totalFollowing: cardCount(user.total_following ?? payload.total_following),
+          canFollow: (user.can_follow ?? payload.can_follow) === true,
+          isFollowed: (user.is_followed ?? payload.is_followed) === true,
+          canSendPrivateMessage: (user.can_send_private_message_to_user ?? payload.can_send_private_message_to_user) === true
         }
       };
     } catch (error) {

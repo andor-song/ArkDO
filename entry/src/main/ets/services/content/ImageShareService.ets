@@ -9,7 +9,6 @@ import { BusinessError } from '@kit.BasicServicesKit';
 import { util } from '@kit.ArkTS';
 import { ContentImageCache } from '../network/ContentImageCache';
 import { BlockedImageHosts } from '../network/BlockedImageHosts';
-import { PublicSiteImageCache } from '../site/reader/PublicSiteImageCache';
 
 const LOG_TAG: string = '[ArkDO][ImageShare]';
 // 分享暂存目录（cacheDir 下,系统可回收）。每次分享前整目录清空,不累积。
@@ -86,10 +85,6 @@ export class ImageShareService {
    * 域名已判定原生走不通就直接走桥,否则先 http、失败再退到桥(桥能过 SNI 封锁、吃得到 DoH)。
    */
   private static async download(context: common.UIAbilityContext, url: string): Promise<string | undefined> {
-    if (PublicSiteImageCache.supports(url)) {
-      const path: string = await PublicSiteImageCache.load(context, url);
-      return path || undefined;
-    }
     if (!BlockedImageHosts.isBlocked(url)) {
       const viaHttp: string | undefined = await ImageShareService.downloadViaHttp(context, url);
       if (viaHttp !== undefined) {
@@ -124,11 +119,20 @@ export class ImageShareService {
       return undefined;
     }
     let file: fs.File | undefined = undefined;
+    let path: string = '';
+    let complete: boolean = false;
     try {
       const dir: string = ImageShareService.prepareDir(context);
-      const path: string = `${dir}/${ImageShareService.fileNameOf(url)}`;
+      path = `${dir}/${ImageShareService.fileNameOf(url)}`;
       file = fs.openSync(path, fs.OpenMode.CREATE | fs.OpenMode.READ_WRITE | fs.OpenMode.TRUNC);
-      fs.writeSync(file.fd, body);
+      // 短写须继续写剩余字节；失败时不向系统分享面板交付半张图片。
+      let offset: number = 0;
+      while (offset < body.byteLength) {
+        const written = fs.writeSync(file.fd, offset === 0 ? body : body.slice(offset));
+        if (written <= 0) return undefined;
+        offset += written;
+      }
+      complete = true;
       Log.i(`${LOG_TAG} downloaded bytes=${body.byteLength}`);
       return path;
     } catch (err) {
@@ -142,6 +146,9 @@ export class ImageShareService {
         } catch (err) {
           Log.e(`${LOG_TAG} close failed: ${JSON.stringify(err)}`);
         }
+        if (!complete) {
+          try { fs.unlinkSync(path); } catch (_) { Log.w(`${LOG_TAG} incomplete share cleanup failed`); }
+        }
       }
     }
   }
@@ -149,7 +156,9 @@ export class ImageShareService {
   private static async downloadViaHttp(context: common.UIAbilityContext, url: string): Promise<string | undefined> {
     const request: http.HttpRequest = http.createHttp();
     try {
+      request.enableAutoCookie(false);
       const response: http.HttpResponse = await request.request(url, {
+        maxLimit: MAX_IMAGE_BYTES,
         method: http.RequestMethod.GET,
         connectTimeout: REQUEST_TIMEOUT_MS,
         readTimeout: REQUEST_TIMEOUT_MS,

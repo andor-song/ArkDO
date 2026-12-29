@@ -57,25 +57,49 @@ function fixture(selected = 'linux', persisted = new Map()) {
       context.CurrentSite.notify(); } };
 }
 
-test('cold start migrates every saved active forum before applying the Linux resolver before the first Web request without rewriting preferences', () => {
+test('fresh installs use system DNS until opt-in, including challenge callbacks and restart', () => {
   for (const selected of ['linux', 'tang', 'discuz', 'meta']) {
     const f = fixture(selected);
     f.DohManager.init(f.device);
-    assert.equal(f.engine().mode, 2, selected);
-    assert.equal(f.engine().url, edge);
+    f.DohManager.applyTransientMode(f.device, f.DohResolveMode.AUTO);
+    assert.ok(f.calls.length && f.calls.every(call => call.mode === 0), selected);
     assert.equal(f.persisted.get('doh_active_id'), 'builtin-edge');
-    assert.equal(f.persisted.get('doh_enabled'), true);
+    assert.equal(f.persisted.get('doh_enabled'), false);
     assert.equal(f.persisted.get('doh_mode'), 'secure_only');
     assert.equal(f.errors.length, 0);
     const restarted = fixture(selected, f.persisted);
     restarted.DohManager.init(restarted.device);
-    assert.equal(restarted.engine().mode, 2);
+    assert.equal(restarted.engine().mode, 0);
+    restarted.DohManager.setEnabled(restarted.device, true);
+    assert.deepEqual(restarted.engine(), {mode: 2, url: edge});
   }
+});
+
+test('legacy built-in label is corrected without renaming a custom provider or changing selection', () => {
+  const prefs = new Map([['doh_enabled',true], ['doh_active_id','builtin-default'], ['doh_servers', JSON.stringify([
+    {id:'builtin-default',name:'系统默认',url:fallback,builtin:true},
+    {id:'custom1',name:'系统默认',url:'https://resolver.test/dns',builtin:false}
+  ])]]);
+  const f = fixture('linux',prefs);
+  f.DohManager.init(f.device);
+  assert.deepEqual(f.engine(), {mode: 2, url: fallback});
+  assert.equal(f.DohManager.getActiveServer(f.device).name, '论坛备用');
+  assert.equal(f.DohManager.getServers(f.device).find(s => s.id === 'custom1').name, '系统默认');
+});
+
+test('missing or unreadable DNS preferences cannot activate a third-party service', () => {
+  const f = fixture('linux', new Map([['doh_servers','[]']]));
+  f.DohManager.init(f.device);
+  assert.equal(f.engine().mode,0);
+  f.context.preferences.getPreferencesSync = () => { throw new Error('unavailable'); };
+  f.DohManager.applyActive(f.device);
+  assert.equal(f.engine().mode,0);
 });
 
 test('turning DoH off revokes a live secure-only configuration using an SDK-valid HTTPS argument', () => {
   const f = fixture();
   f.DohManager.init(f.device);
+  f.DohManager.setEnabled(f.device, true);
   assert.equal(f.engine().mode, 2);
   f.DohManager.setEnabled(f.device, false);
   assert.equal(f.engine().mode, 0);
@@ -91,6 +115,7 @@ test('turning DoH off revokes a live secure-only configuration using an SDK-vali
 
 test('legacy snapshots across providers restores the proper DNS mode before host reload and preserves the L preference', () => {
   const f = fixture(); f.DohManager.init(f.device);
+  f.DohManager.setEnabled(f.device, true);
   const bridge = { reloadHost() { f.events.push(`reload-${f.engine().mode}`); return true; } };
   f.CurrentSite.subscribe(() => f.SiteSwitchCoordinator.afterSwitch(f.device, bridge));
   for (const selected of ['tang', 'discuz', 'meta', 'linux']) {
@@ -99,12 +124,13 @@ test('legacy snapshots across providers restores the proper DNS mode before host
     assert.equal(f.engine().mode, selected === 'linux' ? 2 : 0);
     assert.equal(f.persisted.get('doh_active_id'), 'builtin-edge');
     assert.equal(f.persisted.get('doh_mode'), 'secure_only');
-    if (selected === 'meta' || selected === 'linux') assert.deepEqual(f.events, [`dns-${selected === 'linux' ? 2 : 0}`, `reload-${selected === 'linux' ? 2 : 0}`]);
+    assert.deepEqual(f.events, selected === 'linux' ? ['dns-2', 'reload-2'] : ['dns-0']);
   }
 });
 
 test('transient challenge restore uses the current site and never leaks the previous forum resolver', () => {
   const f = fixture(); f.DohManager.init(f.device);
+  f.DohManager.setEnabled(f.device, true);
   f.DohManager.applyTransientMode(f.device, f.DohResolveMode.AUTO);
   assert.equal(f.engine().mode, 1);
   assert.equal(f.persisted.get('doh_mode'), 'secure_only');
@@ -121,6 +147,7 @@ test('transient challenge restore uses the current site and never leaks the prev
 test('public presets and custom resolvers honor user modes on every provider', () => {
   for (const selected of ['linux', 'tang', 'discuz', 'meta']) {
     const f = fixture(selected); f.legacyActivate(allForums.find(item => item.id === selected)); f.DohManager.init(f.device);
+    f.DohManager.setEnabled(f.device, true);
     for (const id of ['builtin-ali', 'builtin-360', 'builtin-dnspod']) {
       f.DohManager.setActive(f.device, id);
       assert.equal(f.engine().mode, 2);
@@ -142,6 +169,7 @@ test('public presets and custom resolvers honor user modes on every provider', (
 
 test('legacy built-in fallback is scoped but user-owned copies are not silently replaced', () => {
   const f = fixture('discuz'); f.legacyActivate(allForums[2]); f.DohManager.init(f.device);
+  f.DohManager.setEnabled(f.device, true);
   f.DohManager.setActive(f.device, 'builtin-default');
   assert.equal(f.engine().mode, 0);
   f.legacyActivate( allForums[0]);
@@ -158,6 +186,7 @@ test('legacy built-in fallback is scoped but user-owned copies are not silently 
 
 test('legacy adapter lifecycle applies the new site before child Web creation', () => {
   const f = fixture('', new Map([['native_forums', '[]']])); f.legacyActivate(undefined); f.DohManager.init(f.device);
+  f.DohManager.setEnabled(f.device, true);
   assert.equal(f.engine().mode, 0);
   const rootSource = source('views/pages/SiteForumRoot.ets');
   const lifecycle = rootSource.slice(rootSource.indexOf('  aboutToAppear()'), rootSource.indexOf('  build()'));

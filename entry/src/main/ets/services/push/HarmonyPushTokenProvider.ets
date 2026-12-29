@@ -2,7 +2,7 @@ import { BusinessError } from '@kit.BasicServicesKit';
 import { pushService } from '@kit.PushKit';
 import { Log } from '../logging/Log';
 import { PushTokenProvider } from './PushSubscriptionService';
-import { buildPushTokenDebugLogLine, shouldLogFullPushToken } from './PushTokenDebugLog';
+import { buildPushTokenDebugLogLine, shouldLogPushTokenDiagnostics } from './PushTokenDebugLog';
 
 const LOG_TAG: string = '[ArkDO][HarmonyPush]';
 
@@ -12,7 +12,7 @@ export class HarmonyPushTokenProvider implements PushTokenProvider {
     try {
       const token: string = await pushService.getToken();
       Log.i(`${LOG_TAG} getToken ok tokenLength=${token.length}`);
-      if (shouldLogFullPushToken()) {
+      if (shouldLogPushTokenDiagnostics()) {
         Log.i(buildPushTokenDebugLogLine(LOG_TAG, token, true));
       }
       return token;

@@ -389,7 +389,7 @@ export struct UserAvatar {
    *
    * ## 两条路都保留退路
    * 首选那条失败后自动改走另一条(triedNative / triedBridge 记账,换候选时复位)。
-   * meta.discourse.org 就需要这个:头像 URL 在自己域名下(首选走桥),却 302 到不回 CORS 头的
+   * 例如头像 URL 在主站域名下(首选走桥),却 302 到不回 CORS 头的
    * global.discourse-cdn.com,桥必然失败 —— 得能退回原生。两条都失败才换下一个候选。
    */
   private avatarRoute(): string {

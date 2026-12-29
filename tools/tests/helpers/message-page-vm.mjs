@@ -1,4 +1,4 @@
-import { readEts, lower, uiFixture } from './arkui-vm.mjs';
+import { readEts, lower, method, uiFixture } from './arkui-vm.mjs';
 
 export const flushMessages = () => new Promise(resolve => setImmediate(resolve));
 export const deferredMessages = () => {
@@ -38,6 +38,7 @@ export function messagePageFixture(name, options = {}) {
     ForEach(items, render, key) { for (let i = 0; i < items.length; i++) { if (key) keys.push(key(items[i], i)); render(items[i], i); } }
   });
   f.load('common/theme/Metrics');
+  f.load('common/theme/ThemeAccent');
   for (const key of ['HdsNavigationTitleMode', 'NavigationMode', 'LayoutSafeAreaType', 'LayoutSafeAreaEdge',
     'ImmersiveLightArea', 'SymbolRenderingStrategy', 'TextAlign', 'TouchType', 'Axis', 'HitTestMode']) {
     f.context[key] = new Proxy({}, { get: (_, k) => k });
@@ -45,6 +46,11 @@ export function messagePageFixture(name, options = {}) {
   for (const key of ['HdsNavigation', 'List', 'ListItem', 'Refresh', 'ChoiceChip', 'UserAvatar', 'ListFooter',
     'LoadStateView', 'FaIconView', 'Circle', 'NotificationListItem', 'NotificationPage', 'MessageInboxPage', 'FollowersListPage']) {
     f.context[key] = f.component(key);
+  }
+  if (name === 'MessageCenterPage') {
+    const build = lower(method(readEts('views/components/GuestLoginCard'), 'build'));
+    const Card = f.run(`class Card { ${build} }; Card`);
+    f.context.GuestLoginCard = props => Object.assign(new Card(), { accent: f.run('DEFAULT_ACCENT') }, props).build();
   }
   const listItemGroup = f.component('ListItemGroup');
   f.context.ListItemGroup = (props, child) => listItemGroup(props, () => { props.header?.call(page); child?.(); });

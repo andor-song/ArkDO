@@ -9,20 +9,23 @@ import { extractAttr, hasClassContaining } from './html/HtmlAttrs';
 const EMOJI_PATH_PREFIX: string = '/images/emoji/';
 
 export function decodeHtmlEntities(text: string): string {
-  return (text ? text : '')
-    .replace(/&nbsp;/g, ' ')
-    .replace(/&amp;/g, '&')
-    .replace(/&lt;/g, '<')
-    .replace(/&gt;/g, '>')
-    .replace(/&quot;/g, '"')
-    .replace(/&#39;/g, "'")
-    .replace(/&#x([0-9a-fA-F]+);/g, (_match: string, hex: string): string => {
-      const code: number = parseInt(hex, 16);
-      return isNaN(code) ? '' : String.fromCharCode(code);
-    })
-    .replace(/&#([0-9]+);/g, (_match: string, dec: string): string => {
-      const code: number = parseInt(dec, 10);
-      return isNaN(code) ? '' : String.fromCharCode(code);
+  return (text ? text : '').replace(/&(?:nbsp|amp|lt|gt|quot|apos|#[xX][0-9a-fA-F]+|#[0-9]+);/g,
+    (entity: string): string => {
+      switch (entity) {
+        case '&nbsp;': return ' ';
+        case '&amp;': return '&';
+        case '&lt;': return '<';
+        case '&gt;': return '>';
+        case '&quot;': return '"';
+        case '&apos;': return "'";
+        default:
+          const isHex: boolean = entity[2] === 'x' || entity[2] === 'X';
+          const code: number = parseInt(entity.slice(isHex ? 3 : 2, -1), isHex ? 16 : 10);
+          if (!Number.isFinite(code) || code === 0 || code > 0x10ffff || (code >= 0xd800 && code <= 0xdfff)) {
+            return '\uFFFD';
+          }
+          return String.fromCodePoint(code);
+      }
     });
 }
 

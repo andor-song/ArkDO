@@ -1,3 +1,4 @@
+import { DEFAULT_ACCENT, THEME_ACCENT_KEY, ThemeAccent } from '../../common/theme/ThemeAccent';
 import { SessionEventBus } from '../../services/session/SessionEventBus';
 import { CurrentSite } from '../../services/site/CurrentSite';
 import { HdsNavigation, HdsNavigationTitleMode } from '@kit.UIDesignKit';
@@ -25,6 +26,7 @@ import { buildImmersiveTitleBarStyle } from '../../common/ui/ImmersiveTitleBarSt
  */
 @Component
 export struct ProfileEditPage {
+  @StorageProp(THEME_ACCENT_KEY) private accent: ThemeAccent = DEFAULT_ACCENT;
   // 窗口常驻全屏布局:内容层自行避让状态栏(背景层已天然铺满整屏,含状态栏条)。
   @StorageProp(SYS_TOP_INSET_KEY) private sysTopInset: number = 0;
   bridge: ArkWebNetworkBridge = new ArkWebNetworkBridge();
@@ -281,7 +283,7 @@ export struct ProfileEditPage {
             LoadingProgress()
               .width(18)
               .height(18)
-              .color($r('app.color.ld_accent'))
+              .color(this.accent.color)
             Text('正在加载资料…')
               .fontSize(13)
               .fontColor($r('app.color.text_secondary'))
@@ -297,7 +299,7 @@ export struct ProfileEditPage {
               .fontColor($r('app.color.text_primary'))
             Button('重试', { type: ButtonType.Normal })
               .fontSize(14)
-              .fontColor($r('app.color.brand'))
+              .fontColor(this.accent.color)
               .backgroundColor($r('app.color.surface_muted'))
               .borderRadius(18)
               .margin({ top: 12 })
@@ -353,7 +355,7 @@ export struct ProfileEditPage {
         }
         Text(this.avatarUploading ? '上传中…' : '更换头像')
           .fontSize(13)
-          .fontColor($r('app.color.brand'))
+          .fontColor(this.accent.color)
           .margin({ left: 12 })
       }
       .layoutWeight(1)
@@ -435,7 +437,7 @@ export struct ProfileEditPage {
       .fontSize(16)
       .fontWeight(FontWeight.Medium)
       .fontColor(Color.White)
-      .backgroundColor($r('app.color.brand'))
+      .backgroundColor(this.accent.fill)
       .borderRadius(24)
       .margin({ top: CARD_GAP + 4 })
       .enabled(this.canSave())

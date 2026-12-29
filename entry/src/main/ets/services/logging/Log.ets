@@ -1,20 +1,48 @@
 import { FileLogger } from './FileLogger';
 
-// 日志门面:同时输出到 hilog(经 console→hilog,插线调试可见)与本机文件(FileLogger 落盘,可从设置导出)。
-// ArkTS 禁止重写 console 方法(arkts-no-method-reassignment),故全项目改用本门面取代直接 console 调用。
+// 两个输出共用白名单。业务字符串可能含网址、用户内容或多行异常，不能只替换已知关键词。
+const SAFE_EVENT: RegExp = /^\[ArkDO\]\[(?:Network|Login|ChallengePage)\] (?:(?:GET|POST|PUT|DELETE|PATCH|UPLOAD) response status=[1-5][0-9]{2}|http error status=[1-5][0-9]{2}|load error code=-?[0-9]{1,5}|page begin|page end|request failed|request timeout|challenge required)$/;
+const COMPONENT: RegExp = /^\[ArkDO\]\[(Network|Login|ChallengePage|Crash|Startup|EntryAbility|Doh|Diag|Session|WebSession|Push|Image|Audio|Video|Upload|Download|Chat|Draft|Settings)\]/;
+
 export class Log {
   static i(message: string): void {
-    console.info(message);
-    FileLogger.append('I', message);
+    Log.write('I', message);
   }
 
   static w(message: string): void {
-    console.warn(message);
-    FileLogger.append('W', message);
+    Log.write('W', message);
   }
 
   static e(message: string): void {
-    console.error(message);
-    FileLogger.append('E', message);
+    Log.write('E', message);
+  }
+
+  private static write(level: string, message: string): void {
+    let summary: string = '';
+    if (message.length <= 96 && SAFE_EVENT.test(message)) {
+      summary = message;
+    } else {
+      // 不复制自由文本。未知的普通事件直接忽略；异常只标记模块和类别。
+      const prefix: string = message.substring(0, 120);
+      const component: RegExpMatchArray | null = prefix.match(COMPONENT);
+      const tag: string = component ? component[0] : '[ArkDO][App]';
+      if (/timeout|timed out/i.test(prefix)) {
+        summary = `${tag} timeout`;
+      } else if (level === 'E' || /failed|failure|error|reject/i.test(prefix)) {
+        summary = `${tag} error`;
+      } else if (level === 'W') {
+        summary = `${tag} warning`;
+      } else {
+        return;
+      }
+    }
+    if (level === 'I') {
+      console.info(summary);
+    } else if (level === 'W') {
+      console.warn(summary);
+    } else {
+      console.error(summary);
+    }
+    FileLogger.append(level, summary);
   }
 }

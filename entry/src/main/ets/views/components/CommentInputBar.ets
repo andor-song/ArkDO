@@ -1,3 +1,4 @@
+import { DEFAULT_ACCENT, THEME_ACCENT_KEY, ThemeAccent } from '../../common/theme/ThemeAccent';
 import { curves, FrameCallback, KeyboardAvoidMode, UIContext } from '@kit.ArkUI';
 import window from '@ohos.window';
 import { common } from '@kit.AbilityKit';
@@ -13,7 +14,7 @@ import {
 import { COMPOSER_GEOMETRY_ID } from '../pages/ComposerPage';
 import { showToast as promptToast } from '../../common/utils/Toast';
 import { SYS_BOTTOM_INSET_KEY } from '../../common/utils/ImmersiveWindow';
-import { BRAND_BLUE, ON_DARK_FG, SCRIM } from '../../common/theme/Palette';
+import { ON_DARK_FG, SCRIM } from '../../common/theme/Palette';
 import { IMMERSIVE_PANEL_BLUR_RADIUS } from '../../common/ui/ImmersiveLightMaterial';
 import { EditState, insertText } from '../../utils/markdownInsert';
 import { User } from '../../models/User';
@@ -37,8 +38,6 @@ import {
   shouldShowCommentInputPlaceholder
 } from './CommentInputPresentation';
 
-// Discourse 经典蓝，作回复按钮背景（rgb(0,136,204)）。页面的悬浮回复按钮也复用此色。
-export const REPLY_BLUE: string = BRAND_BLUE;
 // 输入框最小/最高高度：低于最小高度不再缩，超过最高高度 TextArea 内部滚动。
 // 最小高度给足竖向空间，避免光标上下被截。
 const INPUT_MIN_HEIGHT: number = COMMENT_INPUT_SINGLE_LINE_HEIGHT;
@@ -74,6 +73,7 @@ class CommentInputNextFrameTask extends FrameCallback {
 // - 键盘收起时输入条底部叠加底部安全区内边距贴 Home 条之上；键盘弹起时上移键盘高度、收掉这段内边距。
 @Component
 export struct CommentInputBar {
+  @StorageProp(THEME_ACCENT_KEY) private accent: ThemeAccent = DEFAULT_ACCENT;
   onClose: () => void = () => {};
   // 输入框占位文字：回复话题为「回复当前话题」，回复某楼为「回复<昵称>」，由页面传入。
   placeholder: string = '写下你的评论…';
@@ -123,6 +123,7 @@ export struct CommentInputBar {
   // 订阅窗口统一的导航指示区高度（vp），随旋转/窗口变化更新。
   @StorageProp(SYS_BOTTOM_INSET_KEY) private bottomInset: number = 0;
   private winClass?: window.Window = undefined;
+  private mountId: number = 0;
   private focusTimer: number = -1;
   private lastKeyboardHeight: number = EMOJI_PANEL_DEFAULT_HEIGHT;
   private selectionStart: number = 0;
@@ -158,6 +159,8 @@ export struct CommentInputBar {
   };
 
   aboutToAppear(): void {
+    const mount: number = ++this.mountId;
+    this.isSubmitting = false;
     this.appearTimeMs = Date.now();
     // 富文本编辑器要靠短码索引还原草稿里的表情。索引由 EmojiCatalogService 按站点异步拉取
     // 并缓存(冷启动即从磁盘装上),这里只用已加载的结果 —— 万一还没到,草稿里的表情短码会
@@ -174,35 +177,63 @@ export struct CommentInputBar {
     this.getUIContext().setKeyboardAvoidMode(KeyboardAvoidMode.NONE);
 
     window.getLastWindow(this.getUIContext().getHostContext() as common.Context).then((win: window.Window) => {
-      this.winClass = win;
+      if (mount !== this.mountId) {
+        return;
+      }
       // 内联挂载时 getLastWindow 即主窗口，键盘避让事件能稳定收到。
       win.on('avoidAreaChange', this.onAvoidAreaChange);
+      this.winClass = win;
     }).catch(() => {
       // 拿不到 window 时退化为不偏移（输入条仍在底部），不影响输入本身。
     });
   }
 
   aboutToDisappear(): void {
+    this.mountId++;
+    this.clearMentionTimer();
+    this.mentionSeq++;
+    this.heightRefreshPending = false;
+    this.richEditorReady = false;
+    this.cancelFocus();
+    if (this.winClass) {
+      try {
+        this.winClass.off('avoidAreaChange', this.onAvoidAreaChange);
+      } catch (error) {
+        // 窗口可能已销毁，仍需还原避让模式。
+      }
+      this.winClass = undefined;
+    }
+    this.getUIContext().setKeyboardAvoidMode(KeyboardAvoidMode.OFFSET);
+  }
+
+  private cancelFocus(): void {
     if (this.focusTimer >= 0) {
       clearTimeout(this.focusTimer);
       this.focusTimer = -1;
     }
-    if (this.winClass) {
-      this.winClass.off('avoidAreaChange', this.onAvoidAreaChange);
-      this.winClass = undefined;
-    }
-    // 还原默认避让模式，避免影响后续其它页面的输入场景。
-    this.getUIContext().setKeyboardAvoidMode(KeyboardAvoidMode.OFFSET);
   }
 
-  private focusInput(): void {
-    // 挂载后主动请求焦点弹出软键盘。
+  private focusInput(restoreSelection: boolean = false): void {
+    this.cancelFocus();
+    const mount: number = this.mountId;
     this.focusTimer = setTimeout(() => {
+      if (mount !== this.mountId) {
+        return;
+      }
+      this.focusTimer = -1;
       this.getUIContext().getFocusController().requestFocus(INPUT_FOCUS_ID);
-    }, 200);
+      if (restoreSelection) {
+        if (this.richEmojiMode && this.richEditorReady) {
+          this.richController.setSelection(this.selectionStart, this.selectionEnd);
+        } else {
+          this.textController.setTextSelection(this.selectionStart, this.selectionEnd);
+        }
+      }
+    }, restoreSelection ? 60 : 200);
   }
 
   private hideKeyboard(): void {
+    this.cancelFocus();
     // 让编辑器正常失焦并由 ArkUI 收起键盘；保留焦点会导致后续 requestFocus 成为空操作。
     if (this.richEmojiMode && this.richEditorReady) {
       const selection: [number, number] = this.richController.getSelection().selection;
@@ -216,14 +247,7 @@ export struct CommentInputBar {
 
   private showSystemKeyboard(): void {
     // 不在这里提前卸载表情面板；onAvoidAreaChange 收到系统键盘高度后再完成替换。
-    setTimeout(() => {
-      this.getUIContext().getFocusController().requestFocus(INPUT_FOCUS_ID);
-      if (this.richEmojiMode && this.richEditorReady) {
-        this.richController.setSelection(this.selectionStart, this.selectionEnd);
-      } else {
-        this.textController.setTextSelection(this.selectionStart, this.selectionEnd);
-      }
-    }, 60);
+    this.focusInput(true);
   }
 
   private toggleEmojiKeyboard(): void {
@@ -300,6 +324,7 @@ export struct CommentInputBar {
       return;
     }
     this.isSubmitting = true;
+    const mount: number = this.mountId;
     const typingMs: number = this.firstTypeTimeMs > 0 ? Date.now() - this.firstTypeTimeMs : 0;
     const composerMs: number = this.appearTimeMs > 0 ? Date.now() - this.appearTimeMs : 0;
     let ok: boolean = false;
@@ -308,8 +333,11 @@ export struct CommentInputBar {
     } catch (error) {
       ok = false;
     }
+    if (mount !== this.mountId) {
+      return;
+    }
     this.isSubmitting = false;
-    if (ok) {
+    if (ok && this.text.trim() === trimmed) {
       this.text = '';
       this.onClose();
     }
@@ -333,8 +361,17 @@ export struct CommentInputBar {
     if (this.firstTypeTimeMs === 0) {
       this.firstTypeTimeMs = Date.now();
     }
-    setTimeout(() => {
+    this.afterTextUpdate(() => {
       this.textController.setTextSelection(next.selectionStart, next.selectionEnd);
+    });
+  }
+
+  private afterTextUpdate(action: () => void): void {
+    const mount: number = this.mountId;
+    setTimeout(() => {
+      if (mount === this.mountId) {
+        action();
+      }
     }, 0);
   }
 
@@ -350,12 +387,13 @@ export struct CommentInputBar {
   // 打字时按「光标前是不是 @提及」决定要不要联想。防抖 250ms:边打边搜会把请求打成串。
   private scheduleMentionQuery(text: string, caret: number): void {
     this.clearMentionTimer();
+    this.mentionSeq++;
+    this.mentionSuggestions = [];
     if (this.searchUsers === undefined) {
       return;
     }
     const context: MentionContext | undefined = mentionQueryAt(text, caret);
     if (context === undefined) {
-      this.mentionSuggestions = [];
       return;
     }
     this.mentionTimer = setTimeout(() => {
@@ -369,14 +407,15 @@ export struct CommentInputBar {
     if (search === undefined) {
       return;
     }
-    this.mentionSeq++;
     const seq: number = this.mentionSeq;
-    const users: User[] = await search(term);
-    // 丢弃过期响应:后发先至会把旧结果盖上来。
-    if (seq !== this.mentionSeq) {
-      return;
+    try {
+      const users: User[] = await search(term);
+      if (seq === this.mentionSeq) {
+        this.mentionSuggestions = users;
+      }
+    } catch (error) {
+      // 联想失败不打断输入，下次键入时重试。
     }
-    this.mentionSuggestions = users;
   }
 
   private applyMention(username: string): void {
@@ -392,9 +431,9 @@ export struct CommentInputBar {
     this.onTextChange(next.text);
     this.mentionSuggestions = [];
     // 光标放到替换后的位置:与表情插入同一手法(等一帧,让 TextArea 先吃到新文本)。
-    setTimeout(() => {
+    this.afterTextUpdate(() => {
       this.textController.setTextSelection(next.caret, next.caret);
-    }, 0);
+    });
   }
 
   private onWillDeleteText(value: DeleteValue): boolean {
@@ -414,9 +453,9 @@ export struct CommentInputBar {
     this.selectionEnd = result.caret;
     this.onTextChange(result.text);
     this.warnIfOverMaxChars();
-    setTimeout(() => {
+    this.afterTextUpdate(() => {
       this.textController.caretPosition(result.caret);
-    }, 0);
+    });
     return false;
   }
 
@@ -653,8 +692,15 @@ export struct CommentInputBar {
       return;
     }
     this.heightRefreshPending = true;
+    const mount: number = this.mountId;
     this.getUIContext().postFrameCallback(new CommentInputNextFrameTask(() => {
+      if (mount !== this.mountId) {
+        return;
+      }
       this.getUIContext().postFrameCallback(new CommentInputNextFrameTask(() => {
+        if (mount !== this.mountId) {
+          return;
+        }
         this.heightRefreshPending = false;
         this.measureRichEditorHeight();
       }));
@@ -751,8 +797,8 @@ export struct CommentInputBar {
             ForEach(this.mentionSuggestions, (user: User) => {
               Text(`@${user.username}`)
                 .fontSize(12)
-                .fontColor($r('app.color.brand'))
-                .backgroundColor($r('app.color.info_soft_bg'))
+                .fontColor(this.accent.color)
+                .backgroundColor(this.accent.surface)
                 .borderRadius(12)
                 .padding({ left: 8, right: 8, top: 4, bottom: 4 })
                 .onClick(() => {
@@ -936,7 +982,7 @@ export struct CommentInputBar {
           }
           .width(40)
           .height(40)
-          .backgroundColor(REPLY_BLUE)
+          .backgroundColor(this.accent.fill)
           .opacity(this.canSubmit() ? 1 : 0.5)
           .onClick(() => {
             this.submit();

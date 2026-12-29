@@ -1,5 +1,7 @@
+import { DEFAULT_ACCENT, THEME_ACCENT_KEY, ThemeAccent } from '../../common/theme/ThemeAccent';
 import webview from '@ohos.web.webview';
 import { common } from '@kit.AbilityKit';
+import { AppConstants } from '../../common/constants/AppConstants';
 import { curves, KeyboardAvoidMode } from '@kit.ArkUI';
 import {
   HdsNavigation,
@@ -32,6 +34,7 @@ import { DraftService, SaveTopicDraftInput } from '../../services/draft/DraftSer
 import { DraftEventBus } from '../../services/draft/DraftEventBus';
 import { DraftPublishRaceGuard } from '../../services/draft/DraftPublishRaceGuard';
 import { DraftTagRef } from '../../models/Draft';
+import { DraftRecoveryOwner, DraftRecoveryStore } from '../../services/draft/DraftRecoveryStore';
 import { PostRichContent } from '../components/PostRichContent';
 import { applyAction, EditState, MdAction } from '../../utils/markdownInsert';
 import { showToast as promptToast, TOAST_SHORT_MS } from '../../common/utils/Toast';
@@ -76,13 +79,14 @@ enum ComposerMode {
   Preview = 'preview'
 }
 
-// 新主题编辑器跨离页实例共用保存队列。失败快照只驻内存，按站点/会话/续写 key 隔离。
+// 新主题编辑器跨离页实例共用保存队列；失败快照同时按站点和账号保存在本机。
 class ComposerDraftState {
   draftKey: string = '';
   entryKey: string = '';
   sequence: number = 0;
   pending?: SaveTopicDraftInput;
   recovery?: SaveTopicDraftInput;
+  recoveryOwner?: DraftRecoveryOwner;
   inFlight: Promise<void> | null = null;
   published: boolean = false;
   publishPending: boolean = false;
@@ -99,6 +103,7 @@ let composerDraftTimestamp: number = 0;
 // 图片上传与预览编译各自内聚在本页(隐藏 Web 跑 markdown-it、UploadService 走 host webview 传图)。
 @Component
 export struct ComposerPage {
+  @StorageProp(THEME_ACCENT_KEY) private accent: ThemeAccent = DEFAULT_ACCENT;
   // 窗口常驻全屏:根列自行避让状态栏 + 底部手势条(统一读 ImmersiveWindow 冻结的 inset,
   // 沉浸式全屏下 TYPE_SYSTEM 底部为 0,须用按 TYPE_NAVIGATION_INDICATOR 算的底部 inset)。
   @StorageProp(SYS_TOP_INSET_KEY) private sysTopInset: number = 0;
@@ -207,6 +212,7 @@ export struct ComposerPage {
   // 「真的删掉了一行」递减,这份记账没有读者。
   // 发表成功后置真:阻止收尾的补存把已删的草稿又写回来。
   private draftPublished: boolean = false;
+  private composerActive: boolean = false;
   // 发表与草稿保存的时序判定(与 TopicDetailPage 同一个坑:POST /drafts 在途 ∩ 用户点发送)。
   private draftRaceGuard: DraftPublishRaceGuard = new DraftPublishRaceGuard();
   // 在途的那次草稿保存。发表成功后先把它收干,删除才可能命中最新序号。
@@ -214,6 +220,8 @@ export struct ComposerPage {
   private draftOwnerEpoch: number = -1;
   private draftOwnerSession: number = -1;
   private sharedDraftState?: ComposerDraftState;
+  @Prop draftOwnerUserId: number = 0;
+  private localDraftWarningShown: boolean = false;
 
   @State private text: string = '';
   @State private mode: ComposerMode = ComposerMode.Edit;
@@ -263,6 +271,9 @@ export struct ComposerPage {
   private firstTypeTimeMs: number = 0;
 
   aboutToAppear(): void {
+    this.composerActive = true;
+    this.draftOwnerEpoch = CurrentSite.epoch;
+    this.draftOwnerSession = SessionEventBus.getCurrentVersion();
     this.appearTimeMs = Date.now();
     this.text = this.initialText;
     // 首帧就按「有键盘」布局:用展开瞬间传入的键盘高度做初值,工具栏直接落在键盘上方,
@@ -295,8 +306,9 @@ export struct ComposerPage {
     // 关掉系统整页避让,自己按键盘高度上移底部工具栏(内容区随之收缩),背后不整页跳动。
     this.getUIContext().setKeyboardAvoidMode(KeyboardAvoidMode.NONE);
     window.getLastWindow(this.getUIContext().getHostContext() as common.Context).then((win: window.Window) => {
-      this.winClass = win;
+      if (!this.composerActive) return;
       win.on('avoidAreaChange', this.onAvoidAreaChange);
+      this.winClass = win;
     }).catch(() => {
       // 拿不到 window 时退化为不上移(工具栏仍在底部),不影响编辑本身。
     });
@@ -306,6 +318,8 @@ export struct ComposerPage {
   }
 
   aboutToDisappear(): void {
+    this.composerActive = false;
+    this.tagQuerySeq++;
     this.mdService.detach();
     // 卸载时清掉未触发的防抖计时器,免得回调在页面已销毁后触碰 @State。
     if (this.tagDebounceTimer !== -1) {
@@ -328,7 +342,11 @@ export struct ComposerPage {
       // 收键盘失败不影响关闭。
     }
     if (this.winClass) {
-      this.winClass.off('avoidAreaChange', this.onAvoidAreaChange);
+      try {
+        this.winClass.off('avoidAreaChange', this.onAvoidAreaChange);
+      } catch (error) {
+        // 窗口已销毁时也要还原避让模式。
+      }
       this.winClass = undefined;
     }
     this.getUIContext().setKeyboardAvoidMode(KeyboardAvoidMode.OFFSET);
@@ -339,7 +357,7 @@ export struct ComposerPage {
   }
 
   private canSubmit(): boolean {
-    if (this.isSubmitting || this.trimmedLength() < this.minChars) {
+    if (this.isSubmitting || this.isUploading || this.draftPublished || this.trimmedLength() < this.minChars) {
       return false;
     }
     // 发帖还得有标题、选了分类、至少一个标签。标题的长度下限不在本地猜(站点 min_topic_title_length
@@ -413,9 +431,17 @@ export struct ComposerPage {
     }
     this.draftDirty = true;
     if (this.sharedDraftState) {
+      const owner = this.sharedDraftState.recoveryOwner;
       if (this.draftHasContent()) {
-        this.sharedDraftState.recovery = this.captureDraftInput();
+        const snapshot = this.captureDraftInput();
+        this.sharedDraftState.recovery = snapshot;
+        if (owner && !DraftRecoveryStore.save(owner, snapshot) && !this.localDraftWarningShown) {
+          this.localDraftWarningShown = true;
+          promptToast(this.getUIContext(), '本机草稿保存失败，请先保留编辑器中的内容', TOAST_SHORT_MS);
+        }
       } else {
+        const previous = this.sharedDraftState.recovery;
+        if (owner && previous) DraftRecoveryStore.clear(owner, previous);
         this.sharedDraftState.recovery = undefined;
         this.sharedDraftState.pending = undefined;
       }
@@ -434,9 +460,9 @@ export struct ComposerPage {
   }
 
   private bindDraftState(): void {
-    this.draftOwnerEpoch = CurrentSite.epoch;
-    this.draftOwnerSession = SessionEventBus.getCurrentVersion();
-    const key: string = `${this.draftOwnerEpoch}:${this.draftOwnerSession}:${this.initialDraftKey || 'new'}`;
+    const recoverySlot: string = this.initialDraftKey || 'new_topic_recovery_slot';
+    const prefix: string = `${this.draftOwnerEpoch}:${this.draftOwnerSession}:${this.draftOwnerUserId}:`;
+    const key: string = `${prefix}${recoverySlot}`;
     let state: ComposerDraftState | undefined = composerDraftEntries.get(key);
     if (state === undefined) {
       // 新内容先恢复；它保存成功后，较早的失败发布仍能从原入口恢复，不能被新槽覆盖丢失。
@@ -454,7 +480,7 @@ export struct ComposerPage {
       // 任何入口在发布/清理期间重新编辑都使用新服务器 key，旧 DELETE 只能命中旧草稿。
       state.draftKey = needsSeparateKey ? '' : this.draftKey;
       state.sequence = needsSeparateKey ? 0 : this.draftSequence;
-      if (state.draftKey.length > 0) composerDraftStates.set(key, state);
+      if (state.draftKey.length > 0) composerDraftStates.set(`${prefix}${state.draftKey}`, state);
     }
     composerDraftEntries.set(key, state);
     if (this.initialDraftKey.length > 0 && state.draftKey === this.initialDraftKey &&
@@ -463,6 +489,16 @@ export struct ComposerPage {
     }
     this.sharedDraftState = state;
     this.draftRaceGuard = state.guard;
+    const owner: DraftRecoveryOwner = { baseUrl: AppConstants.BASE_URL, userId: this.draftOwnerUserId, draftKey: recoverySlot };
+    if (!state.recoveryOwner) state.recoveryOwner = owner;
+    const recovered: SaveTopicDraftInput | undefined = !state.recovery && !needsSeparateKey
+      ? DraftRecoveryStore.read(owner) : undefined;
+    if (recovered) {
+      state.draftKey = recovered.draftKey;
+      state.sequence = recovered.sequence;
+      composerDraftStates.set(`${prefix}${state.draftKey}`, state);
+      state.recovery = recovered;
+    }
     this.draftKey = state.draftKey;
     this.draftSequence = state.sequence;
     const saved: SaveTopicDraftInput | undefined = state.publishPending ? undefined : state.recovery;
@@ -478,19 +514,21 @@ export struct ComposerPage {
 
   private isDraftOwnerCurrent(): boolean {
     return CurrentSite.isCurrentEpoch(this.draftOwnerEpoch) &&
-      SessionEventBus.getCurrentVersion() === this.draftOwnerSession;
+      SessionEventBus.getCurrentVersion() === this.draftOwnerSession &&
+      this.sharedDraftState?.recoveryOwner?.userId === this.draftOwnerUserId;
   }
 
   private captureDraftInput(): SaveTopicDraftInput {
     const state: ComposerDraftState = this.sharedDraftState!;
+    const prefix: string = `${this.draftOwnerEpoch}:${this.draftOwnerSession}:${this.draftOwnerUserId}:`;
     if (state.draftKey.length === 0) {
       do {
         composerDraftTimestamp = Math.max(Date.now(), composerDraftTimestamp + 1);
         state.draftKey = `new_topic_${composerDraftTimestamp}`;
-      } while (composerDraftStates.has(`${this.draftOwnerEpoch}:${this.draftOwnerSession}:${state.draftKey}`));
+      } while (composerDraftStates.has(`${prefix}${state.draftKey}`));
     }
     // 首页的新主题与草稿箱的显式续写入口必须指向同一状态，避免另起保存/覆盖失败恢复。
-    composerDraftStates.set(`${this.draftOwnerEpoch}:${this.draftOwnerSession}:${state.draftKey}`, state);
+    composerDraftStates.set(`${prefix}${state.draftKey}`, state);
     this.draftKey = state.draftKey;
     return {
       draftKey: state.draftKey,
@@ -513,6 +551,7 @@ export struct ComposerPage {
     // 先拍完整快照再排队；关闭时不得因为前一笔正在保存而吞掉这次输入。
     const snapshot: SaveTopicDraftInput = this.captureDraftInput();
     state.recovery = snapshot;
+    if (state.recoveryOwner) DraftRecoveryStore.save(state.recoveryOwner, snapshot);
     if (state.guard.isSuppressed()) return state.inFlight ?? Promise.resolve();
     state.pending = snapshot;
     this.draftDirty = false;
@@ -555,7 +594,10 @@ export struct ComposerPage {
       state.sequence = result.data;
       this.draftSequence = result.data;
       // 旧保存只能释放自己的快照，不能抹掉另一实例刚输入/排队的内容。
-      if (state.recovery === input) state.recovery = undefined;
+      if (state.recovery === input && !state.publishPending) {
+        state.recovery = undefined;
+        if (state.recoveryOwner) DraftRecoveryStore.clear(state.recoveryOwner, input);
+      }
     }
   }
 
@@ -564,6 +606,7 @@ export struct ComposerPage {
     this.draftPublished = true;
     const state: ComposerDraftState | undefined = this.sharedDraftState;
     if (state !== undefined) {
+      if (state.recoveryOwner && state.recovery) DraftRecoveryStore.clear(state.recoveryOwner, state.recovery);
       state.published = true;
       state.publishPending = false;
       state.pending = undefined;
@@ -668,9 +711,12 @@ export struct ComposerPage {
     this.text = next.text;
     this.selStart = next.selectionStart;
     this.selEnd = next.selectionEnd;
+    // 程序赋值不依赖 TextArea.onChange，格式化也要立即写入本机草稿。
+    this.onTextChange(next.text);
+    this.scheduleDraftSave();
     // 下一帧再定位(等 TextArea 收到新文本),避免旧长度下 setTextSelection 越界。
     setTimeout(() => {
-      this.textController.setTextSelection(next.selectionStart, next.selectionEnd);
+      if (this.composerActive) this.textController.setTextSelection(next.selectionStart, next.selectionEnd);
     }, 0);
   }
 
@@ -770,6 +816,7 @@ export struct ComposerPage {
     // 等级门前置:Discourse 对非 TL1+ 的附件数上限是 newuser_max_attachments(默认 0),
     // 拦在这里免得用户传完整个文件才在发帖时吃 422。等级未知时放行,由服务端裁决。
     const settings: SiteUploadSettings = await SiteSettingsService.load(this.bridge!);
+    if (!this.canContinueUpload()) return;
     if (!LoginGate.canUploadAttachment(settings.newuserMaxAttachments)) {
       this.showToast('本站不允许新用户上传附件');
       return;
@@ -792,6 +839,7 @@ export struct ComposerPage {
     // onPlan 在探测完、真正开压前来一次(此时才知道要不要预警画质),onProgress 给百分比。
     const hooks: VideoTranscodeHooks = {
       onPlan: (plan: VideoTranscodePlan): void => {
+        if (!this.canContinueUpload()) return;
         this.compressPercent = 0;
         this.compressPass = 1;
         if (plan.willDegrade) {
@@ -799,10 +847,12 @@ export struct ComposerPage {
         }
       },
       onProgress: (percent: number, pass: number): void => {
+        if (!this.canContinueUpload()) return;
         this.compressPercent = percent;
         this.compressPass = pass;
       },
       onCompressed: (): void => {
+        if (!this.canContinueUpload()) return;
         this.compressPercent = -1;
       }
     };
@@ -817,6 +867,11 @@ export struct ComposerPage {
       });
   }
 
+  private canContinueUpload(): boolean {
+    return this.composerActive && !this.isSubmitting && !this.draftPublished &&
+      CurrentSite.isCurrentEpoch(this.draftOwnerEpoch) && SessionEventBus.getCurrentVersion() === this.draftOwnerSession;
+  }
+
   /**
    * 逐个上传并在光标处插入结果。上传中置灰工具栏上传按钮 + 盖遮罩。
    *
@@ -826,7 +881,7 @@ export struct ComposerPage {
   private async runUploadBatch(uris: string[], label: string,
     upload: (uri: string) => Promise<UploadOutcome>,
     snippetOf: (file: UploadedFile, uri: string) => string): Promise<void> {
-    if (uris.length === 0) {
+    if (uris.length === 0 || this.isUploading || !this.canContinueUpload()) {
       return;
     }
     this.isUploading = true;
@@ -844,6 +899,7 @@ export struct ComposerPage {
     try {
       for (let i: number = 0; i < uris.length; i++) {
         const outcome: UploadOutcome = await upload(uris[i]);
+        if (!this.canContinueUpload()) return;
         const file: UploadedFile | undefined = outcome.file;
         if (file) {
           const snippet: string = snippetOf(file, uris[i]);
@@ -853,6 +909,8 @@ export struct ComposerPage {
           const caret: number = head.length + snippet.length;
           this.selStart = caret;
           this.selEnd = caret;
+          this.onTextChange(this.text);
+          this.scheduleDraftSave();
         } else {
           const reason: string = outcome.error !== undefined ? outcome.error : `${label}上传失败`;
           // 空串是「用户自己取消的」约定信号:不提示,也不再继续这一批。
@@ -872,12 +930,14 @@ export struct ComposerPage {
         firstError = `${label}上传失败`;
       }
     } finally {
-      this.isUploading = false;
-      this.uploadTotal = 0;
-      this.uploadDone = 0;
-      this.compressPercent = -1;
+      if (this.composerActive) {
+        this.isUploading = false;
+        this.uploadTotal = 0;
+        this.uploadDone = 0;
+        this.compressPercent = -1;
+      }
     }
-    if (firstError.length > 0) {
+    if (firstError.length > 0 && this.canContinueUpload()) {
       this.showToast(firstError);
     }
   }
@@ -956,6 +1016,7 @@ export struct ComposerPage {
       return;
     }
     this.isSubmitting = true;
+    const submittedText: string = this.text.trim();
     const typingMs: number = this.firstTypeTimeMs > 0 ? Date.now() - this.firstTypeTimeMs : 0;
     const composerMs: number = this.appearTimeMs > 0 ? Date.now() - this.appearTimeMs : 0;
     // 起点立在请求之前:在途的草稿保存回包时能认出自己跨过了发表,新的保存也先挡一手。
@@ -964,31 +1025,41 @@ export struct ComposerPage {
         this.isSubmitting = false;
         return;
       }
-      if (this.sharedDraftState) this.sharedDraftState.publishPending = true;
+      if (this.sharedDraftState) {
+        const snapshot = this.captureDraftInput();
+        this.sharedDraftState.recovery = snapshot;
+        if (this.sharedDraftState.recoveryOwner) DraftRecoveryStore.save(this.sharedDraftState.recoveryOwner, snapshot);
+        this.sharedDraftState.publishPending = true;
+      }
       this.draftRaceGuard.beginPublish();
     }
     let ok: boolean = false;
     try {
       ok = this.composeTopic
-        ? await this.onSubmitTopic(this.title.trim(), this.categoryId, this.text.trim(), this.selectedTags.map((t: TagSuggestion) => t.name), typingMs, composerMs)
+        ? await this.onSubmitTopic(this.title.trim(), this.categoryId, submittedText, this.selectedTags.map((t: TagSuggestion) => t.name), typingMs, composerMs)
         : (this.composePrivateMessage
-          ? await this.onSubmitPrivateMessage(this.text.trim(), typingMs, composerMs)
-          : await this.onSubmit(this.text.trim(), typingMs, composerMs));
+          ? await this.onSubmitPrivateMessage(submittedText, typingMs, composerMs)
+          : await this.onSubmit(submittedText, typingMs, composerMs));
     } catch (error) {
       ok = false;
     }
-    this.isSubmitting = false;
     if (!ok && this.composeTopic) {
       // 没发出去:内容仍在框里等重试,草稿能力恢复。
       this.draftRaceGuard.noteUserEdit();
       if (this.sharedDraftState) this.sharedDraftState.publishPending = false;
       this.draftDirty = true;
     }
-    if (ok) {
-      // 已发出:删掉对应草稿,免得草稿列表里留一条已发布的。失败不拦关闭(草稿残留可手动删)。
-      if (this.composeTopic) {
+    if (ok && this.composeTopic) {
+      // 已确认发表。清理期间保持提交锁，删除失败也不能让用户误以为需要再次发表。
+      try {
         await this.deleteDraftAfterPublish();
+      } catch (error) {
+        Log.i(`${LOG_TAG} published topic draft cleanup interrupted`);
       }
+    }
+    if (!this.composerActive) return;
+    this.isSubmitting = false;
+    if (ok && (this.composeTopic || this.composePrivateMessage || this.text.trim() === submittedText)) {
       this.onBack();
     }
   }
@@ -1022,6 +1093,7 @@ export struct ComposerPage {
       }
       .width('100%')
       .height('100%')
+      .enabled(!this.isSubmitting || (!this.composeTopic && !this.composePrivateMessage))
       // 键盘弹起:底部留键盘高度让工具栏贴键盘上沿;收起:留底部安全区贴 Home 条之上。
       .padding({ top: this.sysTopInset, bottom: this.keyboardHeight > 0 ? this.keyboardHeight : this.sysBottomInset })
       .backgroundColor($r('app.color.page_bg'))
@@ -1055,7 +1127,7 @@ export struct ComposerPage {
               LoadingProgress()
                 .width(22)
                 .height(22)
-                .color($r('app.color.brand'))
+                .color(this.accent.color)
               Text(this.overlayLabel())
                 .fontSize(15)
                 .fontColor($r('app.color.text_primary'))
@@ -1253,13 +1325,13 @@ export struct ComposerPage {
           LoadingProgress()
             .width(20)
             .height(20)
-            .color($r('app.color.brand'))
+            .color(this.accent.color)
         } else {
           // 沿用原发送按钮的「可发送=品牌色、不可发送=弱化色」反馈。内容不完整时仍可点击,
           // 由 submit() 给出缺标题/分类/标签/字数的具体提示。
           SymbolGlyph($r('sys.symbol.paperplane_fill'))
             .fontSize(19)
-            .fontColor([this.canSubmit() ? $r('app.color.brand') : $r('app.color.text_faint')])
+            .fontColor([this.canSubmit() ? this.accent.color : $r('app.color.text_faint')])
         }
       }
       .width(40)
@@ -1267,7 +1339,7 @@ export struct ComposerPage {
       .padding(0)
       .backgroundColor(Color.Transparent)
       .borderRadius(10)
-      .enabled(!this.isSubmitting)
+      .enabled(!this.isSubmitting && !this.isUploading && !this.draftPublished)
       .onClick(() => {
         this.submit();
       })
@@ -1332,7 +1404,7 @@ export struct ComposerPage {
           Text(`@${this.recipientUsername}`)
             .fontSize(15)
             .fontWeight(FontWeight.Medium)
-            .fontColor($r('app.color.brand'))
+            .fontColor(this.accent.color)
             .margin({ left: 6, right: 6 })
           // 收件人只展示不可改:私信入口在他人主页,收件人即当前浏览对象。
           Text('(对方主页发起)')
@@ -1402,16 +1474,16 @@ export struct ComposerPage {
       }
       Text(tag.name)
         .fontSize(13)
-        .fontColor($r('app.color.brand'))
+        .fontColor(this.accent.color)
 
       SymbolGlyph($r('sys.symbol.xmark'))
         .fontSize(11)
-        .fontColor([$r('app.color.brand')])
+        .fontColor([this.accent.color])
         .renderingStrategy(SymbolRenderingStrategy.SINGLE)
         .margin({ left: 5 })
     }
     .padding({ left: 10, right: 9, top: 6, bottom: 6 })
-    .backgroundColor($r('app.color.info_soft_bg'))
+    .backgroundColor(this.accent.surface)
     .borderRadius(14)
     .margin({ right: 8, bottom: 8 })
     .onClick(() => {
@@ -1587,7 +1659,7 @@ export struct ComposerPage {
         Column() {
           if (this.tagLoading && this.tagResults.length === 0) {
             Row() {
-              LoadingProgress().width(20).height(20).color($r('app.color.brand'))
+              LoadingProgress().width(20).height(20).color(this.accent.color)
             }
             .width('100%')
             .height(80)
@@ -1631,7 +1703,7 @@ export struct ComposerPage {
         Row() {
           Text(tag.name)
             .fontSize(15)
-            .fontColor(this.isTagSelected(tag.id) ? $r('app.color.brand') : $r('app.color.text_primary'))
+            .fontColor(this.isTagSelected(tag.id) ? this.accent.color : $r('app.color.text_primary'))
             .fontWeight(this.isTagSelected(tag.id) ? FontWeight.Medium : FontWeight.Regular)
           Text(`×${tag.count}`)
             .fontSize(12)
@@ -1653,7 +1725,7 @@ export struct ComposerPage {
       if (this.isTagSelected(tag.id)) {
         SymbolGlyph($r('sys.symbol.checkmark'))
           .fontSize(16)
-          .fontColor([$r('app.color.brand')])
+          .fontColor([this.accent.color])
           .renderingStrategy(SymbolRenderingStrategy.SINGLE)
       }
     }
@@ -1689,7 +1761,7 @@ export struct ComposerPage {
       Text(p.category.name)
         .fontSize(p.isChild ? 14 : 15)
         .fontWeight(this.categoryId === p.category.id ? FontWeight.Medium : FontWeight.Regular)
-        .fontColor(this.categoryId === p.category.id ? $r('app.color.brand') : $r('app.color.text_primary'))
+        .fontColor(this.categoryId === p.category.id ? this.accent.color : $r('app.color.text_primary'))
         .layoutWeight(1)
         .maxLines(1)
         .textOverflow({ overflow: TextOverflow.Ellipsis })
@@ -1698,7 +1770,7 @@ export struct ComposerPage {
       if (this.categoryId === p.category.id) {
         SymbolGlyph($r('sys.symbol.checkmark'))
           .fontSize(16)
-          .fontColor([$r('app.color.brand')])
+          .fontColor([this.accent.color])
           .renderingStrategy(SymbolRenderingStrategy.SINGLE)
           .margin({ left: 6, right: p.isChild || !CategoryIndex.hasChildren(this.categories, p.category.id) ? 4 : 0 })
       }
@@ -1791,12 +1863,7 @@ export struct ComposerPage {
               return;
             }
             this.getUIContext().getFocusController().requestFocus(EDIT_FOCUS_ID);
-            // 抢焦点后立即请求显示软键盘保活:尽量抵消内联输入框失焦触发的收起动画,压平"收一点再弹"。
-            // 失败无害(requestFocus 本身也会弹键盘)。
-            try {
-              inputMethod.getController().showSoftKeyboard().catch(() => {});
-            } catch (err) {
-            }
+            // 普通应用由 TextArea 获焦触发键盘，不调用仅系统应用可用的 IME 显示接口。
           })
       } else {
         Scroll() {
@@ -1831,7 +1898,7 @@ export struct ComposerPage {
             LoadingProgress()
               .width(20)
               .height(20)
-              .color($r('app.color.brand'))
+              .color(this.accent.color)
             Text('正在生成预览…')
               .fontSize(14)
               .fontColor($r('app.color.text_secondary'))

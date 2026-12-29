@@ -1,6 +1,14 @@
 /**
- * 主题元数据编辑里的纯逻辑（不碰 UI / 网络，本地 harness 可直跑）。
+ * 主题元数据的纯逻辑（不碰 UI / 网络，本地 harness 可直跑）。
  */
+
+// Discourse 的 reply_count 不涵盖所有跟帖。总帖数包含首帖，最高楼号则可能有删楼留下的空缺。
+export function topicReplyTotal(postsCount?: number, replyCount?: number): number {
+  if (postsCount !== undefined && Number.isFinite(postsCount) && postsCount > 0) {
+    return postsCount - 1;
+  }
+  return replyCount !== undefined && Number.isFinite(replyCount) ? Math.max(0, replyCount) : 0;
+}
 
 /**
  * 把用户输入的标签串解析成标签名数组。

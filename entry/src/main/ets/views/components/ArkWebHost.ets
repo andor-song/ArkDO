@@ -9,7 +9,6 @@ import { WebSessionManager } from '../../services/web/WebSessionManager';
 import { WebResourceDiagnostics } from '../../services/web/WebResourceDiagnostics';
 import { REALTIME_TOPICS_ENABLED_STORAGE_KEY } from '../../services/realtime/RealtimeTopicsPrefs';
 import { CurrentSite } from '../../services/site/CurrentSite';
-import { ForumProvider } from '../../services/site/ForumProvider';
 
 const LOG_TAG: string = '[ArkDO][ArkWebHost]';
 // 冷启动看门狗:宿主首屏在此时长内仍未就绪(onErrorReceive 也没抓到,例如慢速僵死连接),
@@ -97,7 +96,7 @@ export struct ArkWebHost {
   }
 
   private isDiscourseHost(): boolean {
-    return this.activeHost && CurrentSite.isConfigured && ForumProvider.kind(CurrentSite.baseUrl) === 'discourse';
+    return this.activeHost && CurrentSite.isLinuxDo;
   }
 
   // 运行条件翻转(登录态/实时开关/前后台任一变化)：满足⇒注入长轮询(脚本幂等，controller 未就绪时

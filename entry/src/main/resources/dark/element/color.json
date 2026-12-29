@@ -18,7 +18,7 @@
     },
     {
       "name": "hds_floating_action_bg",
-      "value": "#332A2E33"
+      "value": "#BF26292E"
     },
     {
       "name": "hds_floating_action_highlight",
@@ -154,7 +154,7 @@
     },
     {
       "name": "reaction_count_fg",
-      "value": "#5C626B"
+      "value": "#A1A8B3"
     },
     {
       "name": "fill_subtle",
@@ -306,7 +306,7 @@
     },
     {
       "name": "tab_fg_off",
-      "value": "#6E6E72"
+      "value": "#A3A9B4"
     },
     {
       "name": "tab_badge",

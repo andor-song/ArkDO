@@ -18,6 +18,7 @@ export const FAB_GLASS_RADIUS_STORAGE_KEY: string = 'fabGlassRadius';
  * 下限取 4 而不是 0：0 等于「没有磨砂」，那是开关关掉该做的事，滑块滑到底还留一点材质，
  * 才不会出现「开关开着却和关掉一模一样」的错态。上限 60 之后再加已看不出差别，只是白费 GPU。
  */
+export const FAB_GLASS_ENABLED_DEFAULT: boolean = true;
 export const FAB_GLASS_RADIUS_MIN: number = 4;
 export const FAB_GLASS_RADIUS_MAX: number = 60;
 export const FAB_GLASS_RADIUS_DEFAULT: number = 28;
@@ -40,7 +41,7 @@ export function clampFabGlassRadius(value: number): number {
  */
 export class FabGlassPrefs {
   // 内存镜像：同步读取路径用，避免每次 await。首次 load 后由各 setter 维护。
-  private static cachedEnabled: boolean = false;
+  private static cachedEnabled: boolean = FAB_GLASS_ENABLED_DEFAULT;
   private static cachedRadius: number = FAB_GLASS_RADIUS_DEFAULT;
   private static loaded: boolean = false;
 
@@ -52,14 +53,14 @@ export class FabGlassPrefs {
     return FabGlassPrefs.cachedRadius;
   }
 
-  /** 冷启动调用一次：读盘回填内存镜像并种入 AppStorage，保证任何页面挂载前镜像已就绪（默认关）。 */
+  /** 冷启动调用一次：读盘回填内存镜像并种入 AppStorage，保证任何页面挂载前镜像已就绪（默认开）。 */
   static load(context: common.UIAbilityContext | common.Context): boolean {
     if (!FabGlassPrefs.loaded) {
       // 与 BooleanPref.load 同理：读失败先用默认值顶上，但不置 loaded，下次 load() 还要再试。
       // 记成"已加载"的话，一次偶发的存储异常会让用户的设置整个会话都出不来。
       const enabled: boolean | undefined =
-        AppSettingsStore.tryGetBoolean(context, PREF_KEY_ENABLED, false);
-      FabGlassPrefs.cachedEnabled = enabled !== undefined ? enabled : false;
+        AppSettingsStore.tryGetBoolean(context, PREF_KEY_ENABLED, FAB_GLASS_ENABLED_DEFAULT);
+      FabGlassPrefs.cachedEnabled = enabled !== undefined ? enabled : FAB_GLASS_ENABLED_DEFAULT;
       FabGlassPrefs.cachedRadius =
         clampFabGlassRadius(AppSettingsStore.getNumber(context, PREF_KEY_RADIUS, FAB_GLASS_RADIUS_DEFAULT));
       FabGlassPrefs.loaded = enabled !== undefined;

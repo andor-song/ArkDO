@@ -1,3 +1,4 @@
+import { DEFAULT_ACCENT, THEME_ACCENT_KEY, ThemeAccent } from '../../common/theme/ThemeAccent';
 import { AcceptedAnswer } from '../../models/TopicDetail';
 import { User } from '../../models/User';
 import { RelativeTime } from '../../common/utils/RelativeTime';
@@ -84,6 +85,7 @@ export struct AcceptedAnswerPanel {
 // 单个答案精简卡:无绿条、无外壳(框壳由 Panel 持有),仅作者条 + 展开体;卡间靠顶部发丝线分隔。
 @Component
 struct AcceptedAnswerCard {
+  @StorageProp(THEME_ACCENT_KEY) private accent: ThemeAccent = DEFAULT_ACCENT;
   // 渐隐终点需用「同色系零透明度」而非 Color.Transparent(透明黑会过路灰),故按主题取具体卡底色。
   @StorageProp(APP_IS_DARK_STORAGE_KEY) private ln: boolean = false;
   // 折叠态:自身 @State 驱动显隐才稳(纯父级传入的 deep 变更重渲染不可靠)。
@@ -187,11 +189,11 @@ struct AcceptedAnswerCard {
               LoadingProgress()
                 .width(14)
                 .height(14)
-                .color($r('app.color.ld_accent'))
+                .color(this.accent.color)
             }
             Text('阅读更多')
               .fontSize(15)
-              .fontColor($r('app.color.ld_accent'))
+              .fontColor(this.accent.color)
           }
           .alignItems(VerticalAlign.Center)
           .margin({ top: 12 })

@@ -1,3 +1,4 @@
+import { DEFAULT_ACCENT, THEME_ACCENT_KEY, ThemeAccent } from '../../common/theme/ThemeAccent';
 import { Log } from '../../services/logging/Log';
 import { common } from '@kit.AbilityKit';
 import { HdsNavigation, HdsNavigationTitleMode } from '@kit.UIDesignKit';
@@ -15,6 +16,12 @@ import {
 import { buildImmersiveTitleBarStyle } from '../../common/ui/ImmersiveTitleBarStyle';
 
 const LOG_TAG: string = '[ArkDO][DohPage]';
+
+// 地址中的路径、查询参数和用户信息可能含私密信息，默认名称和副标题只显示主机。
+function dohHostLabel(url: string): string {
+  const authority: string = url.replace(/^https:\/\//, '').split(/[\/?#]/)[0];
+  return authority.substring(authority.lastIndexOf('@') + 1);
+}
 
 // 与设置页同款鸿蒙卡片分组:灰底 + 无描边圆角卡片。
 
@@ -36,6 +43,7 @@ interface DohRow {
 // 添加自定义 DoH 弹窗:名称可留空(留空用域名兜底),URL 必须 https。
 @CustomDialog
 struct AddDohDialog {
+  @StorageProp(THEME_ACCENT_KEY) private accent: ThemeAccent = DEFAULT_ACCENT;
   controller: CustomDialogController = new CustomDialogController({ builder: AddDohDialog({}) });
   onConfirm: (name: string, url: string) => void = () => {};
   onInvalid: (reason: string) => void = () => {};
@@ -106,14 +114,14 @@ struct AddDohDialog {
           .backgroundColor(Color.Transparent)
           .fontSize(17)
           .fontWeight(FontWeight.Medium)
-          .fontColor($r('app.color.ld_accent'))
+          .fontColor(this.accent.color)
           .onClick(() => {
             const trimmedUrl: string = this.url.trim();
-            if (!trimmedUrl.startsWith('https://') || trimmedUrl.length < 12) {
+            if (!/^https:\/\/[^\s\/?#@]+([\/?#][^\s]*)?$/.test(trimmedUrl)) {
               this.onInvalid('请填写有效的 https DoH 地址');
               return;
             }
-            const finalName: string = this.name.trim().length > 0 ? this.name.trim() : this.hostOf(trimmedUrl);
+            const finalName: string = this.name.trim().length > 0 ? this.name.trim() : dohHostLabel(trimmedUrl);
             this.onConfirm(finalName, trimmedUrl);
             this.controller.close();
           })
@@ -126,11 +134,6 @@ struct AddDohDialog {
     .clip(true)
   }
 
-  private hostOf(url: string): string {
-    const withoutScheme: string = url.replace(/^https:\/\//, '');
-    const slash: number = withoutScheme.indexOf('/');
-    return slash >= 0 ? withoutScheme.substring(0, slash) : withoutScheme;
-  }
 }
 
 /**
@@ -139,6 +142,7 @@ struct AddDohDialog {
  */
 @Component
 export struct DohSettingsPage {
+  @StorageProp(THEME_ACCENT_KEY) private accent: ThemeAccent = DEFAULT_ACCENT;
   // 窗口常驻全屏布局:内容层自行避让状态栏(背景层已天然铺满整屏,含状态栏条)。
   @StorageProp(SYS_TOP_INSET_KEY) private sysTopInset: number = 0;
   onBack: () => void = () => {};
@@ -146,7 +150,7 @@ export struct DohSettingsPage {
   onDohApplied: () => void = () => {};
 
   @State private rows: DohRow[] = [];
-  @State private dohEnabled: boolean = true;
+  @State private dohEnabled: boolean = false;
   @State private activeId: string = '';
   @State private mode: DohResolveMode = DohResolveMode.AUTO;
   @State private siteScoped: boolean = false;
@@ -199,7 +203,7 @@ export struct DohSettingsPage {
           .height(44)
           .margin({ top: CARD_GAP })
           .backgroundColor($r('app.color.surface_card'))
-          .fontColor($r('app.color.ld_accent'))
+          .fontColor(this.accent.color)
           .fontSize(15)
           .onClick(() => {
             this.testAll();
@@ -207,12 +211,12 @@ export struct DohSettingsPage {
 
         this.ModeCard()
 
-        Text('DoH 用加密的 HTTPS 通道解析域名,绕过被污染的本地 DNS。仅对内置浏览器内核生效。')
+        Text('DoH 只影响应用内的网页引擎。开启后，所选解析服务可接收查询的域名和网络地址。')
           .fontSize(12)
           .fontColor($r('app.color.text_faint'))
           .width('100%')
           .padding({ left: CARD_PADDING, right: CARD_PADDING, top: 14 })
-        Text('「论坛优选」和「系统默认」是 Linux.DO 专用配置。阿里云、360、DNSPod 和自定义服务器可用于其他站点，可先测速再选择。')
+        Text('「论坛优选」和「论坛备用」是第三方服务。手动测速会访问对应服务器，不会改变当前选择。')
           .fontSize(12)
           .fontColor($r('app.color.text_faint'))
           .width('100%')
@@ -291,8 +295,8 @@ export struct DohSettingsPage {
             .fontSize(15)
             .fontColor($r('app.color.text_primary'))
             .width('100%')
-          Text(!this.dohEnabled ? '当前已关闭，使用系统 DNS' :
-            this.siteScoped ? '当前站点使用系统 DNS' : '当前站点使用所选 DoH')
+          Text(!this.dohEnabled ? '使用系统 DNS，开启后才使用所选服务' :
+            this.siteScoped ? '当前站点使用系统 DNS' : `正在使用：${this.activeServerName}`)
             .fontSize(12)
             .fontColor($r('app.color.text_faint'))
             .width('100%')
@@ -302,7 +306,8 @@ export struct DohSettingsPage {
         .alignItems(HorizontalAlign.Start)
 
         Toggle({ type: ToggleType.Switch, isOn: this.dohEnabled })
-          .selectedColor($r('app.color.ld_accent'))
+          .selectedColor(this.accent.fill)
+          .accessibilityText('启用 DoH')
           .onChange((isOn: boolean) => {
             this.toggleEnabled(isOn);
           })
@@ -310,7 +315,7 @@ export struct DohSettingsPage {
       .width('100%')
       .padding({ left: CARD_PADDING, right: CARD_PADDING, top: 12, bottom: 12 })
       if (this.dohEnabled && this.siteScoped) {
-        Text(`已保留「${this.activeServerName}」选择，切回 Linux.DO 后自动使用。若要在当前站点启用 DoH，可选择公共或自定义服务器。`)
+        Text(`已保留「${this.activeServerName}」配置，当前使用系统 DNS。`)
           .fontSize(12).fontColor($r('app.color.text_secondary')).width('100%')
           .padding({ left: CARD_PADDING, right: CARD_PADDING, bottom: 12 })
       }
@@ -339,8 +344,8 @@ export struct DohSettingsPage {
       // 左侧:选中圆点 + 名称 + 地址,点击即选为当前生效。
       Row() {
         Circle({ width: 18, height: 18 })
-          .fill(row.server.id === this.activeId ? $r('app.color.ld_accent') : Color.Transparent)
-          .stroke(row.server.id === this.activeId ? $r('app.color.ld_accent') : $r('app.color.text_faint'))
+          .fill(row.server.id === this.activeId ? this.accent.color : Color.Transparent)
+          .stroke(row.server.id === this.activeId ? this.accent.color : $r('app.color.text_faint'))
           .strokeWidth(1.5)
         Column() {
           Text(row.server.name)
@@ -349,7 +354,7 @@ export struct DohSettingsPage {
             .width('100%')
             .maxLines(1)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
-          Text(this.shortUrl(row.server.url))
+          Text(dohHostLabel(row.server.url))
             .fontSize(12)
             .fontColor($r('app.color.text_faint'))
             .width('100%')
@@ -395,7 +400,7 @@ export struct DohSettingsPage {
       LoadingProgress()
         .width(22)
         .height(22)
-        .color($r('app.color.ld_accent'))
+        .color(this.accent.color)
         .margin({ right: 4 })
     } else {
       // 实体药丸按钮:点击热区足够大,不再是裸文字的小热区。
@@ -431,7 +436,7 @@ export struct DohSettingsPage {
     if (row.state === RowTestState.FAIL) {
       return $r('app.color.text_faint');
     }
-    return $r('app.color.ld_accent');
+    return this.accent.color;
   }
 
   @Builder
@@ -566,7 +571,7 @@ export struct DohSettingsPage {
       this.onDohApplied();
       this.showToast(this.siteScoped ? '设置已保留，当前站点使用系统 DNS' : '已切换 DoH,正在重载');
     } else {
-      this.showToast('已切换 DoH');
+      this.showToast('已保存选择，开启 DoH 后生效');
     }
   }
 
@@ -628,7 +633,7 @@ export struct DohSettingsPage {
     if (target === undefined || target.state === RowTestState.TESTING) {
       return;
     }
-    Log.i(`${LOG_TAG} test start id=${id} url=${target.server.url}`);
+    Log.i(`${LOG_TAG} test start`);
     this.updateRow(id, RowTestState.TESTING, -1, '');
     const url: string = target.server.url;
     DohSpeedTester.test(url).then((result: DohTestResult) => {
@@ -638,7 +643,7 @@ export struct DohSettingsPage {
         this.updateRow(id, RowTestState.FAIL, -1, result.message);
       }
     }).catch((err: Object) => {
-      Log.i(`${LOG_TAG} test error: ${JSON.stringify(err)}`);
+      Log.i(`${LOG_TAG} test error`);
       this.updateRow(id, RowTestState.FAIL, -1, '失败');
     });
   }
@@ -665,10 +670,6 @@ export struct DohSettingsPage {
   }
 
   // ==================== 辅助 ====================
-
-  private shortUrl(url: string): string {
-    return url.replace(/^https:\/\//, '');
-  }
 
   private latencyColor(ms: number): ResourceColor {
     if (ms < 150) {

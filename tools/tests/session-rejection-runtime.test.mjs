@@ -33,11 +33,11 @@ function fixture() {
   let timerId = 0;
   let now = 0;
   let reloads = 0;
-  const site = { host: 'forum.example.test', baseUrl: 'https://forum.example.test', isConfigured: true,
+  const site = { get isLinuxDo() { return this.isConfigured && this.baseUrl === 'https://linux.do'; }, host: 'linux.do', baseUrl: 'https://linux.do', isConfigured: true,
     epoch: 0, isCurrentEpoch: epoch => epoch === site.epoch };
   const context = vm.createContext({
     Log: { i() {} }, CurrentSite: site, AMBER: '#eab308', SUCCESS_GREEN: '#22c55e',
-    AppConstants: { BASE_URL: 'https://forum.example.test' }, AUTH_COOKIE_NAME: '_t',
+    AppConstants: { BASE_URL: 'https://linux.do' }, AUTH_COOKIE_NAME: '_t',
     PROFILE_DRAFT_COUNT_KEY: 'drafts',
     AppStorage: { get: key => storage.get(key), setOrCreate: (key, value) => storage.set(key, value) },
     AppSettingsStore: {
@@ -64,7 +64,6 @@ function fixture() {
     Object.assign(context, vm.runInContext(code, context));
   }
   load('services/site/SiteUrl.ets', ['SiteUrl']);
-  load('services/site/ForumProvider.ets', ['ForumProvider']);
   load('services/network/NetworkTypes.ets', ['ChallengeState', 'NetworkErrorCode', 'NetworkFailureKind']);
   load('services/network/NetworkResults.ets', ['forwardFailure', 'unexpectedResponse']);
   load('services/web/CookieProbe.ets', ['CookiePresence', 'NO_COOKIE', 'credentialFingerprint', 'presenceFromHeader']);

@@ -1,3 +1,5 @@
+import { DEFAULT_ACCENT, THEME_ACCENT_KEY, ThemeAccent } from '../../common/theme/ThemeAccent';
+import { GuestLoginCard } from '../components/GuestLoginCard';
 import { Log } from '../../services/logging/Log';
 import { HdsNavigation, HdsNavigationTitleMode } from '@kit.UIDesignKit';
 import { RelativeTime } from '../../common/utils/RelativeTime';
@@ -29,7 +31,7 @@ import { CategoryIndex } from '../../services/site/CategoryIndex';
 import { UserProfileCache } from '../../services/user/UserProfileCache';
 import { UserProfileService } from '../../services/user/UserProfileService';
 import { FaIconDefinition, FaIconView, getFaIcon } from '../components/FaIcon';
-import { BadgeTile } from '../components/BadgeTile';
+import { BadgeTile, badgeTypeColor } from '../components/BadgeTile';
 import { UserAvatar } from '../components/UserAvatar';
 import { SYS_TOP_INSET_KEY } from '../../common/utils/ImmersiveWindow';
 import { showToast as promptToast } from '../../common/utils/Toast';
@@ -43,7 +45,8 @@ import {
   requiresHdsLayoutSafeAreaAvoidance
 } from '../../common/ui/ImmersiveLightMaterial';
 import { buildImmersiveTitleBarStyle } from '../../common/ui/ImmersiveTitleBarStyle';
-import { ACTIVE_FORUM_NAME_KEY, PROFILE_DRAFT_COUNT_KEY } from '../../common/constants/StorageKeys';
+import { ACTIVE_FORUM_NAME_KEY, PROFILE_DRAFT_COUNT_KEY, PROFILE_SCROLL_TOP_TICK_KEY } from '../../common/constants/StorageKeys';
+import { AppConstants } from '../../common/constants/AppConstants';
 
 const LOG_TAG: string = '[ArkDO][Profile]';
 
@@ -70,11 +73,14 @@ enum LdcEntryPhase {
 
 @Component
 export struct ProfilePage {
+  @StorageProp(THEME_ACCENT_KEY) private accent: ThemeAccent = DEFAULT_ACCENT;
   // 宽屏(平板横屏 Split 双栏)下底部导航栏隐藏,滚动尾部不再让位(BOTTOM_TAB_BAR_HEIGHT)。
   @StorageProp(APP_IS_WIDE_STORAGE_KEY) private appIsWide: boolean = false;
   // 窗口常驻全屏布局:内容层自行避让状态栏(背景层已天然铺满整屏,含状态栏条)。
   @StorageProp(SYS_TOP_INSET_KEY) private sysTopInset: number = 0;
   @StorageProp(PROFILE_DRAFT_COUNT_KEY) private draftCount: number = 0;
+  @StorageProp(PROFILE_SCROLL_TOP_TICK_KEY) @Watch('onScrollTopRequested') private scrollTopTick: number = 0;
+  showBackButton: boolean = true;
   bridge: ArkWebNetworkBridge = new ArkWebNetworkBridge();
   @Prop @Watch('handleArkWebReadyChanged') isArkWebReady: boolean = false;
   // 登录态由 RootTabPage 统一维护(会话事件 + 前台轮询),本页只接收,不再自己查
@@ -96,7 +102,6 @@ export struct ProfilePage {
   // 草稿已原生化:进原生草稿页而非 Web。
   onOpenDrafts: (username: string) => void = () => {};
   // 私信入口：进入原生消息中心的私信栏目，不跳转网页。
-  onOpenMessages: (username: string) => void = () => {};
   // 登出前的系统推送清理(退订 linux.do + 解绑中继)。由 RootTabPage 注入,必须在 logout
   // 请求之前 await 完:登出后没了登录 cookie 就退不掉订阅,本机会继续收到该账号的推送。
   onLogoutCleanup: () => Promise<void> = async () => {};
@@ -129,6 +134,9 @@ export struct ProfilePage {
   @State private activityLoaded: boolean = false;
   private profileEpoch: number = 0;
   @State private topBadges: UserBadgeItem[] = [];
+  @State private selectedBadge?: UserBadgeItem = undefined;
+  @State private showBadgeDetail: boolean = false;
+  @State private pressedQuickKey: string = '';
   @State private recentActivity: UserActivityItem[] = [];
   @State private categories: TopicCategory[] = [];
   @State private isLoggingOut: boolean = false;
@@ -172,6 +180,10 @@ export struct ProfilePage {
     }
   }
 
+  private onScrollTopRequested(): void {
+    this.scroller.scrollEdge(Edge.Top);
+  }
+
   // 卡片分组容器:无描边,靠灰底衬托。
   @Styles
   cardStyle() {
@@ -205,6 +217,14 @@ export struct ProfilePage {
     .height('100%')
     .backgroundColor($r('app.color.page_bg_gray'))
     .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])
+    .bindSheet(this.showBadgeDetail, this.BadgeDetailSheet(), {
+      height: SheetSize.FIT_CONTENT,
+      dragBar: true,
+      showClose: true,
+      onDisappear: () => {
+        this.showBadgeDetail = false;
+      }
+    })
   }
 
   @Builder
@@ -250,13 +270,13 @@ export struct ProfilePage {
         title: {
           mainTitle: '我的'
         },
-        backIcon: {
+        backIcon: this.showBackButton ? {
           icon: $r('sys.symbol.chevron_left'),
           label: '返回',
           action: () => {
             this.onBack();
           }
-        },
+        } : undefined,
         menu: {
           value: [{
             content: {
@@ -276,6 +296,7 @@ export struct ProfilePage {
     // 只当标题栏容器用,不参与分栏(分栏由 RootTabPage 根 Navigation 负责)。默认 Auto 会在
     // 宽度 ≥600vp 时自切 Split——平板横屏右详情栏就会多出一条可拖的分割线,菜单也被挤到线左边。
     .mode(NavigationMode.Stack)
+    .hideBackButton(!this.showBackButton)
     .ignoreLayoutSafeArea([LayoutSafeAreaType.SYSTEM], [LayoutSafeAreaEdge.TOP, LayoutSafeAreaEdge.BOTTOM])
     .width('100%')
     .height('100%')
@@ -336,11 +357,11 @@ export struct ProfilePage {
                     .fontSize(13)
                     .flexShrink(1)
                     .fontWeight(FontWeight.Medium)
-                    .fontColor($r('app.color.ld_accent'))
+                    .fontColor(this.accent.color)
                   if (SiteCapabilities.levelProgress) {
                     SymbolGlyph($r('sys.symbol.chevron_right'))
                       .fontSize(11)
-                      .fontColor([$r('app.color.ld_accent')])
+                      .fontColor([this.accent.color])
                       .margin({ left: 1 })
                   }
                 }
@@ -363,14 +384,22 @@ export struct ProfilePage {
           .layoutWeight(1)
           .alignItems(HorizontalAlign.Start)
           .margin({ left: 14 })
-          // 箭头也可点:与头像/昵称同跳 linux.do 官方个人资料页(站内 Web),补齐信息区可点区域。
+          // 箭头也可点:扩展为 36×36 触控热区,与头像/昵称同跳原生个人主页。
           // 仍逐个子元素挂 onClick 而非外层 Row——外层无 onClick 才不与信任等级药丸的点击冒泡冲突。
-          SymbolGlyph($r('sys.symbol.chevron_right'))
-            .fontSize(14)
-            .fontColor([$r('app.color.text_faint')])
-            .onClick(() => {
-              this.openUserProfilePage();
-            })
+          Row() {
+            SymbolGlyph($r('sys.symbol.chevron_right'))
+              .fontSize(14)
+              .fontColor([$r('app.color.text_faint')])
+          }
+          .width(36)
+          .height(36)
+          .justifyContent(FlexAlign.End)
+          .alignItems(VerticalAlign.Center)
+          .accessibilityGroup(true)
+          .accessibilityText('查看个人主页')
+          .onClick(() => {
+            this.openUserProfilePage();
+          })
         }
         .width('100%')
         .padding({ left: CARD_PADDING, right: CARD_PADDING, top: CARD_PADDING, bottom: 6 })
@@ -428,7 +457,7 @@ export struct ProfilePage {
             LoadingProgress()
               .width(16)
               .height(16)
-              .color($r('app.color.ld_accent'))
+              .color(this.accent.color)
             Text('正在加载论坛数据')
               .fontSize(13)
               .fontColor($r('app.color.text_secondary'))
@@ -457,11 +486,6 @@ export struct ProfilePage {
           }
         })
         this.DraftQuickEntry()
-        this.QuickEntryNative($r('sys.symbol.envelope'), '我的私信', false, () => {
-          if (this.getUsername().length > 0) {
-            this.onOpenMessages(this.getUsername());
-          }
-        })
       }
       .padding({ top: CARD_PADDING, bottom: 14 })
       .cardStyle()
@@ -485,7 +509,10 @@ export struct ProfilePage {
             ForEach(badgeRowsOf(this.topBadges), (row: UserBadgeItem[], rowIndex: number) => {
               Row({ space: 8 }) {
                 ForEach(row, (badge: UserBadgeItem) => {
-                  BadgeTile(badge, (tapped: UserBadgeItem) => {})
+                  BadgeTile(badge, (tapped: UserBadgeItem) => {
+                    this.selectedBadge = tapped;
+                    this.showBadgeDetail = true;
+                  })
                 }, (badge: UserBadgeItem) => badge.id.toString())
                 // 不满 3 枚的行用透明占位补齐,保持等分列宽。
                 ForEach(badgeRowFillers(row), (filler: number) => {
@@ -642,7 +669,7 @@ export struct ProfilePage {
         LoadingProgress()
           .width(16)
           .height(16)
-          .color($r('app.color.ld_accent'))
+          .color(this.accent.color)
       } else if (this.ldcInfo) {
         Text(formatLdcAmount(this.ldcInfo.availableBalance))
           .fontSize(17)
@@ -652,7 +679,7 @@ export struct ProfilePage {
         Text(this.ldcPhase === LdcEntryPhase.ANON ? '去登录' : '重试')
           .fontSize(14)
           .fontWeight(FontWeight.Medium)
-          .fontColor($r('app.color.ld_accent'))
+          .fontColor(this.accent.color)
       }
 
       SymbolGlyph($r('sys.symbol.chevron_right'))
@@ -682,7 +709,20 @@ export struct ProfilePage {
         .margin({ top: 7 })
     }
     .layoutWeight(1)
+    .padding({ top: 4, bottom: 4 })
+    .borderRadius(10)
+    .opacity(this.pressedQuickKey === label ? 0.65 : 1)
+    .onTouch((event: TouchEvent) => {
+      if (event.type === TouchType.Down) {
+        this.pressedQuickKey = label;
+      } else if (event.type === TouchType.Up || event.type === TouchType.Cancel || event.type === TouchType.Move) {
+        if (this.pressedQuickKey === label) {
+          this.pressedQuickKey = '';
+        }
+      }
+    })
     .onClick(() => {
+      this.pressedQuickKey = '';
       onEntryClick();
     })
   }
@@ -699,8 +739,8 @@ export struct ProfilePage {
         style: {
           badgeSize: 16,
           fontSize: 10,
-          badgeColor: $r('app.color.ld_accent'),
-          borderColor: $r('app.color.ld_accent'),
+          badgeColor: this.accent.fill,
+          borderColor: this.accent.fill,
           borderWidth: 0
         }
       }) {
@@ -714,11 +754,92 @@ export struct ProfilePage {
         .margin({ top: 7 })
     }
     .layoutWeight(1)
+    .padding({ top: 4, bottom: 4 })
+    .borderRadius(10)
+    .opacity(this.pressedQuickKey === '我的草稿' ? 0.65 : 1)
+    .onTouch((event: TouchEvent) => {
+      if (event.type === TouchType.Down) {
+        this.pressedQuickKey = '我的草稿';
+      } else if (event.type === TouchType.Up || event.type === TouchType.Cancel || event.type === TouchType.Move) {
+        if (this.pressedQuickKey === '我的草稿') {
+          this.pressedQuickKey = '';
+        }
+      }
+    })
     .onClick(() => {
+      this.pressedQuickKey = '';
       if (this.getUsername().length > 0) {
         this.onOpenDrafts(this.getUsername());
       }
     })
+  }
+
+  @Builder
+  private BadgeDetailSheet() {
+    Column() {
+      if (this.selectedBadge) {
+        Column() {
+          if (this.selectedBadge.imageUrl) {
+            Image(this.selectedBadge.imageUrl)
+              .width(48)
+              .height(48)
+              .objectFit(ImageFit.Contain)
+              .draggable(false)
+          } else {
+            FaIconView({
+              icon: this.faIcon(this.selectedBadge.icon && this.selectedBadge.icon.length > 0
+                ? this.selectedBadge.icon : 'certificate'),
+              iconSize: 40,
+              color: badgeTypeColor(this.selectedBadge.badgeTypeId)
+            })
+          }
+        }
+        .height(48)
+        .justifyContent(FlexAlign.Center)
+
+        Text(this.selectedBadge.name)
+          .fontSize(18)
+          .fontWeight(FontWeight.Bold)
+          .fontColor($r('app.color.text_primary'))
+          .textAlign(TextAlign.Center)
+          .margin({ top: 14 })
+
+        if (this.selectedBadge.grantedAt && this.selectedBadge.grantedAt.length > 0) {
+          Text(`获得于 ${RelativeTime.fromNow(this.selectedBadge.grantedAt)}`)
+            .fontSize(12)
+            .fontColor($r('app.color.text_faint'))
+            .margin({ top: 6 })
+        }
+
+        if (this.selectedBadge.description && this.selectedBadge.description.length > 0) {
+          Text(this.selectedBadge.description)
+            .fontSize(14)
+            .fontColor($r('app.color.text_secondary'))
+            .lineHeight(21)
+            .textAlign(TextAlign.Center)
+            .margin({ top: 14 })
+        }
+
+        Button('查看全部徽章')
+          .fontSize(14)
+          .fontWeight(FontWeight.Medium)
+          .fontColor(this.accent.color)
+          .backgroundColor(this.accent.surface)
+          .height(40)
+          .padding({ left: 24, right: 24 })
+          .borderRadius(20)
+          .margin({ top: 20 })
+          .onClick(() => {
+            this.showBadgeDetail = false;
+            if (this.getUsername().length > 0) {
+              this.onOpenBadges(this.getUsername(), this.profileDetail?.badgeCount ?? 0);
+            }
+          })
+      }
+    }
+    .width('100%')
+    .padding({ left: 24, right: 24, top: 20, bottom: 32 })
+    .alignItems(HorizontalAlign.Center)
   }
 
   @Builder
@@ -778,7 +899,7 @@ export struct ProfilePage {
     Row() {
       Text(this.getTopicsLinkLabel())
         .fontSize(13)
-        .fontColor($r('app.color.ld_accent'))
+        .fontColor(this.accent.color)
         .onClick(() => {
           if (this.getUsername().length > 0) {
             this.onOpenActivity(this.getUsername(), '4', '我的话题');
@@ -790,7 +911,7 @@ export struct ProfilePage {
         .margin({ left: 10, right: 10 })
       Text(this.getRepliesLinkLabel())
         .fontSize(13)
-        .fontColor($r('app.color.ld_accent'))
+        .fontColor(this.accent.color)
         .onClick(() => {
           if (this.getUsername().length > 0) {
             this.onOpenActivity(this.getUsername(), '5', '我的回复');
@@ -805,84 +926,14 @@ export struct ProfilePage {
 
   @Builder
   private AnonymousContent() {
-    Column() {
-      Column() {
-        Column() {
-          if (this.isCheckingSession && !this.hasCheckedSession) {
-            LoadingProgress()
-              .width(32)
-              .height(32)
-              .color($r('app.color.ld_accent'))
-          } else {
-            SymbolGlyph($r('sys.symbol.person'))
-              .fontSize(32)
-              .fontColor([$r('app.color.text_faint')])
-          }
-        }
-        .width(68)
-        .height(68)
-        .justifyContent(FlexAlign.Center)
-        .borderRadius(34)
-        .border({ width: 1, color: $r('app.color.border') })
-
-        // 标题带上论坛名:多站之后这是最要紧的信息 —— 用户可能刚切过站,不写清是哪个论坛,
-        // 会以为自己原来那个账号掉登录了。论坛名可以很长,单行截断。
-        Text(this.getAnonymousTitle())
-          .fontSize(19)
-          .fontWeight(FontWeight.Bold)
-          .fontColor($r('app.color.text_primary'))
-          .maxLines(1)
-          .textOverflow({ overflow: TextOverflow.Ellipsis })
-          .margin({ top: 16 })
-          .padding({ left: CARD_PADDING, right: CARD_PADDING })
-
-        Text(this.getAnonymousSubtitle())
-          .fontSize(13)
-          .fontColor($r('app.color.text_secondary'))
-          .textAlign(TextAlign.Center)
-          .margin({ top: 6 })
-          .padding({ left: CARD_PADDING, right: CARD_PADDING })
-
-        if (!this.isCheckingSession || this.hasCheckedSession) {
-          Button('立即登录')
-            .fontSize(15)
-            .fontWeight(FontWeight.Medium)
-            .fontColor(Color.White)
-            .backgroundColor($r('app.color.ld_accent'))
-            .height(42)
-            .padding({ left: 44, right: 44 })
-            .borderRadius(21)
-            .margin({ top: 22 })
-            .onClick(() => {
-              this.onLoginClick();
-            })
-
-          Column() {
-            Text('参与回帖、点赞与投票')
-              .fontSize(13)
-              .fontColor($r('app.color.text_faint'))
-            Text('私信与实时通知提醒')
-              .fontSize(13)
-              .fontColor($r('app.color.text_faint'))
-              .margin({ top: 6 })
-            Text('跨设备同步阅读进度')
-              .fontSize(13)
-              .fontColor($r('app.color.text_faint'))
-              .margin({ top: 6 })
-          }
-          .margin({ top: 16 })
-        }
-      }
-      .alignItems(HorizontalAlign.Center)
-      .padding({ top: 32, bottom: 26 })
-      .cardStyle()
-
-      Row()
-        .width('100%')
-        .height(40)
-    }
-    .width('100%')
-    .alignItems(HorizontalAlign.Start)
+    GuestLoginCard({
+      title: this.getAnonymousTitle(),
+      subtitle: this.getAnonymousSubtitle(),
+      checking: this.isCheckingSession && !this.hasCheckedSession,
+      showBenefits: true,
+      onLogin: () => { this.onLoginClick(); }
+    })
+    Row().width('100%').height(40)
   }
 
   // ==================== 通用 Builder ====================
@@ -905,7 +956,7 @@ export struct ProfilePage {
       Blank()
       Text(more)
         .fontSize(12)
-        .fontColor($r('app.color.ld_accent'))
+        .fontColor(this.accent.color)
         .onClick(() => {
           onMore();
         })
@@ -920,7 +971,7 @@ export struct ProfilePage {
   private RetryHint(message: string, onRetry: () => void) {
     Text(message)
       .fontSize(13)
-      .fontColor($r('app.color.ld_accent'))
+      .fontColor(this.accent.color)
       .width('100%')
       .constraintSize({ minHeight: 44 })
       .padding({ left: CARD_PADDING, right: CARD_PADDING, top: 10, bottom: 10 })
@@ -1359,7 +1410,7 @@ export struct ProfilePage {
     if (!this.hasCheckedSession) {
       return '正在检查登录状态';
     }
-    return '账号由该论坛提供，登录后即可参与讨论。登录在论坛自己的页面完成，ArkDO 不经手你的密码。';
+    return `在论坛页面完成登录，${AppConstants.APP_NAME}不经手你的密码。`;
   }
 
   private getCategoryFor(categoryId?: number): TopicCategory | undefined {

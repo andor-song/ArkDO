@@ -3,10 +3,12 @@ import { readFileSync, existsSync } from 'node:fs';
 import { stripTypeScriptTypes } from 'node:module';
 import test from 'node:test';
 import vm from 'node:vm';
+import { randomUUID } from 'node:crypto';
 import { method } from './helpers/arkui-vm.mjs';
 
 const root = new URL('../../entry/src/main/ets/', import.meta.url);
 const plain = value => value === undefined ? undefined : JSON.parse(JSON.stringify(value));
+const vaults = new WeakMap();
 
 function deferred() {
   let resolve;
@@ -21,6 +23,7 @@ function fixture({ permission = false, bundled = true, permissionCheck, relayEns
   const registration = { subId: 'synthetic-subscription', endpoint: 'https://relay.example.test/push',
     p256dh: 'synthetic-public-key', auth: 'synthetic-auth' };
   const preferenceStore = {
+    getAllSync: () => Object.fromEntries(persisted),
     getSync: (key, fallback) => persisted.has(key) ? persisted.get(key) : fallback,
     putSync: (key, value) => persisted.set(key, value),
     flush: async () => {
@@ -29,9 +32,31 @@ function fixture({ permission = false, bundled = true, permissionCheck, relayEns
       for (const [key, value] of persisted) disk.set(key, value);
     }
   };
+  if (!vaults.has(disk)) vaults.set(disk, new Map());
+  const vault = vaults.get(disk);
+  const alias = query => new TextDecoder().decode(query.get('alias'));
+  const asset = {
+    Tag: { ALIAS: 'alias', SECRET: 'secret', RETURN_TYPE: 'ret', ACCESSIBILITY: 'access', SYNC_TYPE: 'sync' },
+    ReturnType: { ALL: 1 }, Accessibility: { DEVICE_FIRST_UNLOCKED: 1 }, SyncType: { NEVER: 0 },
+    async add(attrs) {
+      const secret = attrs.get('secret');
+      assert.equal(attrs.get('sync'), 0);
+      assert.equal(attrs.get('access'), 1);
+      assert.ok(secret.length > 0 && secret.length <= 1024 && !vault.has(alias(attrs)));
+      vault.set(alias(attrs), secret.slice());
+    },
+    querySync(query) {
+      if (!vault.has(alias(query))) throw new Error('synthetic missing');
+      return [new Map([['secret', vault.get(alias(query))]])];
+    },
+    async remove(query) { vault.delete(alias(query)); }
+  };
   // Only OS, forum HTTP and remote relay boundaries are synthetic. Consent,
   // permission sequencing, token/registration flow and storage run real code.
   const context = vm.createContext({
+    asset, Uint8Array, util: { generateRandomUUID: randomUUID,
+      TextEncoder: class { encodeInto(text) { return new TextEncoder().encode(text); } },
+      TextDecoder: { create: () => ({ decodeToString: bytes => new TextDecoder().decode(bytes) }) } },
     Log: { i() {} }, buffer: Buffer, preferences: { getPreferencesSync: () => preferenceStore },
     AppConstants: { HOST: 'linux.do' }, LINUX_DO_HOST: 'linux.do',
     CurrentSite: { get epoch() { return siteEpoch; }, isCurrentEpoch: epoch => epoch === siteEpoch },
@@ -68,6 +93,9 @@ function fixture({ permission = false, bundled = true, permissionCheck, relayEns
     Object.assign(context, vm.runInContext(script, context));
   }
   load('services/site/SiteScope.ets', 'SiteScope');
+  if (existsSync(new URL('services/push/PushSecretStore.ets', root))) {
+    load('services/push/PushSecretStore.ets', 'PushSecretStore');
+  }
   load('services/push/PushRelayConfig.ets',
     'loadPushRelayConfigFromRawContent, saveRelayConsent, saveCustomBaseUrl, needsRelayConsent, isPushRelayConfigured, resolvePushRelayConfig');
   load('services/push/PushSubscriptionStore.ets', 'PushSubscriptionStore');
@@ -91,7 +119,7 @@ function fixture({ permission = false, bundled = true, permissionCheck, relayEns
       } };
     });
   const subscription = (id = 42) => plain(context.PushSubscriptionStore.get(device, id));
-  return { coordinator, events, cleanups, forum, persisted, disk, preferenceStore, subscription, context,
+  return { coordinator, events, cleanups, forum, persisted, disk, preferenceStore, subscription, context, vault, asset,
     setUser: next => { user = next; }, sessionChanged: () => { sessionVersion++; }, siteChanged: () => { siteEpoch++; },
     failFlush: value => { failFlush = value; },
     records: () => context.PushCleanupStore ? plain(context.PushCleanupStore.list(device)) : [],
@@ -113,9 +141,8 @@ function fixture({ permission = false, bundled = true, permissionCheck, relayEns
 function rootSessionFixture(f) {
   const source = readFileSync(new URL('views/pages/RootTabPage.ets', root), 'utf8');
   const results = [];
-  Object.assign(f.context.CurrentSite, { isConfigured: true, baseUrl: 'https://linux.do' });
+  Object.assign(f.context.CurrentSite, { isLinuxDo: true, isConfigured: true, baseUrl: 'https://linux.do' });
   Object.assign(f.context, {
-    ForumProvider: { kind: () => 'discourse' },
     AuthService: class { async probeSession() { assert.ok(results.length, 'session response queued'); return results.shift(); } },
     shouldApplyAnonymous: verdict => verdict === 'anonymous-confirmed',
     AuthTokenStore: { clearDeadMarks() {} },
@@ -691,4 +718,98 @@ test('reading a bare legacy reference is side-effect free and never clears its o
   const restarted = fixture({ disk });
   restarted.preferenceStore.putSync = () => { throw new Error('read must not write'); };
   assert.equal(restarted.subscription().subId, 'legacy-only', 'read-only storage still exposes the reference for manual cleanup');
+});
+
+const accountKey = 'push_subscription_user_42@linux.do';
+const journalKey = 'push_registration_journal_v1';
+
+test('long relay registrations survive restart without leaving credentials in preferences or aliases', async () => {
+  const auth = 'synthetic-auth-' + '跨字节边界'.repeat(184);
+  const f = fixture({ permission: true, relayEnsure: () => ({ subId: 'synthetic-subscription',
+    endpoint: 'https://relay.example.test/push', p256dh: 'synthetic-public-key', auth }) });
+  f.consent(true);
+  assert.equal((await f.coordinator.enable()).success, true);
+  assert.doesNotMatch(JSON.stringify([...f.disk, ...f.vault.keys()]), /synthetic-|test-user|relay\.example|跨字节/);
+  const next = fixture({ disk: f.disk });
+  assert.equal(next.subscription().auth, auth);
+  assert.equal(next.records()[0].registration.auth, auth);
+  assert.equal((await next.coordinator.disable()).success, true);
+  assert.equal(next.cleanups[0].relay.apiKey, 'synthetic-bundled-key');
+  assert.equal(f.vault.size, 0);
+});
+
+test('startup moves old journal and subscriptions in place, without adopting or deleting unscoped accounts', async () => {
+  const old = fixture(); await old.seed();
+  const bare = 'push_subscription_user_77';
+  const disk = new Map([[journalKey, JSON.stringify(old.records())], [accountKey, JSON.stringify(old.subscription())],
+    [bare, JSON.stringify({ ...old.subscription(), auth: 'legacy-private' })]]);
+  const f = fixture({ disk });
+  await f.coordinator.retryPendingCleanup();
+  assert.doesNotMatch(JSON.stringify([...disk]), /synthetic-|legacy-private|test-user/);
+  const next = fixture({ disk });
+  assert.equal(next.records()[0].active, true);
+  assert.equal(next.subscription(77).auth, 'legacy-private');
+  assert.equal(next.context.PushSubscriptionStore.get({}, 77, 'other.test').desiredEnabled, false);
+  assert.equal(f.cleanups.length, 0);
+});
+
+test('unreadable or mismatched references block repair and cleanup without mutating the original subscription', async () => {
+  const f = fixture({ permission: true }); f.consent(true); await f.seed();
+  const original = [...f.disk];
+  f.preferenceStore.putSync('push_subscription_user_77@linux.do', f.disk.get(accountKey));
+  assert.throws(() => f.subscription(77));
+  f.asset.querySync = () => { throw new Error('synthetic-private'); };
+  await f.coordinator.reconcile(true);
+  await f.coordinator.retryPendingCleanup();
+  assert.match((await f.coordinator.refreshStatus()).message, /失败/);
+  const result = await f.coordinator.disable();
+  assert.equal(result.success, false);
+  assert.doesNotMatch(result.message, /synthetic/);
+  assert.deepEqual([...f.disk], original);
+  assert.equal(f.cleanups.length + f.forum.length, 0);
+});
+
+test('partial asset writes and preferences flush failures preserve the previous readable version', async () => {
+  const f = fixture(); await f.seed();
+  const before = [...f.vault.keys()];
+  const original = f.asset.add;
+  let count = 0;
+  f.asset.add = async attrs => { if (++count === 2) throw new Error('synthetic failure'); await original(attrs); };
+  const save = () => f.context.PushSubscriptionStore.saveEnabled({}, 42, { ...f.subscription(), auth: 'x'.repeat(2600) });
+  await assert.rejects(save());
+  assert.deepEqual([...f.vault.keys()], before);
+  f.asset.add = original;
+  f.failFlush(true);
+  await assert.rejects(save());
+  assert.deepEqual([...f.vault.keys()], before);
+  assert.equal(f.subscription().auth, 'synthetic-auth');
+  assert.equal(fixture({ disk: f.disk }).subscription().auth, 'synthetic-auth');
+});
+
+test('asset access lost during repair cannot turn an unchanged active subscription into a remote disable', async () => {
+  const f = fixture({ permission: true, relayEnsure: () => {
+    f.asset.querySync = () => { throw new Error('synthetic device locked'); };
+  } });
+  f.consent(true); await f.seed();
+  const before = [...f.disk];
+  assert.equal((await f.coordinator.ensure(false)).success, false);
+  assert.equal(f.cleanups.length, 0);
+  assert.deepEqual([...f.disk], before);
+  assert.equal(fixture({ disk: f.disk }).records()[0].active, true);
+});
+
+test('failed migration keeps the original source and retries successfully on the next foreground', async () => {
+  const old = fixture(); await old.seed();
+  const disk = new Map([[journalKey, JSON.stringify(old.records())], [accountKey, JSON.stringify(old.subscription())]]);
+  const before = [...disk];
+  const f = fixture({ disk });
+  f.failFlush(true);
+  await f.coordinator.retryPendingCleanup();
+  assert.deepEqual([...disk], before);
+  assert.equal(f.vault.size, 0);
+  assert.equal(f.cleanups.length, 0);
+  f.failFlush(false);
+  await f.coordinator.retryPendingCleanup();
+  assert.doesNotMatch(JSON.stringify([...disk]), /synthetic-/);
+  assert.equal(fixture({ disk }).records()[0].source.config.apiKey, 'synthetic-bundled-key');
 });

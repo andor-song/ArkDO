@@ -1,3 +1,4 @@
+import { DEFAULT_ACCENT, THEME_ACCENT_KEY, ThemeAccent } from '../../common/theme/ThemeAccent';
 import { Log } from '../../services/logging/Log';
 import { curves } from '@kit.ArkUI';
 import { AcceptedAnswer, Poll, PollVoteResult, PostBoost, PostReaction, SharedIssueResult, TopicPost } from '../../models/TopicDetail';
@@ -69,6 +70,7 @@ interface PopupStateEvent {
 
 @Component
 export struct TopicPostItem {
+  @StorageProp(THEME_ACCENT_KEY) private accent: ThemeAccent = DEFAULT_ACCENT;
   // @ObjectLink 绑定 @Observed 的 TopicPost:楼层 read/reporting 变化精准触发本组件重渲染,
   // 蓝点 opacity 过渡才会播放。由父组件 ForEach 传入,不能有默认值。
   // @Watch:reporting/read 变化时开/停"呼吸"定时器(见 syncBreathing)。
@@ -260,23 +262,8 @@ export struct TopicPostItem {
             })
           }
 
-          // 楼主标记:本楼作者是主题作者时,正文末尾右下角渲染「TOPIC OWNER」,悬在操作栏正上方。
-          // 对齐官网 div.topic-owner .cooked::after(小号、斜体、加粗、#00AEFF、右浮动)。
-          if (this.isTopicOwner()) {
-            Text('TOPIC OWNER')
-              .width('100%')
-              .textAlign(TextAlign.End)
-              .fontSize(13)
-              .fontStyle(FontStyle.Italic)
-              .fontWeight(FontWeight.Bold)
-              .fontColor('#00AEFF')
-              .margin({ top: 10 })
-          }
-
           // discourse-solved 采纳答案:楼主视角的按钮,只挂在服务端给了 can_accept_answer /
           // can_unaccept_answer 的楼层(非一楼;主题未启用解答时为假,这里自然不渲染)。
-          // 与「楼主标记」不同:标记跟着 isTopicOwner(本楼是楼主发的),采纳按钮跟着"楼主对他人回复
-          // 的操作权"——本楼作者恰恰不是楼主(自己不能采纳自己的楼,服务端 can_accept_answer 已排除)。
           if (this.post.canAcceptAnswer === true || this.post.canUnacceptAnswer === true) {
             this.AcceptedAnswerButton()
           }
@@ -289,7 +276,7 @@ export struct TopicPostItem {
           this.PostFooter()
         }
         .width('100%')
-        .padding({ left: 10, right: 10 })
+        .padding({ left: 16, right: 16 })
         .alignItems(HorizontalAlign.Start)
 
         // 上次访问边界:红线画在这一楼(最后一条已读)的底边,替代常规灰色分割线 —— 楼间只此一条。
@@ -380,6 +367,17 @@ export struct TopicPostItem {
             FaIconView({ icon: def, color: BADGE_GOLD, iconSize: 15 })
               .margin({ left: 5 })
           }, (def: FaIconDefinition) => def.id)
+
+          if (this.isTopicOwner()) {
+            Text('楼主')
+              .fontSize(10)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(this.accent.color)
+              .backgroundColor(this.accent.surface)
+              .borderRadius(4)
+              .padding({ left: 5, right: 5, top: 1, bottom: 1 })
+              .margin({ left: 6 })
+          }
         }
         .width('100%')
         .alignItems(VerticalAlign.Center)
@@ -428,11 +426,22 @@ export struct TopicPostItem {
         })
       }
 
-      // 右上角:时间,时间右边是未读小蓝点。
+      // 右上角:时间 + 楼层号(点击复制该楼直链) + 未读小蓝点。
       Row() {
         Text(this.getRelativeTime())
-          .fontSize(13)
+          .fontSize(12)
           .fontColor($r('app.color.text_tertiary'))
+
+        if (this.post.postNumber > 0) {
+          Text(`#${this.post.postNumber}`)
+            .fontSize(12)
+            .fontColor($r('app.color.text_faint'))
+            .padding({ left: 5, right: 2, top: 2, bottom: 2 })
+            .accessibilityText(`第 ${this.post.postNumber} 楼，点击复制链接`)
+            .onClick(() => {
+              this.onCopyPostLink(this.post);
+            })
+        }
 
         // 蓝点常驻占位:读后 opacity 1→0 渐隐(~1.2s),槽位保留,左侧时间不位移。
         // 上报进行中:尺寸不变,opacity 在 1↔0.35 间来回("呼吸"=颜色变浅再变回),由 breatheDim 定时器驱动。
@@ -441,7 +450,7 @@ export struct TopicPostItem {
           .height(8)
           // 未读蓝点:语义强调色,明暗底都成立,保留字面量(勿映射 ld_accent,白天会变深蓝)。
           .fill('#66CCFF')
-          .margin({ left: 2 })
+          .margin({ left: 3 })
           .opacity(this.isPostRead() ? 0 : (this.breatheDim ? 0.35 : 1))
           .animation({ duration: this.breathing ? 700 : 1200, curve: Curve.EaseInOut })
       }
@@ -611,6 +620,13 @@ export struct TopicPostItem {
                     onResolveMedia: this.onResolveMedia,
                     currentPostNumber: reply.postNumber,
                     linkClicks: reply.linkClicks,
+                    polls: reply.polls ? reply.polls : [],
+                    onVote: (poll: Poll, optionIds: string[]) => {
+                      return this.onVote(reply, poll, optionIds);
+                    },
+                    onRemoveVote: (poll: Poll) => {
+                      return this.onRemoveVote(reply, poll);
+                    },
                     onTrackLink: (url: string) => {
                       this.onTrackLinkClick(reply, url);
                     }
@@ -811,7 +827,7 @@ export struct TopicPostItem {
           .height(16)
           .color($r('app.color.me_too_fg'))
       } else if (this.meTooLocal) {
-        FaIconView({ icon: this.faIcon('hand'), color: $r('app.color.ld_accent'), iconSize: 16 })
+        FaIconView({ icon: this.faIcon('hand'), color: this.accent.color, iconSize: 16 })
       } else {
         FaIconView({ icon: this.faIcon('hand'), color: $r('app.color.me_too_fg'), iconSize: 16 })
       }
@@ -1299,7 +1315,7 @@ export struct TopicPostItem {
           .height(18)
           .color($r('app.color.text_tertiary'))
       } else if (this.bookmarkedLocal) {
-        FaIconView({ icon: this.faIcon('bookmark'), color: $r('app.color.ld_accent'), iconSize: 16 })
+        FaIconView({ icon: this.faIcon('bookmark'), color: this.accent.color, iconSize: 16 })
       } else {
         FaIconView({ icon: this.faIcon('far-bookmark'), color: $r('app.color.icon_muted'), iconSize: 16 })
       }

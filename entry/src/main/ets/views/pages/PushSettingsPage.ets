@@ -1,3 +1,4 @@
+import { DEFAULT_ACCENT, THEME_ACCENT_KEY, ThemeAccent } from '../../common/theme/ThemeAccent';
 import { Log } from '../../services/logging/Log';
 import { common } from '@kit.AbilityKit';
 import { HdsNavigation, HdsNavigationTitleMode } from '@kit.UIDesignKit';
@@ -25,6 +26,7 @@ const TEST_PUSH_COOLDOWN_SEC: number = 60;
 // 通知子页:从设置页拆出。收纳系统推送开关、发送测试推送、推送中继地址,以及首启同意告知。
 @Component
 export struct PushSettingsPage {
+  @StorageProp(THEME_ACCENT_KEY) private accent: ThemeAccent = DEFAULT_ACCENT;
   // 窗口常驻全屏布局:内容层自行避让状态栏(背景层已天然铺满整屏,含状态栏条)。
   @StorageProp(SYS_TOP_INSET_KEY) private sysTopInset: number = 0;
   onBack: () => void = () => {};
@@ -224,10 +226,10 @@ export struct PushSettingsPage {
         LoadingProgress()
           .width(18)
           .height(18)
-          .color($r('app.color.ld_accent'))
+          .color(this.accent.color)
       } else {
         Toggle({ type: ToggleType.Switch, isOn: this.pushEnabled })
-          .selectedColor($r('app.color.ld_accent'))
+          .selectedColor(this.accent.fill)
           .onChange((isOn: boolean) => {
             this.setPushEnabled(isOn);
           })
@@ -262,7 +264,7 @@ export struct PushSettingsPage {
         LoadingProgress()
           .width(18)
           .height(18)
-          .color($r('app.color.ld_accent'))
+          .color(this.accent.color)
       } else if (this.testCooldownLeft > 0) {
         // 冷却中显示剩余秒数:让用户知道为什么点不动,而不是默默失败。
         Text(`${this.testCooldownLeft}s`)
@@ -272,7 +274,7 @@ export struct PushSettingsPage {
       } else {
         Text('发送')
           .fontSize(13)
-          .fontColor($r('app.color.ld_accent'))
+          .fontColor(this.accent.color)
           .margin({ right: 6 })
         this.ChevronIcon()
       }
@@ -588,6 +590,7 @@ export struct PushSettingsPage {
 // 排版上把大段说明拆成"一句话 + 三条要点",避免堆成一屏像法律条款没人看。
 @CustomDialog
 struct RelayConsentDialog {
+  @StorageProp(THEME_ACCENT_KEY) private accent: ThemeAccent = DEFAULT_ACCENT;
   controller: CustomDialogController = new CustomDialogController({ builder: RelayConsentDialog({}) });
   onAccept: () => void = () => {};
   onDecline: () => void = () => {};
@@ -638,7 +641,7 @@ struct RelayConsentDialog {
       Column() {
         SymbolGlyph($r('sys.symbol.bell_fill'))
           .fontSize(26)
-          .fontColor([$r('app.color.ld_accent')])
+          .fontColor([this.accent.color])
       }
       .width(56)
       .height(56)
@@ -728,7 +731,7 @@ struct RelayConsentDialog {
           .backgroundColor(Color.Transparent)
           .fontSize(17)
           .fontWeight(FontWeight.Medium)
-          .fontColor($r('app.color.ld_accent'))
+          .fontColor(this.accent.color)
           .onClick(() => {
             this.onAccept();
             this.controller.close();
@@ -746,6 +749,7 @@ struct RelayConsentDialog {
 // 自建中继地址输入框。样式对齐同仓 AddDohDialog(原生鸿蒙 AlertDialog 风格)。
 @CustomDialog
 struct RelayBaseUrlDialog {
+  @StorageProp(THEME_ACCENT_KEY) private accent: ThemeAccent = DEFAULT_ACCENT;
   controller: CustomDialogController = new CustomDialogController({ builder: RelayBaseUrlDialog({}) });
   onConfirm: (baseUrl: string) => void = () => {};
   @State private url: string = '';
@@ -817,7 +821,7 @@ struct RelayBaseUrlDialog {
           .backgroundColor(Color.Transparent)
           .fontSize(17)
           .fontWeight(FontWeight.Medium)
-          .fontColor($r('app.color.ld_accent'))
+          .fontColor(this.accent.color)
           .onClick(() => {
             // 校验交给调用方(saveCustomBaseUrl 统一做 https 校验),这里只负责回传。
             this.onConfirm(this.url);

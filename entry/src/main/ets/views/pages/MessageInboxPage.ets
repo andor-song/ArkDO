@@ -1,3 +1,4 @@
+import { DEFAULT_ACCENT, THEME_ACCENT_KEY, ThemeAccent } from '../../common/theme/ThemeAccent';
 import { Log } from '../../services/logging/Log';
 import { HdsNavigation, HdsNavigationTitleMode } from '@kit.UIDesignKit';
 import { MessageInboxPage as MessageInboxData, MessageThread } from '../../models/Message';
@@ -28,6 +29,7 @@ const AVATAR_SIZE: number = 44;
 // 点行进目的地按行类型:chat 会话(channelId 有效) → 原生聊天页;否则原生主题详情页。
 @Component
 export struct MessageInboxPage {
+  @StorageProp(THEME_ACCENT_KEY) private accent: ThemeAccent = DEFAULT_ACCENT;
   @StorageProp(SYS_TOP_INSET_KEY) private sysTopInset: number = 0;
   bridge: JsonNetworkClient | undefined = undefined;
   isArkWebReady: boolean = false;
@@ -226,7 +228,7 @@ export struct MessageInboxPage {
           Circle()
             .width(10)
             .height(10)
-            .fill($r('app.color.ld_accent'))
+            .fill(this.accent.color)
             .margin({ top: -2, right: -2 })
         }
       }

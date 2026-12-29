@@ -65,6 +65,7 @@ export function creditPageFixture(name = 'LdcCreditPage', options = {}) {
   f.context.CreditHistoryService = class {
     async load(tab, page) { historyReads++; return options.history ? options.history(tab, page) : creditOk({ envelopes: [], transactions: [], page, pageSize: 20, total: 0 }); }
   };
+  f.load('common/theme/ThemeAccent');
   const source = readEts(`views/pages/${name}`)
     .replace(/^import\s+[\s\S]*?\s+from\s+['"][^'"]+['"];\s*$/gm, '')
     .replace(/@(?:Component|Builder)\s*/g, '')

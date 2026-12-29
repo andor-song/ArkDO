@@ -1,3 +1,5 @@
+import { DEFAULT_ACCENT, THEME_ACCENT_KEY, ThemeAccent } from '../../common/theme/ThemeAccent';
+import { LengthMetrics } from '@ohos.arkui.node';
 import { SiteCapabilities } from '../../services/site/SiteCapabilities';
 import { Log } from '../../services/logging/Log';
 import { TopicCategory, TopicTag } from '../../models/Topic';
@@ -116,17 +118,17 @@ interface ConditionPillParams {
  *
  * 版块树和标签列表都很长(标签有几百个),所以用 Tab 切换让两者各占满滚动区,
  * 而不是上下堆叠——堆叠的话想选标签得先滚过整棵版块树。
- *
- * 「我的站点」不是筛选维度而是跳转入口,故单拎到滚动区之外、确认条正上方常驻:
- * 位置上与三块条件隔开,「点了立刻就走」的语义才不会和「暂存待确认」混在一起。
  */
 @Component
 export struct CategoryDrawer {
+  @StorageProp(THEME_ACCENT_KEY) private accent: ThemeAccent = DEFAULT_ACCENT;
   // 窗口常驻全屏布局:抽屉高度铺满物理屏,内容自行避让状态栏/导航条。
   @StorageProp(SYS_TOP_INSET_KEY) private sysTopInset: number = 0;
   @StorageProp(SYS_BOTTOM_INSET_KEY) private sysBottomInset: number = 0;
   bridge: ArkWebNetworkBridge = new ArkWebNetworkBridge();
-  isArkWebReady: boolean = false;
+  @Prop isArkWebReady: boolean = false;
+  @Prop categoryState: string = 'waiting';
+  onRetryCategories: () => void = () => {};
   // 分类异步加载,@Prop 才能在父组件更新后同步进抽屉(普通成员变量只在创建时赋值一次)。
   // @Watch:分类是异步从 /site.json 取的。用户可能在它回来之前就开始打字,
   // 那一次 onChange 拿到的 categoryHits 是空数组;分类到了不重算,搜索框里就永远显示
@@ -159,6 +161,9 @@ export struct CategoryDrawer {
   @Prop expandedIds: number[] = [];
   // 点展开箭头:只上报,由宿主增删。
   onToggleExpand: (categoryId: number) => void = () => {};
+  // 面板顶部拖拽条与标题区的下拉关闭手势回调。
+  onHeaderDragUpdate: (dy: number) => void = () => {};
+  onHeaderDragEnd: (dy: number, vy: number) => void = () => {};
 
   @State private activeTab: number = TAB_CATEGORY;
   // 两个 Tab 各自的手风琴状态。默认展开「我的」:自选的那几个是高频入口,整棵树/热门候选收着,想翻再点。
@@ -169,6 +174,7 @@ export struct CategoryDrawer {
   @State private tagQuery: string = '';
   @State private tagResults: TagSuggestion[] = [];
   @State private tagLoading: boolean = false;
+  @State private tagLoadFailed: boolean = false;
   // 版块搜索。与标签搜索同款输入框 —— 同一个抽屉里两页能力对齐,用户不必记「标签能搜、版块不能」。
   @State private categoryQuery: string = '';
   // 搜索结果。放在 @State 而不是渲染时现算:@Builder 里没有语句位置,
@@ -190,6 +196,7 @@ export struct CategoryDrawer {
   private tagScopeDirty: boolean = false;
 
   aboutToDisappear(): void {
+    this.tagSeq++;
     this.clearTagDebounce();
   }
 
@@ -227,16 +234,8 @@ export struct CategoryDrawer {
 
   build() {
     Column() {
-      // 面板模式的顶部拖拽条:不是抽屉的一部分,只有 panelMode 才渲染;Column 默认水平居中,36 宽的小横条自然居中。
-      if (this.panelMode) {
-        Row()
-          .width(36)
-          .height(4)
-          .borderRadius(2)
-          .backgroundColor($r('app.color.text_faint'))
-      }
+      this.DrawerDragHeader()
 
-      this.DrawerHeader()
       this.FilterSection()
 
       // 「关注动态」入口:不混进上面的 feed chips —— 那排是「主题列表的排序/范围」,
@@ -313,6 +312,39 @@ export struct CategoryDrawer {
   // ==================== 头部 ====================
 
   @Builder
+  private DrawerDragHeader() {
+    Column() {
+      if (this.panelMode) {
+        Row()
+          .width(36)
+          .height(4)
+          .borderRadius(2)
+          .backgroundColor($r('app.color.text_faint'))
+      }
+      this.DrawerHeader()
+    }
+    .width('100%')
+    .gesture(
+      PanGesture({ direction: PanDirection.Vertical, distance: 6 })
+        .onActionUpdate((event: GestureEvent) => {
+          if (this.panelMode) {
+            this.onHeaderDragUpdate(event.offsetY);
+          }
+        })
+        .onActionEnd((event: GestureEvent) => {
+          if (this.panelMode) {
+            this.onHeaderDragEnd(event.offsetY, event.velocityY);
+          }
+        })
+        .onActionCancel(() => {
+          if (this.panelMode) {
+            this.onHeaderDragEnd(0, 0);
+          }
+        })
+    )
+  }
+
+  @Builder
   private DrawerHeader() {
     Row() {
       Text('筛选')
@@ -325,7 +357,7 @@ export struct CategoryDrawer {
       if (!isDefaultTopicListQuery(this.draft)) {
         Text('重置')
           .fontSize(13)
-          .fontColor($r('app.color.brand'))
+          .fontColor(this.accent.color)
           .padding({ left: 8, right: 8, top: 6, bottom: 6 })
           .onClick(() => {
             this.onDraftChange(createDefaultTopicListQuery());
@@ -377,6 +409,7 @@ export struct CategoryDrawer {
         }, (feed: FeedDef) => `f${feed.key}`)
       }
       .listDirection(Axis.Horizontal)
+      .fadingEdge(true, { fadingEdgeLength: LengthMetrics.vp(18) })
       // Fade 而不是 Spring:横向列表的弹簧回弹会在边界露出一段空白,
       // 而这里两边贴着的就是面板边缘,淡出更干净。
       .edgeEffect(EdgeEffect.Fade)
@@ -444,15 +477,15 @@ export struct CategoryDrawer {
     Row({ space: 4 }) {
       Text(p.label)
         .fontSize(12)
-        .fontColor($r('app.color.brand'))
+        .fontColor(this.accent.color)
         .maxLines(1)
         .textOverflow({ overflow: TextOverflow.Ellipsis })
-      FaIconView({ icon: this.iconOf('xmark'), color: $r('app.color.brand'), iconSize: 9 })
+      FaIconView({ icon: this.iconOf('xmark'), color: this.accent.color, iconSize: 9 })
     }
     .height(26)
     .padding({ left: 10, right: 9 })
     .margin({ right: 6 })
-    .backgroundColor($r('app.color.info_soft_bg'))
+    .backgroundColor(this.accent.surface)
     .borderRadius(13)
     // 整枚都是热区:12 号字上挂一个 9px 的 ✕ 单独点很难点中,
     // 点胶囊任意位置即移除,符合「这颗胶囊整体代表一个可撤销的选择」。
@@ -482,14 +515,14 @@ export struct CategoryDrawer {
         Text(p.label)
           .fontSize(14)
           .fontWeight(this.activeTab === p.index ? FontWeight.Medium : FontWeight.Regular)
-          .fontColor(this.activeTab === p.index ? $r('app.color.brand') : $r('app.color.text_secondary'))
+          .fontColor(this.activeTab === p.index ? this.accent.color : $r('app.color.text_secondary'))
 
         // badge > 0 显数字;= -1 表示「已选但没有计数」(版块只能选一个),显一个小圆点。
         if (p.badge > 0) {
           Text(`${p.badge}`)
             .fontSize(10)
             .fontColor(Color.White)
-            .backgroundColor($r('app.color.brand'))
+            .backgroundColor(this.accent.fill)
             .borderRadius(7)
             .constraintSize({ minWidth: 14 })
             .height(14)
@@ -500,7 +533,7 @@ export struct CategoryDrawer {
           Circle()
             .width(6)
             .height(6)
-            .fill($r('app.color.brand'))
+            .fill(this.accent.color)
             .margin({ left: 5 })
         }
       }
@@ -511,7 +544,7 @@ export struct CategoryDrawer {
         .width(24)
         .height(2)
         .borderRadius(1)
-        .backgroundColor($r('app.color.brand'))
+        .backgroundColor(this.accent.fill)
         .opacity(this.activeTab === p.index ? 1 : 0)
         .scale({ x: this.activeTab === p.index ? 1 : 0.2 })
         .animation({ duration: TAB_INDICATOR_MS, curve: Curve.EaseOut })
@@ -562,7 +595,7 @@ export struct CategoryDrawer {
 
   // q 为空即「取热门标签前 limit 个」,不用先猜着打字。已经取过且上下文没变就不再打。
   private loadHotTagsIfNeeded(): void {
-    if (this.tagResultsLoaded && !this.tagScopeDirty) {
+    if (this.tagLoading || (this.tagResultsLoaded && !this.tagScopeDirty)) {
       return;
     }
     this.tagScopeDirty = false;
@@ -606,7 +639,10 @@ export struct CategoryDrawer {
       // top 与标签页对齐(那边是 Column 的 top:10),两页搜索框视觉一致。
       .padding({ left: 16, right: 16, top: 10, bottom: 6 })
 
-      if (this.categoryQuery.trim().length > 0) {
+      if (this.categories.length === 0 || this.topLevelCategories().length === 0) {
+        this.AllCategoriesRow()
+        this.CategoryStatus()
+      } else if (this.categoryQuery.trim().length > 0) {
         // 搜索态直出扁平结果:这时用户要的是「搜到的那几个」,
         // 再让他先展开「所有版块」手风琴纯属添堵(标签页也是同一处理)。
         this.CategorySearchResults()
@@ -616,6 +652,33 @@ export struct CategoryDrawer {
     }
     .width('100%')
     .alignItems(HorizontalAlign.Start)
+  }
+
+  @Builder
+  private CategoryStatus() {
+    Column({ space: 12 }) {
+      if (this.categoryState === 'waiting' || this.categoryState === 'loading') {
+        LoadingProgress()
+          .width(24)
+          .height(24)
+          .color(this.accent.color)
+      }
+      Text(this.categoryState === 'failed' ? '版块加载失败' : (this.categoryState === 'ready'
+        ? '暂无可选版块' : (this.categoryState === 'waiting' ? '正在连接站点…' : '正在加载版块…')))
+        .fontSize(14)
+        .fontColor($r('app.color.text_secondary'))
+      if (this.categoryState === 'failed') {
+        Button('重试')
+          .fontSize(15)
+          .fontColor(this.accent.color)
+          .backgroundColor($r('app.color.fill_subtle'))
+          .height(40)
+          .padding({ left: 24, right: 24 })
+          .onClick(() => { this.onRetryCategories(); })
+      }
+    }
+    .width('100%')
+    .padding({ top: 36, bottom: 24 })
   }
 
   // 常规浏览:不限版块 + 两个手风琴分组(或直接铺开整棵树)。
@@ -794,7 +857,7 @@ export struct CategoryDrawer {
       Row() {
         FaIconView({
           icon: this.iconOf('layer-group'),
-          color: this.draft.category === undefined ? $r('app.color.brand') : $r('app.color.text_secondary'),
+          color: this.draft.category === undefined ? this.accent.color : $r('app.color.text_secondary'),
           iconSize: 14
         })
       }
@@ -805,17 +868,17 @@ export struct CategoryDrawer {
       Text('不限版块')
         .fontSize(15)
         .fontWeight(this.draft.category === undefined ? FontWeight.Medium : FontWeight.Regular)
-        .fontColor(this.draft.category === undefined ? $r('app.color.brand') : $r('app.color.text_primary'))
+        .fontColor(this.draft.category === undefined ? this.accent.color : $r('app.color.text_primary'))
         .layoutWeight(1)
 
       if (this.draft.category === undefined) {
-        FaIconView({ icon: this.iconOf('check'), color: $r('app.color.brand'), iconSize: 13 })
+        FaIconView({ icon: this.iconOf('check'), color: this.accent.color, iconSize: 13 })
       }
     }
     .width('100%')
     .height(ROW_HEIGHT)
     .padding({ left: 12, right: 16 })
-    .backgroundColor(this.draft.category === undefined ? $r('app.color.info_soft_bg') : Color.Transparent)
+    .backgroundColor(this.draft.category === undefined ? this.accent.surface : Color.Transparent)
     .onClick(() => {
       this.setCategory(undefined);
     })
@@ -852,7 +915,7 @@ export struct CategoryDrawer {
         Text(p.category.name)
           .fontSize(p.isChild ? 14 : 15)
           .fontWeight(this.isCategorySelected(p.category.id) ? FontWeight.Medium : FontWeight.Regular)
-          .fontColor(this.isCategorySelected(p.category.id) ? $r('app.color.brand') : $r('app.color.text_primary'))
+          .fontColor(this.isCategorySelected(p.category.id) ? this.accent.color : $r('app.color.text_primary'))
           .maxLines(1)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
           // 名字让位给面包屑:超长时优先把父路径挤掉,当前条目名保持可读。
@@ -875,7 +938,7 @@ export struct CategoryDrawer {
         FaIconView({ icon: this.iconOf('lock'), color: $r('app.color.text_faint'), iconSize: 12 })
           .margin({ left: 6, right: 4 })
       } else if (this.isCategorySelected(p.category.id)) {
-        FaIconView({ icon: this.iconOf('check'), color: $r('app.color.brand'), iconSize: 13 })
+        FaIconView({ icon: this.iconOf('check'), color: this.accent.color, iconSize: 13 })
           .margin({ left: 6 })
       }
 
@@ -902,7 +965,7 @@ export struct CategoryDrawer {
     .height(ROW_HEIGHT)
     .padding({ left: p.isChild ? 28 : 12, right: 16 })
     .opacity(this.isRestricted(p.category) ? 0.45 : 1)
-    .backgroundColor(this.isCategorySelected(p.category.id) ? $r('app.color.info_soft_bg') : Color.Transparent)
+    .backgroundColor(this.isCategorySelected(p.category.id) ? this.accent.surface : Color.Transparent)
     .onClick(() => {
       this.handleCategoryTap(p.category);
     })
@@ -943,7 +1006,7 @@ export struct CategoryDrawer {
               this.handleTagQueryChanged(value);
             })
           if (this.tagLoading) {
-            LoadingProgress().width(16).height(16).color($r('app.color.brand'))
+            LoadingProgress().width(16).height(16).color(this.accent.color)
           }
         }
         .layoutWeight(1)
@@ -983,7 +1046,9 @@ export struct CategoryDrawer {
       }
 
       // 手风琴开着时热门组要展开才画;搜索态/无自选标签时它就是唯一的列表,直接画。
-      if (this.hotListVisible() && this.hotTagResults().length > 0) {
+      if (this.hotListVisible() && this.tagLoadFailed) {
+        this.TagLoadFailure()
+      } else if (this.hotListVisible() && this.hotTagResults().length > 0) {
         Column() {
           ForEach(this.hotTagResults(), (tag: TagSuggestion) => {
             this.TagRow({ name: tag.name, id: tag.id, slug: undefined })
@@ -994,7 +1059,7 @@ export struct CategoryDrawer {
         .transition(this.expandTransition())
       } else if (this.hotListVisible() && !this.tagLoading) {
         // 热门组收着时不出这句(hotListVisible 已经挡住):那时页面上明明有「我的标签」可点,
-        // 「暂无可选标签」是句错话。展开了却取不到东西(请求失败/该版块下没标签)才该说这句。
+        // 「暂无可选标签」是句错话。展开后确认没有候选才该说这句。
         Text(this.tagQuery.trim().length > 0 ? '没有匹配的标签' : '暂无可选标签')
           .fontSize(13)
           .fontColor($r('app.color.text_tertiary'))
@@ -1016,7 +1081,7 @@ export struct CategoryDrawer {
       Row() {
         FaIconView({
           icon: this.iconOf('tags'),
-          color: this.draft.tag === undefined ? $r('app.color.brand') : $r('app.color.text_secondary'),
+          color: this.draft.tag === undefined ? this.accent.color : $r('app.color.text_secondary'),
           iconSize: 14
         })
       }
@@ -1027,17 +1092,17 @@ export struct CategoryDrawer {
       Text('不限标签')
         .fontSize(15)
         .fontWeight(this.draft.tag === undefined ? FontWeight.Medium : FontWeight.Regular)
-        .fontColor(this.draft.tag === undefined ? $r('app.color.brand') : $r('app.color.text_primary'))
+        .fontColor(this.draft.tag === undefined ? this.accent.color : $r('app.color.text_primary'))
         .layoutWeight(1)
 
       if (this.draft.tag === undefined) {
-        FaIconView({ icon: this.iconOf('check'), color: $r('app.color.brand'), iconSize: 13 })
+        FaIconView({ icon: this.iconOf('check'), color: this.accent.color, iconSize: 13 })
       }
     }
     .width('100%')
     .height(ROW_HEIGHT)
     .padding({ left: 12, right: 16 })
-    .backgroundColor(this.draft.tag === undefined ? $r('app.color.info_soft_bg') : Color.Transparent)
+    .backgroundColor(this.draft.tag === undefined ? this.accent.surface : Color.Transparent)
     .onClick(() => {
       this.setTag(undefined);
     })
@@ -1068,19 +1133,19 @@ export struct CategoryDrawer {
       Text(p.name)
         .fontSize(15)
         .fontWeight(this.isTagSelected(p.name) ? FontWeight.Medium : FontWeight.Regular)
-        .fontColor(this.isTagSelected(p.name) ? $r('app.color.brand') : $r('app.color.text_primary'))
+        .fontColor(this.isTagSelected(p.name) ? this.accent.color : $r('app.color.text_primary'))
         .layoutWeight(1)
         .maxLines(1)
         .textOverflow({ overflow: TextOverflow.Ellipsis })
 
       if (this.isTagSelected(p.name)) {
-        FaIconView({ icon: this.iconOf('check'), color: $r('app.color.brand'), iconSize: 13 })
+        FaIconView({ icon: this.iconOf('check'), color: this.accent.color, iconSize: 13 })
       }
     }
     .width('100%')
     .height(ROW_HEIGHT)
     .padding({ left: 12, right: 16 })
-    .backgroundColor(this.isTagSelected(p.name) ? $r('app.color.info_soft_bg') : Color.Transparent)
+    .backgroundColor(this.isTagSelected(p.name) ? this.accent.surface : Color.Transparent)
     .onClick(() => {
       // 与点版块同款语义:点即选中(单选,替换掉原来那个),不做「再点一次取消」——
       // 取消统一交给上面的「不限标签」,两页的退出方式因此也一致。
@@ -1154,7 +1219,7 @@ export struct CategoryDrawer {
         .fontSize(15)
         .fontWeight(FontWeight.Medium)
         .fontColor(this.isDirty() ? Color.White : $r('app.color.text_secondary'))
-        .backgroundColor(this.isDirty() ? $r('app.color.brand') : $r('app.color.surface_muted'))
+        .backgroundColor(this.isDirty() ? this.accent.fill : $r('app.color.surface_muted'))
         .borderRadius(20)
         // 主按钮抬一点:面板底色与按钮同为浅色时,没有投影时按钮边界会糊在背景里。
         .shadow(this.isDirty()
@@ -1217,12 +1282,14 @@ export struct CategoryDrawer {
     // 版块变了,标签候选的上下文跟着变(/tags/filter/search 带 categoryId 后只回该版块下的标签)。
     // 但选版块是抽屉里最高频的动作,不能每点一下就打一次联想请求——热门候选此刻没在显示时
     // (不在标签页、或手风琴把热门组收着)只记脏,等它真要显示时再取。
+    this.clearTagDebounce();
     if (this.activeTab !== TAB_TAG || !this.hotListVisible()) {
+      this.tagSeq++;
+      this.tagLoading = false;
       this.tagScopeDirty = true;
       return;
     }
-    this.clearTagDebounce();
-    this.loadTagSuggestions(this.tagQuery.trim(), category);
+    this.loadTagSuggestions(this.tagQuery.trim(), category?.id ?? -1);
   }
 
   private setTag(tag?: TopicTag): void {
@@ -1240,9 +1307,33 @@ export struct CategoryDrawer {
     this.setCategory(category);
   }
 
+  @Builder
+  private TagLoadFailure() {
+    Column({ space: 6 }) {
+      Text('标签加载失败')
+        .fontSize(13)
+        .fontColor($r('app.color.text_secondary'))
+      Button('重试', { type: ButtonType.Normal, buttonStyle: ButtonStyleMode.TEXTUAL })
+        .fontSize(13)
+        .fontColor(this.accent.color)
+        .constraintSize({ minHeight: 40 })
+        .onClick(() => {
+          this.loadTagSuggestions(this.tagQuery.trim());
+        })
+    }
+    .width('100%')
+    .padding({ top: 10, bottom: 6 })
+    .alignItems(HorizontalAlign.Center)
+  }
+
   private handleTagQueryChanged(value: string): void {
     this.tagQuery = value;
     this.clearTagDebounce();
+    this.tagSeq++;
+    this.tagResults = [];
+    this.tagLoadFailed = false;
+    this.tagLoading = true;
+    this.tagResultsLoaded = false;
     // 清空输入不是「没有候选」,而是回到默认的热门标签列表。
     this.tagDebounceTimer = setTimeout(() => {
       this.tagDebounceTimer = -1;
@@ -1250,21 +1341,25 @@ export struct CategoryDrawer {
     }, TAG_DEBOUNCE_MS);
   }
 
-  // category 显式传入而不读 this.draft:setCategory 里调用时 draft 还没被宿主回传更新。
-  private async loadTagSuggestions(query: string, category?: TopicCategory): Promise<void> {
+  // setCategory 显式传新 ID；-1 表示清除版块，避免读到父组件尚未回传更新的草稿。
+  private async loadTagSuggestions(query: string, categoryId: number = this.draft.category?.id ?? -1): Promise<void> {
+    const seq: number = ++this.tagSeq;
+    this.tagResults = [];
+    this.tagResultsLoaded = false;
+    this.tagLoadFailed = false;
     if (!this.isArkWebReady) {
+      this.tagLoading = false;
+      this.tagLoadFailed = true;
       return;
     }
-    const scope: TopicCategory | undefined = category !== undefined ? category : this.draft.category;
 
     // 「没输搜索词 + 没选版块」= 要的是站点热门标签,而不是一次联想查询。
     // 这份数据 /site.json 里就有(top_tags),而首页早已为版块树拉过那个接口 —— 直接读缓存,
     // 既省一次请求,又绕开 /tags/filter/search 的 max_tag_search_results 上限
-    // (默认只有 5,超了整个请求会被拒,曾导致 meta.discourse.org 上「暂无可选标签」)。
-    if (query.length === 0 && scope === undefined) {
+    // (默认只有 5,超了整个请求会被拒,会导致「暂无可选标签」)。
+    if (query.length === 0 && categoryId < 0) {
       const top: TopicTag[] = CategoryIndex.topTags();
       if (top.length > 0) {
-        this.tagSeq++;
         this.tagLoading = false;
         this.tagResults = CategoryDrawer.toSuggestions(top);
         this.tagResultsLoaded = true;
@@ -1273,29 +1368,30 @@ export struct CategoryDrawer {
       // 拿不到就照旧走联想接口兜底:站点信息可能还没加载完,或该站没开标签功能。
     }
 
-    const seq: number = this.tagSeq + 1;
-    this.tagSeq = seq;
     this.tagLoading = true;
-
-    const service: TopicService = new TopicService(this.bridge);
-    // 选了版块就带 categoryId:几百个标签里只留该版块下的那些,标签区才谈得上可用。
-    const result: NetworkResult<TagSuggestion[]> = scope !== undefined
-      ? await service.searchTags(scope.id, query, [])
-      : await service.searchTagsSiteWide(query, []);
+    let result: NetworkResult<TagSuggestion[]> | undefined;
+    try {
+      const service: TopicService = new TopicService(this.bridge);
+      result = categoryId >= 0
+        ? await service.searchTags(categoryId, query, [])
+        : await service.searchTagsSiteWide(query, []);
+    } catch (_error) {
+      // 连接拒绝与失败结果使用相同的重试入口。
+    }
 
     if (seq !== this.tagSeq) {
       return;
     }
     this.tagLoading = false;
-    if (result.success && result.data) {
+    if (result && result.success && result.data) {
       // 已选中的标签**不再**从候选里剔除:选中态现在画在行上(与版块行一致),
       // 剔掉反而让人以为标签消失了,而且选中项从列表里凭空抽走会让下面的行往上跳。
       this.tagResults = result.data;
       this.tagResultsLoaded = true;
       return;
     }
-    this.tagResults = [];
-    Log.i(`${LOG_TAG} tag suggest failed status=${result.statusCode}`);
+    this.tagLoadFailed = true;
+    Log.i(`${LOG_TAG} tag suggest failed status=${result?.statusCode ?? 0}`);
   }
 
   // top_tags 只有 {id,name,slug},没有 count/description —— 抽屉的标签行只用到 name,

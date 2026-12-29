@@ -14,7 +14,7 @@ const PREF_KEY_ID_SEQ: string = 'doh_id_seq';
 
 /**
  * 内置 DoH:不可删除,首次启动种子数据,也是删除 active 后的兜底。
- * 五条内置项都恒在列表中(缺失自动补回):edge 为默认激活项(装机即用,唯一保 linux.do 真 IP),
+ * 新安装默认使用系统 DNS。开关打开后使用所选预设；五条内置项缺失时自动补回。
  * 阿里云/360/DNSPod 为国内国情优选预设(供切进/测速),arkdo 为备用预设。
  */
 export const DOH_EDGE_ID: string = 'builtin-edge';
@@ -40,7 +40,7 @@ export const DOH_DNSPOD_ID: string = 'builtin-dnspod';
 const DOH_DNSPOD_NAME: string = '腾讯 DNSPod';
 const DOH_DNSPOD_URL: string = 'https://doh.pub/dns-query';
 
-const DOH_BUILTIN_NAME: string = '系统默认';
+const DOH_BUILTIN_NAME: string = '论坛备用';
 const DOH_BUILTIN_URL: string = 'https://arkdo.ddd.oaifree.com/query-dns';
 
 /** DoH 解析模式:AUTO 失败回退系统 DNS(稳妥);SECURE_ONLY 只用 DoH,失败即加载失败。 */
@@ -65,6 +65,7 @@ export interface DohServer {
  * 根页挂载与切站时重新下发,避免 L 站专用解析器影响其他论坛。
  */
 export class DohManager {
+  /** @throws { Error } 存储不可用；调用方捕获并保留默认配置。 */
   private static getStore(context: common.Context): preferences.Preferences {
     return preferences.getPreferencesSync(context, { name: PREF_STORE_NAME });
   }
@@ -75,11 +76,11 @@ export class DohManager {
       const store: preferences.Preferences = DohManager.getStore(context);
       const rawServers: string = store.getSync(PREF_KEY_SERVERS, '') as string;
       if (rawServers.length === 0) {
-        // 首次启动:种子两条内置项(edge 置顶为默认激活 + arkdo 备用)+ 默认开启。
+        // 预选配置不等于启用。已有服务器列表的安装保留原来的开关和选择。
         const seed: DohServer[] = DohManager.builtinServers();
         store.putSync(PREF_KEY_SERVERS, JSON.stringify(seed));
         store.putSync(PREF_KEY_ACTIVE_ID, DOH_EDGE_ID);
-        store.putSync(PREF_KEY_ENABLED, true);
+        store.putSync(PREF_KEY_ENABLED, false);
         // L 站默认 SECURE_ONLY:首屏不踩污染系统 DNS。专用解析器在其他站点不生效。
         // challenges.cloudflare.com 的覆盖问题改由"过盾期间临时借用 AUTO"解决(见 applyTransientMode)。
         store.putSync(PREF_KEY_MODE, DohResolveMode.SECURE_ONLY);
@@ -116,9 +117,9 @@ export class DohManager {
   static isEnabled(context: common.Context): boolean {
     try {
       const store: preferences.Preferences = DohManager.getStore(context);
-      return store.getSync(PREF_KEY_ENABLED, true) as boolean;
+      return store.getSync(PREF_KEY_ENABLED, false) === true;
     } catch (err) {
-      return true;
+      return false;
     }
   }
 
@@ -237,7 +238,7 @@ export class DohManager {
       const secureMode: webview.SecureDnsMode =
         mode === DohResolveMode.SECURE_ONLY ? webview.SecureDnsMode.SECURE_ONLY : webview.SecureDnsMode.AUTO;
       webview.WebviewController.setHttpDns(secureMode, active.url);
-      Log.i(`${LOG_TAG} setHttpDns mode=${mode} name=${active.name} transient=${transient}`);
+      Log.i(`${LOG_TAG} setHttpDns mode=${mode} transient=${transient}`);
     } catch (err) {
       Log.e(`${LOG_TAG} setHttpDns failed: ${JSON.stringify(err)}`);
     }
@@ -330,7 +331,8 @@ export class DohManager {
           typeof candidate.url === 'string' && typeof candidate.builtin === 'boolean') {
           result.push({
             id: candidate.id,
-            name: candidate.name,
+            name: candidate.id === DOH_BUILTIN_ID && candidate.url === DOH_BUILTIN_URL && candidate.builtin
+              ? DOH_BUILTIN_NAME : candidate.name,
             url: candidate.url,
             builtin: candidate.builtin
           });

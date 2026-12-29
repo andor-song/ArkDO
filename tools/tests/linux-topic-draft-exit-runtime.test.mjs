@@ -3,6 +3,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import { stripTypeScriptTypes } from 'node:module';
 import test from 'node:test';
 import vm from 'node:vm';
+import { draftPreferences } from './helpers/draft-disk.mjs';
 
 const root = new URL('../../entry/src/main/ets/', import.meta.url);
 const source = readFileSync(new URL('views/pages/TopicDetailPage.ets', root), 'utf8');
@@ -18,11 +19,12 @@ function method(name) {
 function moduleCode(file) {
   return readFileSync(new URL(file, root), 'utf8').replace(/^import\s+[\s\S]*?\s+from\s+['"][^'"]+['"];\s*$/gm, '').replace(/^export /gm, '');
 }
-function fixture() {
+function fixture(disk = new Map()) {
   const saves = [], deletes = [], toasts = [], storage = new Map(), timers = new Map();
   const site = { BASE_URL: 'https://example.test', epoch: 0 }, session = { version: 0 };
   const publication = deferred(); let now = 0, nextId = 0, deletionThrows = false;
   const context = vm.createContext({
+    preferences: draftPreferences(disk),
     Log: { i() {}, w() {}, e() {} }, LOG_TAG: '', REPLY_DRAFT_SAVE_DEBOUNCE_MS: 2000,
     COMPOSER_ANIM_MS: 220, CHANNEL_UNSUBSCRIBE_DEFER_MS: 600, COMPOSER_OVERLAY_VISIBLE_KEY: 'composer',
     AppConstants: site, CurrentSite: site, SessionEventBus: { getCurrentVersion: () => session.version }, Curve: { Friction: 1 },
@@ -44,10 +46,13 @@ function fixture() {
   vm.runInContext(stripTypeScriptTypes(moduleCode('services/draft/DraftPublishRaceGuard.ets')), context);
   const helper = 'services/draft/TopicDraftRecovery.ets';
   if (existsSync(new URL(helper, root))) vm.runInContext(stripTypeScriptTypes(moduleCode(helper)), context);
+  vm.runInContext(stripTypeScriptTypes(moduleCode('services/draft/DraftRecoveryStore.ets')), context);
+  vm.runInContext('DraftRecoveryStore.init({})', context);
   const names = ['scheduleEditDraftSave', 'saveEditDraftNow', 'scheduleReplyDraftSave', 'saveReplyDraftNow',
-    'closeFullComposer', 'resetComposerModes', 'aboutToDisappear', 'invalidateEarlierPrefetch', 'settleReplyDraftInFlight', 'purgeLateDraft',
-    'deleteReplyDraft', 'deleteResumedDraftIfAny', 'submitEdit', 'submitReply', 'maybeOpenDraftComposer',
+    'closeFullComposer', 'resetComposerModes', 'aboutToDisappear', 'resetCreatedPostFetch', 'invalidateEarlierPrefetch', 'settleReplyDraftInFlight', 'purgeLateDraft',
+    'deleteReplyDraft', 'deleteResumedDraftIfAny', 'submitEdit', 'submitReply', 'maybeOpenDraftComposer', 'finishPublishedDraft',
     'captureDraftSnapshot', 'queueDraftSnapshot', 'persistDraftSnapshot', 'flushComposerDraft', 'draftRecoveryKey',
+    'localReplyRecoveryOwner', 'persistLocalReplyRecovery', 'storeLocalReplySnapshot', 'localRecoveryInput', 'localRecoveryMetadata', 'clearLocalReplySnapshot',
     'claimComposerOverlay', 'releaseComposerOverlay', 'openComposerForTopic', 'beginDraftComposer', 'currentDraftRecoveryKey', 'bindDraftOwner', 'draftState', 'isDraftOwnerCurrent', 'closeComposer', 'restoreRecoverableDraft', 'clearDraftTimers', 'openFullComposer'];
   const overlayState = source.match(/^let topicComposerOverlay\w*: number = 0;/gm) || [];
   vm.runInContext(stripTypeScriptTypes(overlayState.join("\n")), context);
@@ -65,7 +70,7 @@ function fixture() {
       pendingEditText: 'latest edit', pendingReplyText: '', pendingReplyTargetPostNumber: 0,
       replyTargetPostNumber: 0, boostTargetPostId: 0,
       composerHeaderTitle: '编辑', composerInitialText: 'original', composerInitialKb: 0,
-      readController: { detach() {} }, presence: { stop() {} }, createdFetchTimer: -1, flashClearTimerId: -1,
+      readController: { detach() {} }, presence: { stop() {} }, createdFetchTimer: -1, createdFetchGeneration: 0, flashClearTimerId: -1,
       pendingPosts: [], dataSource: { appendPosts() {}, totalCount: () => 1 },
       getUIContext: () => ({ animateTo: (_options, action) => action() }),
       showComposerToast: text => toasts.push(text), showToastAfterComposerClose: text => toasts.push(text),
@@ -106,6 +111,50 @@ test('edit closed inside debounce saves final text with its original post and ra
   f.saves[0].resolve(success(5)); await settle(); await f.advance(2500);
   assert.equal(f.saves.length, 1); assert.equal(f.page.showFullComposer, false);
   assert.equal(f.page.editingPostId, 0);
+});
+
+for (const mode of ['reply', 'edit']) {
+  test(`${mode}: disk recovery before debounce keeps context and is cleared after sync`, async () => {
+    const disk = new Map(), first = fixture(disk);
+    if (mode === 'reply') {
+      first.page.editingPostId = 0;
+      first.page.pendingReplyText = '尚未联网的定向回复';
+      first.page.replyTargetPostNumber = 25;
+      first.page.scheduleReplyDraftSave();
+    } else first.page.scheduleEditDraftSave();
+    assert.equal(first.saves.length, 0);
+    const restart = fixture(disk);
+    function reopen(userId) {
+      const page = restart.make(); page.resetComposerModes(); page.showFullComposer = false;
+      page.currentUser = { id: userId }; page.maybeOpenDraftComposer(); return page;
+    }
+    assert.equal(reopen(8).showFullComposer, false);
+    const recovered = reopen(7);
+    assert.equal(recovered.showFullComposer, true);
+    if (mode === 'reply') {
+      assert.equal(recovered.pendingReplyText, '尚未联网的定向回复');
+      assert.equal(recovered.replyTargetPostNumber, 25);
+    } else {
+      assert.equal(recovered.pendingEditText, 'latest edit');
+      assert.equal(recovered.editingPostId, 456);
+      assert.equal(recovered.editingOriginalRaw, 'original');
+    }
+    const saving = mode === 'reply' ? recovered.saveReplyDraftNow() : recovered.saveEditDraftNow();
+    restart.saves[0].resolve(success(5)); assert.equal(await saving, true);
+    const clean = fixture(disk).make(); clean.resetComposerModes(); clean.showFullComposer = false;
+    clean.maybeOpenDraftComposer(); assert.equal(clean.showFullComposer, false);
+  });
+}
+
+test('an old reply save cannot clear identical unsent text now addressed to a different floor', async () => {
+  const disk = new Map(), first = fixture(disk);
+  const page = first.page; page.editingPostId = 0; page.pendingReplyText = 'same words';
+  page.replyTargetPostNumber = 12; page.scheduleReplyDraftSave();
+  const saving = page.saveReplyDraftNow();
+  page.replyTargetPostNumber = 27; page.scheduleReplyDraftSave();
+  first.saves[0].resolve(success(5)); await saving;
+  const recovered = fixture(disk).make(); recovered.resetComposerModes(); recovered.showFullComposer = false;
+  recovered.maybeOpenDraftComposer(); assert.equal(recovered.replyTargetPostNumber, 27);
 });
 
 test('newer closing text waits for old save and uses its returned sequence', async () => {
@@ -313,6 +362,37 @@ test('input added during publication remains recoverable after disappearance and
   const reopened = f.make(); reopened.resetComposerModes(); reopened.showFullComposer = false; reopened.maybeOpenDraftComposer();
   assert.equal(reopened.pendingEditText, 'last text typed during publication'); assert.equal(reopened.showFullComposer, true);
 });
+
+for (const mode of ['edit', 'reply']) {
+  test(`${mode}: a successful publication only clears the submitted version, not input typed while waiting`, async () => {
+    const disk = new Map(), f = fixture(disk), page = f.page;
+    if (mode === 'reply') {
+      page.editingPostId = 0; page.replyTargetPostNumber = 17;
+      page.pendingReplyText = 'posted'; page.scheduleReplyDraftSave();
+    } else {
+      page.pendingEditText = 'posted'; page.scheduleEditDraftSave();
+    }
+    const publishing = mode === 'reply' ? page.submitReply('posted', 0, 0) : page.submitEdit('posted');
+    if (mode === 'reply') {
+      page.pendingReplyText = 'not sent yet'; page.scheduleReplyDraftSave();
+    } else {
+      page.pendingEditText = 'not sent yet'; page.scheduleEditDraftSave();
+    }
+    await f.advance(2100); assert.equal(f.saves.length, 0);
+    f.publication.resolve(success(mode === 'edit' ? { id: 456 } : { post: { id: 789 }, pending: false }));
+    assert.equal(await publishing, true);
+    for (const current of [page, fixture(disk).page]) {
+      if (current !== page) { current.resetComposerModes(); current.showFullComposer = false; current.maybeOpenDraftComposer(); }
+      assert.equal(mode === 'edit' ? current.pendingEditText : current.pendingReplyText, 'not sent yet');
+      if (mode === 'edit') assert.equal(current.editingOriginalRaw, 'posted');
+      else assert.equal(current.replyTargetPostNumber, 17);
+    }
+    await f.advance(2100); assert.equal(f.saves.length, 1);
+    assert.equal(f.saves[0].input.reply, 'not sent yet');
+    assert.equal(f.saves[0].input.sequence, 0);
+    f.saves[0].resolve(success(1)); await settle();
+  });
+}
 
 test('a site epoch change blocks a queued draft even after the URL has switched back', async () => {
   const f = fixture(); f.page.scheduleEditDraftSave(); await f.advance(2000);

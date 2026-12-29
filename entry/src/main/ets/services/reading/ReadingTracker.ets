@@ -199,7 +199,12 @@ export class ReadingTracker {
   }
 
   scrolled(): void {
-    this.lastScrolled = Date.now();
+    const now: number = Date.now();
+    if (now - this.lastScrolled > PAUSE_UNLESS_SCROLLED_MS) {
+      // 恢复滚动时可见楼层已变，不能把上次 tick 到这次滚动的间隔算到新楼。
+      this.lastTick = now;
+    }
+    this.lastScrolled = now;
   }
 
   // 把已读楼层预置进 readPosts/totalTimings,避免对已读楼重复计时上报。
@@ -260,21 +265,22 @@ export class ReadingTracker {
 
   private tick(): void {
     const now: number = Date.now();
+    const activeUntil: number = this.lastScrolled + PAUSE_UNLESS_SCROLLED_MS;
+    const diff: number = Math.max(0, Math.min(now, activeUntil) - this.lastTick);
+    this.lastTick = now;
 
     // 长时间没滚动就停止计时(防挂机误读)。
     // 停的只是「继续累加时长」,不是「把已经攒好的批次也压着不发」—— 队列里可能正躺着一批
     // 因退避/撞盾挂起而没发出去的账,挂机 3 分钟后就再也没有别的时机去推它了(tick 是唯一的
     // 驱动源),蓝点会一直留着。故先给一次发送机会再返回。
-    if (now - this.lastScrolled > PAUSE_UNLESS_SCROLLED_MS) {
+    if (diff === 0) {
       if (!this.inProgress) {
         this.sendNextConsolidatedTiming();
       }
       return;
     }
 
-    const diff: number = now - this.lastTick;
     this.lastFlush += diff;
-    this.lastTick = now;
 
     let rush: boolean = false;
     this.timings.forEach((timing: number, postNumber: number) => {
@@ -321,9 +327,10 @@ export class ReadingTracker {
       const total: number = this.totalTimings.get(postNumber) ?? 0;
       // 已确认已读的楼层(readPosts:服务端已读 + 已成功上报)不再重复上报——
       // 来回滚动让它们重回视口也不会再发 timings,避免冗余请求喂出速率盾。
-      if (time > 0 && total < MAX_TRACKING_TIME_MS && !this.readPosts.has(postNumber)) {
-        this.totalTimings.set(postNumber, total + time);
-        newTimings.set(postNumber, time);
+      const allowedTime: number = Math.min(time, MAX_TRACKING_TIME_MS - total);
+      if (allowedTime > 0 && !this.readPosts.has(postNumber)) {
+        this.totalTimings.set(postNumber, total + allowedTime);
+        newTimings.set(postNumber, allowedTime);
       }
       this.timings.set(postNumber, 0);
     });

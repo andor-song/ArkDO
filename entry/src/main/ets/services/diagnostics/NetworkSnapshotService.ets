@@ -9,7 +9,7 @@ import { Log } from '../logging/Log';
 
 const LOG_TAG: string = '[ArkDO][NetSnapshot]';
 const PROBE_TIMEOUT_MS: number = 6000;
-// 摘录日志时只留关键行,并排除响应体(verbose 下正文会把现场淹掉)。
+// 只摘录本机的诊断摘要，不递归包含上次快照。
 const TAIL_LINE_LIMIT: number = 25;
 
 /**
@@ -21,7 +21,7 @@ const TAIL_LINE_LIMIT: number = 25;
  *   2) **直连**实测（绕开 DoH，用来区分「DoH 不通」还是「整条网络不通」）
  *   3) 登录/cookie 现状（`_t` / `cf_clearance` 存在性——掉登录与 CF 都看这两个）
  *   4) 最近的关键日志行（宿主加载、会话判定、网络失败、挑战）
- * 报告同时写入日志文件，所以「导出日志」也会带上它。
+ * 报告只展示给用户，不再回写系统或文件日志。
  */
 export class NetworkSnapshotService {
   static async collect(context: common.Context): Promise<string> {
@@ -30,10 +30,17 @@ export class NetworkSnapshotService {
     lines.push(`站点 ${AppConstants.BASE_URL}`);
 
     const enabled: boolean = DohManager.isEnabled(context);
-    const mode: string = String(DohManager.getMode(context));
-    const active: DohServer = DohManager.getActiveServer(context);
-    lines.push(`DoH 配置 enabled=${enabled} mode=${mode} active=${active.name} url=${active.url}`);
-    lines.push(`DoH 实测 ${await NetworkSnapshotService.probeDoh(active.url)}`);
+    if (enabled) {
+      const mode: string = String(DohManager.getMode(context));
+      const active: DohServer = DohManager.getActiveServer(context);
+      const host: string = NetworkSnapshotService.safeDohHost(active.url);
+      lines.push(`DoH 配置 enabled=true mode=${mode} host=${host}`);
+      if (host !== '无效地址') {
+        lines.push(`DoH 实测 ${await NetworkSnapshotService.probeDoh(active.url)}`);
+      }
+    } else {
+      lines.push('DoH 已关闭，跳过解析服务测试');
+    }
     lines.push(`直连实测 ${await NetworkSnapshotService.probeDirect()}`);
 
     const cfPresence: string = String(WebSessionManager.getCookiePresenceForUrl(AppConstants.BASE_URL, 'cf_clearance'));
@@ -47,7 +54,8 @@ export class NetworkSnapshotService {
     const kept: string[] = [];
     for (let index: number = 0; index < tail.length; index++) {
       const line: string = tail[index];
-      if (line.indexOf('[ArkDO]') < 0 || line.indexOf('[Body]') >= 0 || line.indexOf('[MessageBus]') >= 0) {
+      if (line.indexOf('[ArkDO]') < 0 || line.indexOf('[Body]') >= 0 || line.indexOf('[MessageBus]') >= 0 ||
+        line.indexOf(LOG_TAG) >= 0) {
         continue;
       }
       kept.push(line);
@@ -57,12 +65,59 @@ export class NetworkSnapshotService {
       lines.push(recent[index]);
     }
 
-    const report: string = lines.join('\n');
-    Log.i(`${LOG_TAG} collected\n${report}`);
-    return report;
+    Log.i(`${LOG_TAG} collected`);
+    return lines.join('\n');
   }
 
   // DoH 实测：JSON 接口带 name/type，能解析出答案才算通。
+  private static safeDohHost(rawUrl: string): string {
+    const prefix: string = 'https://';
+    if (!rawUrl.startsWith(prefix)) {
+      return '无效地址';
+    }
+    const remainder: string = rawUrl.substring(prefix.length);
+    let authorityEnd: number = remainder.length;
+    for (const delimiter of ['/', '?', '#']) {
+      const index: number = remainder.indexOf(delimiter);
+      if (index >= 0 && index < authorityEnd) {
+        authorityEnd = index;
+      }
+    }
+    const authority: string = remainder.substring(0, authorityEnd);
+    if (authority.length === 0 || authority.indexOf('@') >= 0) {
+      return '无效地址';
+    }
+
+    let hostname: string = authority;
+    if (authority.startsWith('[')) {
+      const closingBracket: number = authority.indexOf(']');
+      if (closingBracket <= 1) {
+        return '无效地址';
+      }
+      const suffix: string = authority.substring(closingBracket + 1);
+      if (suffix.length > 0 && !/^:\d+$/.test(suffix)) {
+        return '无效地址';
+      }
+      hostname = authority.substring(1, closingBracket);
+      if (!/^[A-Fa-f0-9:.]+$/.test(hostname)) {
+        return '无效地址';
+      }
+    } else {
+      const portSeparator: number = authority.lastIndexOf(':');
+      if (portSeparator >= 0) {
+        const port: string = authority.substring(portSeparator + 1);
+        if (!/^\d+$/.test(port)) {
+          return '无效地址';
+        }
+        hostname = authority.substring(0, portSeparator);
+      }
+      if (!/^[A-Za-z0-9.-]+$/.test(hostname)) {
+        return '无效地址';
+      }
+    }
+    return hostname.length > 0 ? hostname : '无效地址';
+  }
+
   private static async probeDoh(baseUrl: string): Promise<string> {
     if (baseUrl.length === 0) {
       return '未配置 DoH 条目';
@@ -94,8 +149,8 @@ export class NetworkSnapshotService {
         : ` bodyLength=${body.length}`;
       return `status=${response.responseCode} 耗时=${elapsed}ms${detail}`;
     } catch (error) {
-      const message: string = JSON.stringify(error);
-      return `异常 耗时=${Date.now() - start}ms ${message.length > 140 ? message.substring(0, 140) : message}`;
+      // 平台异常文本可能回显完整请求 URL 或其查询参数,诊断报告只保留可执行的状态信息。
+      return `异常 耗时=${Date.now() - start}ms`;
     } finally {
       request.destroy();
     }
@@ -108,19 +163,20 @@ export class NetworkSnapshotService {
 class AuthTokenStoreSummary {
   static describe(snapshot: AuthTokenSnapshot): string {
     const lines: string[] = [];
-    lines.push(`认证令牌 jar=${snapshot.jarFingerprint} 备份=${snapshot.backupFingerprint}` +
-      `${snapshot.backupPresent ? '' : '(无备份)'} cookie仓长度=${snapshot.headerLength}`);
+    const hasJarToken: boolean = snapshot.jarFingerprint !== '—';
+    const hasBackupToken: boolean = snapshot.backupFingerprint !== '—';
+    const tokensMatch: boolean = hasJarToken && hasBackupToken && snapshot.jarFingerprint === snapshot.backupFingerprint;
+    lines.push(`认证令牌 jar=${snapshot.jarPresence} 备份=${snapshot.backupPresent ? '存在' : '无'}` +
+      ` 一致=${tokensMatch ? '是' : '否'} cookie仓长度=${snapshot.headerLength}`);
     // 「jar 与备份不是同一枚」本身不是错误 —— 服务端每 10 分钟轮换，备份天然落后。
     // 它只在同时「被判死」时才危险，所以判死那两行才是重点。
     if (snapshot.jarMarkedDead || snapshot.backupMarkedDead) {
-      lines.push('⚠ 本机仍持有**已被服务端拒绝过**的同一枚令牌（已停止使用它，不会再写回）');
+      lines.push('⚠ 本机仍有已被服务端拒绝过的令牌（已停止使用它，不会再写回）');
     }
     if (snapshot.lastRejectedAt > 0) {
-      lines.push(`最近一次被服务端拒签：${new Date(snapshot.lastRejectedAt).toLocaleString()} ` +
-        `令牌=${snapshot.lastRejectedFingerprint}`);
-      lines.push('（若时间与「在另一台设备登录」接近，就是那一次登录把本机这枚顶掉了）');
+      lines.push('拒签记录=有');
     } else {
-      lines.push('本机从未被服务端拒签过认证令牌');
+      lines.push('拒签记录=无');
     }
     return lines.join('\n');
   }

@@ -1,3 +1,4 @@
+import { DEFAULT_ACCENT, THEME_ACCENT_KEY, ThemeAccent } from '../../common/theme/ThemeAccent';
 import { Log } from '../../services/logging/Log';
 import { HdsNavigation, HdsNavigationTitleMode } from '@kit.UIDesignKit';
 import { LinuxDoConstants } from '../../common/constants/AppConstants';
@@ -50,6 +51,7 @@ enum LdcPhase {
  */
 @Component
 export struct LdcCreditPage {
+  @StorageProp(THEME_ACCENT_KEY) private accent: ThemeAccent = DEFAULT_ACCENT;
   // 窗口常驻全屏布局:内容层自行避让状态栏。
   @StorageProp(SYS_TOP_INSET_KEY) private sysTopInset: number = 0;
   @StorageProp(SEARCH_OVERLAY_VISIBLE_KEY) @Watch('onOverlayChanged') private searchOverlayVisible: boolean = false;
@@ -225,7 +227,7 @@ export struct LdcCreditPage {
         .layoutWeight(1)
       Text('取消')
         .fontSize(15)
-        .fontColor($r('app.color.ld_accent'))
+        .fontColor(this.accent.color)
         .onClick(() => {
           this.cancelLogin();
         })
@@ -285,7 +287,7 @@ export struct LdcCreditPage {
   private HistoryEntry() {
     Button('红包中心', { type: ButtonType.Normal })
       .width('100%').height(48)
-      .fontSize(16).fontColor($r('app.color.ld_accent'))
+      .fontSize(16).fontColor(this.accent.color)
       .backgroundColor($r('app.color.surface_card'))
       .borderRadius(CARD_RADIUS)
       .margin({ bottom: CARD_GAP })
@@ -299,7 +301,7 @@ export struct LdcCreditPage {
         Text('可用余额')
           .fontSize(14).fontColor($r('app.color.text_secondary')).layoutWeight(1)
         Button(this.needsVerification ? '完成访问验证' : '刷新余额', { type: ButtonType.Normal })
-          .fontSize(14).height(44).fontColor($r('app.color.ld_accent')).backgroundColor(Color.Transparent)
+          .fontSize(14).height(44).fontColor(this.accent.color).backgroundColor(Color.Transparent)
           .padding({ left: 12, right: 12 })
           .enabled(!this.isLoading)
           .onClick(() => this.needsVerification ? this.beginLogin() : this.retry())
@@ -398,7 +400,7 @@ export struct LdcCreditPage {
           Text('以下为上次记录，尚未更新').fontSize(12).fontColor($r('app.color.text_faint')).padding(CARD_PADDING)
         }
         Button('重试统计', { type: ButtonType.Normal })
-          .height(44).fontColor($r('app.color.ld_accent')).backgroundColor(Color.Transparent)
+          .height(44).fontColor(this.accent.fill).backgroundColor(Color.Transparent)
           .enabled(!this.dailyLoading && !this.isLoading).onClick(() => this.retryDailyStats())
       }
       if (this.dailyStats.length > 0) {
@@ -485,7 +487,7 @@ export struct LdcCreditPage {
       LoadingProgress()
         .width(32)
         .height(32)
-        .color($r('app.color.ld_accent'))
+        .color(this.accent.color)
       Text('正在获取 Credit 数据')
         .fontSize(14)
         .fontColor($r('app.color.text_secondary'))
@@ -519,7 +521,7 @@ export struct LdcCreditPage {
           .fontSize(15)
           .fontWeight(FontWeight.Medium)
           .fontColor(Color.White)
-          .backgroundColor($r('app.color.ld_accent'))
+          .backgroundColor(this.accent.fill)
           .height(42)
           .padding({ left: 40, right: 40 })
           .borderRadius(21)
@@ -532,7 +534,7 @@ export struct LdcCreditPage {
         Button('重试')
           .fontSize(15)
           .fontColor(Color.White)
-          .backgroundColor($r('app.color.ld_accent'))
+          .backgroundColor(this.accent.fill)
           .height(42)
           .padding({ left: 40, right: 40 })
           .borderRadius(21)
@@ -611,7 +613,7 @@ export struct LdcCreditPage {
       return true;
     }
 
-    // 401 = credit 会话过期或从未登录(与 linux.do 的登录态无关),转「去登录」而非报错。
+    // 主站登录与 Credit 独立。未授权时，登录网页本身也会触发一次 401。
     if (result.statusCode === 401 && result.challengeState === ChallengeState.NONE && !this.needsVerification) {
       this.settleLoggedOut();
       return false;
@@ -682,10 +684,15 @@ export struct LdcCreditPage {
   }
 
   private settleLoggedOut(): void {
+    // 授权前的 401 只撤销旧身份，不能收起用户正在操作的网页或停止回跳检查。
+    const loggingIn: boolean = this.phase === LdcPhase.LOGGING_IN;
+    if (loggingIn && !this.info && !LdcCreditSession.getCachedInfo()) { return; }
     LdcCreditSession.clearCache();
     this.applyCachedInfo();
-    this.phase = LdcPhase.ANON;
-    this.stopLoginPolling();
+    if (!loggingIn) {
+      this.phase = LdcPhase.ANON;
+      this.stopLoginPolling();
+    }
     LdcCreditEventBus.notifyCreditChanged();
   }
 

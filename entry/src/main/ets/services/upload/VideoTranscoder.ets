@@ -258,6 +258,7 @@ export class VideoTranscoder {
   }
 
   // 跑一遍完整转码,返回产物字节数。失败/取消抛异常。
+  /** @throws { Error } 文件或转码失败由 fit 捕获并报告，finally 清理资源。 */
   private async runPass(sourceUri: string, outputPath: string, size: VideoSize | undefined,
     videoBps: number, pass: number, hooks?: VideoTranscodeHooks): Promise<number> {
     // 三个资源分别可能开失败,各自的清理必须挂在能覆盖到它的 finally 上,
@@ -282,15 +283,25 @@ export class VideoTranscoder {
       }
       // 必须先 release 再关 fd 并读产物:文档明确要求 release 之后才能动输出文件。
       if (dstFile) {
-        fs.closeSync(dstFile);
+        VideoTranscoder.closeFile(dstFile);
       }
-      fs.closeSync(srcFile);
+      VideoTranscoder.closeFile(srcFile);
     }
 
     return fs.statSync(outputPath).size;
   }
 
+  // 清理互相独立，关闭失败不得掩盖原始业务错误或阻断另一个 fd 的关闭。
+  private static closeFile(file: fs.File): void {
+    try {
+      fs.closeSync(file);
+    } catch (_) {
+      Log.i(`${LOG_TAG} close file failed`);
+    }
+  }
+
   // 配置并跑完一次转码。资源生命周期由调用方 runPass 管。
+  /** @throws { Error } 准备或启动失败由 runPass 清理，fit 报告失败。 */
   private async driveTranscode(transcoder: media.AVTranscoder, srcFile: fs.File, dstFile: fs.File,
     size: VideoSize | undefined, videoBps: number, pass: number, hooks?: VideoTranscodeHooks): Promise<void> {
     // 完成信号只从 'complete' 事件来(start() 只是把任务发出去就返回了)。
@@ -345,6 +356,7 @@ export class VideoTranscoder {
    *    版面宽高比的,写编码方向的话竖屏视频会被摆进一个横向框里。
    *
    * 画质决策不受影响:阶梯按短边 min(w,h) 算,互换不改变这个集合。
+   * @throws { Error } 探测失败交给 fit 或上传入口报告，不伪造元数据。
    */
   static async probeVideo(sourceUri: string): Promise<VideoProbe> {
     // fd 先开、extractor 后建,两者的清理必须各自挂在能覆盖到它的 finally 上 ——
@@ -370,7 +382,7 @@ export class VideoTranscoder {
         }
       }
     } finally {
-      fs.closeSync(file);
+      VideoTranscoder.closeFile(file);
     }
   }
 

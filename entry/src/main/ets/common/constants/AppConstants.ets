@@ -1,15 +1,13 @@
 /**
  * 全局常量与「当前站点」派生地址。
  *
- * ArkDO 是通用 Discourse 客户端:站点由用户自己添加,不预置任何站点。所以站点相关的地址
- * 不再是编译期常量,而是由 CurrentSite 在切站时推进来(setActiveSite),再由下面的 getter
- * 派生。取 getter 而非改成方法,是为了让既有的 40 余处 `AppConstants.BASE_URL` 调用点
- * 一行都不用动。
+ * 当前发行版固定使用 Linux.DO。为兼容原有站点数据，仍由 CurrentSite 在初始化时
+ * 通过 setActiveSite 注入站点地址，再由下面的 getter 派生各接口地址。
  *
  * 依赖方向:CurrentSite → AppConstants(单向推入)。反过来会成环,故本类不 import 站点模块。
  */
 export class AppConstants {
-  static readonly APP_NAME: string = 'ArkDO';
+  static readonly APP_NAME: string = '邻度';
 
   // ==================== 当前站点(运行时注入) ====================
 
