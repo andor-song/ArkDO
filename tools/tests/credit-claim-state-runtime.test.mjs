@@ -114,7 +114,7 @@ test('ambiguous submission stays query-only across reopen and process restart ev
   assert.equal(third.status(), 'uncertain'); assert.equal(posts, 1);
 });
 test('only a definite pre-submission rejection releases a pending attempt for another manual try', async () => {
-  for (const response of [fail(0, { error: { failureKind: 'host_not_ready' } }), fail(400), fail(200, { error: { userReason: '太火爆啦，稍后再试试吧~' } })]) {
+  for (const response of [fail(0, { error: { failureKind: 'host_not_ready' } }), fail(400, { rejectedByCredit: true })]) {
     const f = fixture(); let posts = 0;
     const flow = f.flow({ getDetail: async () => ok(detail()), claim: async () => { posts++; return response; } });
     await flow.load(); await flow.claim(); await flow.claim(); assert.equal(posts, 2);
@@ -143,6 +143,87 @@ test('late claim success still expires the global balance but never writes dispo
   assert.equal(f.Session.isCacheFresh(), false); assert.equal(f.Session.getVerifiedUsername(), 'alice'); assert.equal(updates, frozen);
   assert.equal(fixture(f.disk).Store.read('alice', ID).amount, '2.50');
 });
+
+for (const response of ['stale', 'failed']) {
+  test(`a reopened page picks up the late receipt during a ${response} GET without another tap`, async () => {
+    const f = fixture(), reply = deferred(), read = deferred(); let posts = 0;
+    const first = f.flow({ getDetail: async () => ok(detail()), claim: () => { posts++; return reply.promise; } });
+    await first.load(); const claim = first.claim(); await tick(); first.dispose();
+    const next = f.flow({ getDetail: () => read.promise }); assert.equal(next.status(), 'uncertain');
+    const loading = next.load(); reply.resolve(ok({ envelope, amount: '2.50' })); await claim;
+    read.resolve(response === 'stale' ? ok(detail()) : fail(503)); await loading;
+    assert.equal(next.status(), 'claimed'); assert.equal(next.amount(), '2.50');
+    assert.equal(next.recordsStale, true); assert.match(next.message, /记录/);
+    assert.doesNotMatch(next.message, /待确认/); assert.equal(next.canClaim(), false); assert.equal(posts, 1);
+  });
+}
+
+test('pending in another page wins over a stale detail, but only a definite release re-enables a manual tap', async () => {
+  const f = fixture(), read = deferred(); let reads = 0;
+  const watching = f.flow({ getDetail: () => ++reads === 1 ? read.promise : Promise.resolve(ok(detail())) });
+  const loading = watching.load(); await f.Store.acquire('alice', ID); read.resolve(ok(detail())); await loading;
+  assert.equal(watching.status(), 'uncertain'); assert.equal(watching.canClaim(), false);
+  await f.Store.release('alice', ID); await watching.load();
+  assert.equal(watching.canClaim(), true); assert.equal(watching.message, '');
+});
+
+test('failed receipt persistence leaves the current page confirmed even if storage still says pending', async () => {
+  const f = fixture(); let posts = 0;
+  const flow = f.flow({ getDetail: async () => ok(detail()), claim: async () => {
+    posts++; f.io.fail = true; return ok({ envelope, amount: '2.50' });
+  } });
+  await flow.load(); await flow.claim(); await flow.load(); await flow.claim();
+  assert.equal(f.Store.read('alice', ID).state, 'pending'); assert.equal(flow.amount(), '2.50');
+  assert.equal(flow.status(), 'claimed'); assert.equal(flow.recordsStale, true); assert.equal(posts, 1);
+});
+
+for (const state of [{ status: 'expired' }, { status: 'finished', remainingCount: 0 }, { remainingCount: 2 }]) {
+  test(`detail lag preserves known progress ${JSON.stringify(state)} independently of new personal evidence`, async () => {
+    const f = fixture(); let current = detail(); Object.assign(current.envelope, state);
+    const flow = f.flow({ getDetail: async () => ok(current) }); await flow.load();
+    current = detail(); await flow.load();
+    assert.equal(flow.status(), state.status ?? 'active'); assert.equal(flow.detail.envelope.remainingCount, state.remainingCount ?? 5);
+    assert.equal(flow.canClaim(), !state.status);
+    current = detail('ALICE'); current.claims = [current.userClaimed]; await flow.load();
+    assert.equal(flow.amount(), '2.50'); assert.equal(flow.detail.claims[0].username, 'ALICE');
+    assert.equal(flow.detail.envelope.remainingCount, state.remainingCount ?? 5);
+    assert.equal(flow.detail.envelope.status, state.status ?? 'active'); assert.equal(flow.canClaim(), false);
+    f.Session.setCachedInfo(info('bob')); flow.setOwner('bob', f.Session.getVersion()); current = detail(); await flow.load();
+    assert.equal(flow.amount(), ''); assert.equal(flow.detail.envelope.remainingCount, 5); assert.equal(flow.canClaim(), true);
+  });
+}
+
+test('a newer envelope count still wins when the older personal record temporarily disappears', async () => {
+  const f = fixture(); let current = detail('alice'); current.claims = [current.userClaimed];
+  const flow = f.flow({ getDetail: async () => ok(current) }); await flow.load();
+  current = detail(); current.envelope.remainingCount = 3; await flow.load();
+  assert.equal(flow.detail.envelope.remainingCount, 3); assert.equal(flow.detail.claims.length, 1);
+  assert.equal(flow.detail.userClaimed.username, 'alice'); assert.equal(flow.recordsStale, true);
+  current = detail('alice'); current.envelope.remainingCount = 3;
+  current.claims = [{ ...current.userClaimed, id: '124', username: 'later' }, current.userClaimed];
+  await flow.load(); assert.equal(flow.detail.claims.length, 2); assert.equal(flow.recordsStale, false);
+});
+
+test('refresh never carries data across an account change, a new login of the same name or a different ID', async () => {
+  const f = fixture(), flow = f.flow({ getDetail: async () => ok(detail('alice')) });
+  await flow.load(); const previous = flow.snapshotForRefresh(); flow.invalidateRead();
+  assert.equal(flow.snapshotForRefresh(), undefined);
+  const other = new f.Controller('2', {}); other.setOwner('alice', f.Session.getVersion(), previous);
+  assert.equal(other.detail, undefined); assert.equal(other.amount(), '');
+  f.Session.setCachedInfo(info('bob')); flow.setOwner('bob', f.Session.getVersion(), previous);
+  assert.equal(flow.detail, undefined); assert.equal(flow.amount(), '');
+  f.Session.clearCache(); f.Session.setCachedInfo(info()); flow.setOwner('alice', f.Session.getVersion(), previous);
+  assert.equal(flow.detail, undefined); assert.equal(flow.amount(), '2.50', 'the durable receipt still belongs to Alice');
+});
+
+test('a terminal server status still blocks claiming when its count is older than the last known count', async () => {
+  const f = fixture(); let current = detail(); current.envelope.remainingCount = 2;
+  const flow = f.flow({ getDetail: async () => ok(current) }); await flow.load();
+  current = detail(); current.envelope.status = 'expired'; await flow.load();
+  assert.equal(flow.detail.envelope.remainingCount, 2); assert.equal(flow.status(), 'expired');
+  assert.equal(flow.canClaim(), false);
+});
+
 test('confirmed amount survives missing/stale records and a failed detail read with independent read-only retry', async () => {
   const f = fixture(); let reads = 0, posts = 0, result = ok(detail());
   const service = { getDetail: async () => { reads++; return result; }, claim: async () => { posts++; return ok({ envelope, amount: '2.50' }); } };
@@ -172,7 +253,7 @@ test('detail 401 revokes Credit identity without removing the account’s durabl
   assert.equal(f.Store.read('alice', ID).state, 'pending');
 });
 test('a known busy rejection remains visible after its read-only reconciliation, but manual refresh can clear it',async()=>{
- const f=fixture(),flow=f.flow({getDetail:async()=>ok(detail()),claim:async()=>fail(500,{error:{userReason:'太火爆啦，稍后再试试吧~'}})});
+ const f=fixture(),flow=f.flow({getDetail:async()=>ok(detail()),claim:async()=>fail(500,{rejectedByCredit:true,error:{userReason:'太火爆啦，稍后再试试吧~'}})});
  await flow.load();await flow.claim();assert.equal(flow.canClaim(),true);assert.equal(flow.message,'太火爆啦，稍后再试试吧~');
  await flow.load();assert.equal(flow.message,'');
 });
@@ -207,3 +288,94 @@ test('load never claims and double-tap while acquiring or posting produces exact
  await flow.claim();assert.equal(posts,1);reply.resolve(ok({envelope,amount:'2.50'}));await first;
  assert.equal(flow.amount(),'2.50');assert.equal(flow.canClaim(),false);
 });
+
+for (const failedRelease of [false, true]) {
+  test(`expiry at the persistence boundary cancels without a POST (release fails: ${failedRelease})`, async () => {
+    const f = fixture(); let posts = 0;
+    const flow = f.flow({ getDetail: async () => ok(detail()), claim: async () => { posts++; return fail(503); } });
+    await flow.load(); f.io.paused = true;
+    const pending = flow.claim(); await tick();
+    assert.equal(f.io.pending.length, 1);
+    f.run(`Date.now = () => Date.parse('${envelope.expiresAt}')`);
+    f.io.paused = false; f.io.fail = failedRelease; f.io.pending.shift().resolve(); await pending;
+    assert.equal(posts, 0); assert.equal(flow.claiming, false); assert.equal(flow.canClaim(), false);
+    assert.equal(flow.status(), failedRelease ? 'uncertain' : 'expired');
+    assert.equal(fixture(f.disk).Store.read('alice', ID)?.state, failedRelease ? 'pending' : undefined);
+    if (failedRelease) assert.match(flow.message, /查询/);
+  });
+}
+
+for (const event of ['new account', 'leave page', 'expiry']) {
+  test(`a synchronous balance listener can revoke the claim before dispatch: ${event}`, async () => {
+    const f = fixture(); let posts = 0, reads = 0;
+    const flow = f.flow({ getDetail: async () => { reads++; return ok(detail()); }, claim: async () => { posts++; return fail(503); } });
+    await flow.load();
+    f.run('LdcCreditEventBus').subscribe(() => {
+      if (event === 'new account') {
+        f.Session.setCachedInfo(info('bob')); flow.setOwner('bob', f.Session.getVersion());
+      } else if (event === 'leave page') flow.dispose();
+      else f.run(`Date.now = () => Date.parse('${envelope.expiresAt}')`);
+    });
+    await flow.claim();
+    assert.equal(posts, 0); assert.equal(reads, 1); assert.equal(f.disk.size, 0);
+    if (event === 'new account') {
+      assert.equal(f.Session.isCacheFresh(), true); assert.equal(flow.detail, undefined);
+      await flow.load(); assert.equal(flow.canClaim(), true);
+    }
+    if (event === 'expiry') assert.equal(flow.claiming, false);
+  });
+}
+
+test('a transient unreadable guard aborts this tap instead of retrying the check until it passes', async () => {
+  const f = fixture(); let posts = 0;
+  const flow = f.flow({ getDetail: async () => ok(detail()), claim: async () => { posts++; return fail(503); } });
+  await flow.load(); f.io.paused = true; const pending = flow.claim(); await tick();
+  const read = f.Store.read.bind(f.Store); let once = true;
+  f.Store.read = (...args) => {
+    if (once) { once = false; throw new Error('temporary preferences failure'); }
+    return read(...args);
+  };
+  f.io.paused = false; f.io.pending.shift().resolve(); await pending;
+  assert.equal(posts, 0); assert.equal(flow.claiming, false); assert.equal(f.disk.size, 0);
+  assert.match(flow.message, /存储|读取/); assert.equal(flow.canClaim(), false);
+});
+
+test('an unexpected first read rejection ends loading and a manual retry is read-only', async () => {
+  const f = fixture(); let reads = 0;
+  const flow = f.flow({ getDetail: async () => {
+    if (++reads === 1) throw new Error('private transport diagnostic');
+    return ok(detail());
+  } });
+  await flow.load(); assert.equal(flow.loading, false); assert.equal(flow.phase, 'error');
+  assert.equal(flow.canClaim(), false); assert.doesNotMatch(flow.message, /diagnostic/);
+  await flow.load(); assert.equal(flow.canClaim(), true); assert.equal(reads, 2); assert.equal(f.io.writes, 0);
+});
+
+for (const confirmed of [true, false]) {
+  test(`a thrown reconciliation GET settles the button and preserves evidence (confirmed: ${confirmed})`, async () => {
+    const f = fixture(); let posts = 0, reads = 0;
+    const flow = f.flow({ getDetail: async () => {
+      if (++reads === 2) throw new Error('raw exception');
+      return ok(detail(reads > 2 ? 'alice' : ''));
+    }, claim: async () => { posts++; return confirmed ? ok({ envelope, amount: '2.50' }) : fail(503); } });
+    await flow.load(); await flow.claim(); assert.equal(flow.claiming, false); assert.equal(flow.loading, false);
+    assert.equal(flow.amount(), confirmed ? '2.50' : ''); assert.equal(flow.recordsStale, confirmed);
+    assert.match(flow.message, confirmed ? /记录/ : /查询/); assert.equal(flow.canClaim(), false);
+    assert.equal(fixture(f.disk).Store.read('alice', ID).state, confirmed ? 'confirmed' : 'pending');
+    await flow.claim(); await flow.load(); assert.equal(flow.amount(), '2.50'); assert.equal(posts, 1);
+    assert.equal(flow.recordsStale, false); assert.equal(flow.message, '');
+  });
+}
+
+for (const stage of ['load', 'reconcile']) {
+  test(`an onChange revocation before ${stage} never starts a stale detail read`, async () => {
+    const f = fixture(); let reads = 0;
+    const flow = f.flow({ getDetail: async () => { reads++; return ok(detail()); },
+      claim: async () => ok({ envelope, amount: '2.50' }) });
+    if (stage === 'reconcile') await flow.load();
+    flow.onChange = () => { if (flow.loading || flow.amount()) flow.invalidateRead(); };
+    if (stage === 'load') await flow.load(); else await flow.claim();
+    assert.equal(reads, stage === 'load' ? 0 : 1); assert.equal(flow.detail, undefined);
+    if (stage === 'reconcile') assert.equal(f.Store.read('alice', ID).amount, '2.50');
+  });
+}

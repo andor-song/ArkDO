@@ -1,15 +1,12 @@
-import { LinuxDoConstants } from '../../common/constants/AppConstants';
 import { LdcUserInfo } from '../../models/LdcCredit';
-import { WebSessionManager } from '../web/WebSessionManager';
 
-// 余额缓存有效期。个人中心每次进入都重新拉一次要额外起一个 webview,代价明显;窗口内直接用缓存
-// 秒出,过期才后台刷新。5 分钟对「看一眼余额」这个场景足够新。
+// 余额缓存有效期为 5 分钟，避免短时间内反复进入个人中心时重复请求。
 const CACHE_TTL_MS: number = 5 * 60 * 1000;
 
 /**
  * credit.linux.do 的登录态与余额缓存。
  *
- * Cookie 只作是否值得连接宿主的提示，身份必须由 user-info 证实。
+ * Cookie 仅作会话提示，身份必须由 user-info 证实。
  * 不读取、保存或记录 Cookie 值。身份版本独立于论坛会话；余额失效不会撤销已验证身份。
  */
 export class LdcCreditSession {
@@ -17,9 +14,17 @@ export class LdcCreditSession {
   private static cachedAt: number = 0;
   private static version: number = 0;
   private static revision: number = 0;
+  private static accountId: string = '';
+
+  // 余额只作展示；数字账号分区切换时立即清空，不能用相同 username 绕过账号隔离。
+  static bindAccount(accountId: string): void {
+    if (LdcCreditSession.accountId === accountId) return;
+    LdcCreditSession.accountId = accountId;
+    LdcCreditSession.clearCache();
+  }
 
   static hasSession(): boolean {
-    return WebSessionManager.hasCookieForUrl(LinuxDoConstants.CREDIT_BASE_URL, LinuxDoConstants.CREDIT_SESSION_COOKIE);
+    return LdcCreditSession.cachedInfo !== undefined;
   }
 
   // 缓存的余额,不看新鲜度——用于先把上次的数字画出来避免空窗,随后后台刷新覆盖。
@@ -27,7 +32,7 @@ export class LdcCreditSession {
     return LdcCreditSession.cachedInfo;
   }
 
-  // 缓存是否还在有效期内。为真时可以跳过这次网络请求(连带跳过起 webview)。
+  // 缓存仍在有效期内时可以跳过本次余额请求。
   static isCacheFresh(): boolean {
     return LdcCreditSession.cachedInfo !== undefined && LdcCreditSession.cachedAt > 0 &&
       Date.now() - LdcCreditSession.cachedAt < CACHE_TTL_MS;

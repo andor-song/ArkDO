@@ -1,17 +1,18 @@
 import { DEFAULT_ACCENT, THEME_ACCENT_KEY, ThemeAccent } from '../../common/theme/ThemeAccent';
-import { Log } from '../../services/logging/Log';
 import { HdsNavigation, HdsNavigationTitleMode } from '@kit.UIDesignKit';
-import { LinuxDoConstants } from '../../common/constants/AppConstants';
 import { LdcDailyStat, LdcUserInfo } from '../../models/LdcCredit';
-import { ArkWebNetworkBridge } from '../../services/network/ArkWebNetworkBridge';
+import { common } from '@kit.AbilityKit';
+import { DohProfiles } from '../../services/network/DohProfiles';
+import { NativeCreditAccess } from '../../services/credit/NativeCreditAccess';
+import { LoginGate } from '../../services/session/LoginGate';
+import { NativeCreditSessionResult } from '../../services/session/NativeCreditSession';
 import { ChallengeState, NetworkResult } from '../../services/network/NetworkTypes';
-import { friendlyFailure, rawFailure } from '../../services/network/UserFacingError';
+import { friendlyFailure } from '../../services/network/UserFacingError';
 import { LdcCreditEventBus } from '../../services/credit/LdcCreditEventBus';
 import { LdcCreditService } from '../../services/credit/LdcCreditService';
 import { LdcCreditSession } from '../../services/credit/LdcCreditSession';
 import { CreditReadLifecycle } from '../../services/credit/CreditReadLifecycle';
-import { WebSessionManager } from '../../services/web/WebSessionManager';
-import { LdcCreditWebHost } from '../components/LdcCreditWebHost';
+import { CreditLoginView } from '../components/CreditLoginView';
 import { SYS_TOP_INSET_KEY } from '../../common/utils/ImmersiveWindow';
 import { IMAGE_VIEWER_VISIBLE_KEY, SEARCH_OVERLAY_VISIBLE_KEY } from '../../common/constants/StorageKeys';
 import { CARD_GAP, CARD_PADDING, CARD_RADIUS, PAGE_MARGIN } from '../../common/theme/Metrics';
@@ -24,12 +25,8 @@ import {
 import { buildImmersiveTitleBarStyle } from '../../common/ui/ImmersiveTitleBarStyle';
 import { formatLdcAmount, ldcAmountValue, ldcDayLabel } from '../../common/utils/LdcFormat';
 
-const LOG_TAG: string = '[ArkDO][LdcPage]';
 // 最近记录的天数。接口以 days 参数控制,7 天正好一屏放得下,不做分页。
 const RECENT_DAYS: number = 7;
-// OAuth 回跳没有可靠的完成回调。Cookie 仅触发有界只读验证，user-info 成功才完成登录。
-const LOGIN_POLL_INTERVAL_MS: number = 1000;
-const MAX_LOGIN_POLL_COUNT: number = 180;
 // 收支条的最小可见宽度:非零金额哪怕很小也画出一点,避免看起来像 0。
 const BAR_MIN_PERCENT: number = 4;
 
@@ -43,12 +40,7 @@ enum LdcPhase {
   LOGGING_IN = 4
 }
 
-/**
- * LINUX DO Credit 页:个人中心的 Credit 入口进来。
- *
- * credit.linux.do 与 linux.do 不同源且同样在 CF 后面,故本页自持一个 credit 同源的隐藏 Web
- * (LdcCreditWebHost)作为注入式 fetch 的宿主,再用原生控件画余额与最近 7 天收支。
- */
+/** 原生余额与七日统计。仅显式登录时短暂挂载可见网页；缓存不授予身份。 */
 @Component
 export struct LdcCreditPage {
   @StorageProp(THEME_ACCENT_KEY) private accent: ThemeAccent = DEFAULT_ACCENT;
@@ -61,109 +53,93 @@ export struct LdcCreditPage {
   scroller: Scroller = new Scroller();
   onBack: () => void = () => {};
   onOpenHistory: () => void = () => {};
+  onOpenDoh: () => void = () => {};
 
   @State private phase: LdcPhase = LdcPhase.LOADING;
+  @State private hasForumAccount: boolean = false;
+  @State private actionEpoch: number = 0;
   @State private info?: LdcUserInfo = undefined;
   @State private dailyStats: LdcDailyStat[] = [];
   @State private errorMessage: string = '';
   @State private infoStale: boolean = true;
   @State private needsVerification: boolean = false;
+  @State private dnsError: boolean = false;
   @State private dailyLoading: boolean = false;
   @State private dailyLoaded: boolean = false;
   @State private dailyError: string = '';
-  // 宿主挂载开关:未登录态不必起 webview,省一次页面加载。
-  @State private hostActive: boolean = false;
-  // 宿主的导航目标,改这个值即触发一次真实跳转(登录时跳 credit 站内页)。
-  @State private hostNavTarget: string = '';
-  // 宿主新建时的首屏地址。宿主已挂载时改 hostNavTarget 跳转,未挂载时改这里再挂上——
-  // 后者不能用 hostNavTarget,@Watch 对初值不触发。
-  private hostInitialUrl: string = LinuxDoConstants.CREDIT_BOOTSTRAP_URL;
-
-  private bridge: ArkWebNetworkBridge = new ArkWebNetworkBridge();
-  private isHostReady: boolean = false;
+  private access?: NativeCreditAccess;
   @State private isLoading: boolean = false;
   private lifecycle: CreditReadLifecycle = new CreditReadLifecycle();
   private active: boolean = false;
   private readGeneration: number = 0;
   private dailyOwner: string = '';
-  private navigationSequence: number = 0;
-  private loginPollTimer: number = -1;
-  private loginPollCount: number = 0;
+  private pendingStartLogin: boolean = false;
 
   aboutToAppear(): void {
     this.active = true;
-    this.onOverlayChanged();
-    this.lifecycle.start(() => this.onResume(), () => {
-      this.invalidateReads();
-      this.stopLoginPolling();
-    });
-    WebSessionManager.configureCookieAccess('LdcCreditPage');
-    // 先把上次的余额画出来,避免请求回来前整页空着;随后的请求会原地覆盖。
+    const context = this.getUIContext().getHostContext() as common.Context;
+    this.access = new NativeCreditAccess(() => DohProfiles.publicReadDns(context),
+      () => this.lifecycle.canRead(), () => this.onAccountRevoked());
+    this.hasForumAccount = this.access.hasAccount();
+    this.pendingStartLogin = this.hasForumAccount && this.startLogin;
     this.applyCachedInfo();
-
-    if (this.startLogin || (!this.info && !LdcCreditSession.hasSession())) {
-      if (this.startLogin) {
-        this.beginLogin();
-      } else {
-        this.phase = LdcPhase.ANON;
-      }
-      return;
-    }
-    this.phase = this.info ? LdcPhase.READY : LdcPhase.LOADING;
-    this.hostActive = true;
+    this.onOverlayChanged();
+    this.lifecycle.start(() => this.onResume(), () => this.onPause());
   }
 
   aboutToDisappear(): void {
     this.active = false;
     this.lifecycle.destroy();
+    this.onPause();
+    this.access?.dispose();
+    this.access = undefined;
+  }
+
+  private onPause(): void {
     this.invalidateReads();
-    this.stopLoginPolling();
+    this.access?.pause();
+    // 覆盖/后台/离开后不自动重开登录网页，也不接受迟到的手动验证。
+    if (this.phase === LdcPhase.LOGGING_IN) {
+      this.applyCachedInfo();
+      this.phase = this.info ? LdcPhase.READY : LdcPhase.ANON;
+    }
+  }
+
+  private onAccountRevoked(): void {
+    this.pendingStartLogin = false;
+    this.dnsError = false;
+    this.actionEpoch++;
+    this.invalidateReads();
+    this.applyCachedInfo(false);
+    this.hasForumAccount = this.access?.hasAccount() === true;
+    this.phase = this.hasForumAccount ? LdcPhase.ERROR : LdcPhase.ANON;
+    this.errorMessage = this.hasForumAccount ? '论坛账号已变化，请点“重试”验证当前 Credit 账号' : '';
+    this.needsVerification = this.hasForumAccount;
   }
 
   build() {
     NavDestination() {
     Stack({ alignContent: Alignment.TopStart }) {
-      // credit 宿主必须垫在**栈底**。取数时它近透明、被上层内容完全遮挡,满视口只是为了给 CF 挑战 JS
-      // 一个真实浏览器环境(1×1 会被判机器人)。放到栈顶试过:即便 opacity 0.01 且 hitTestBehavior=None,
-      // 内嵌 Web 是原生绘制面,仍会吞掉落在它上面的点击——表现就是标题栏返回键点不动。
-      if (this.hostActive) {
-        Column() {
-          // 登录态让出顶栏高度,好让上面那条「取消」栏不遮住 credit 页面自己的头部。
-          if (this.phase === LdcPhase.LOGGING_IN) {
-            Blank()
-              .height(immersiveTitleBarContentTopSpacer(this.sysTopInset))
-          }
-          LdcCreditWebHost({
-            bridge: this.bridge,
-            interactive: this.phase === LdcPhase.LOGGING_IN,
-            initialUrl: this.hostInitialUrl,
-            navTarget: this.hostNavTarget,
-            onPageStarted: () => {
-              this.isHostReady = false;
-              this.invalidateReads();
+      if (this.hasForumAccount && this.phase === LdcPhase.LOGGING_IN && this.lifecycle.canRead()) {
+        // 一次显式登录只挂载一个网页；手动核对可重试，不随读取代次重建。
+        ForEach([this.actionEpoch], (epoch: number) => {
+          CreditLoginView({
+            active: this.active && this.lifecycle.canRead(),
+            verifying: this.isLoading,
+            verificationMessage: this.errorMessage,
+            verificationDnsError: this.dnsError,
+            onVerify: async (header: string | undefined): Promise<void> => {
+              if (this.ownsLogin(epoch)) await this.loadAll(header, true);
             },
-            onReady: () => {
-              this.onHostReady();
-            },
-            onLoadFailed: () => {
-              this.onHostLoadFailed();
-            },
-            onPageSettled: (url: string) => {
-              this.onHostPageSettled(url);
-            }
+            onCancel: () => { if (this.ownsLogin(epoch)) this.cancelLogin(); },
+            onOpenDoh: () => { if (this.ownsLogin(epoch)) this.onOpenDoh(); }
           })
-            .layoutWeight(1)
-        }
-        .width('100%')
-        .height('100%')
-      }
-
-      // 登录态整块让位:内容与标题栏都不渲染,宿主才露得出来;只压一条能退出登录流程的顶栏。
-      if (this.phase === LdcPhase.LOGGING_IN) {
-        this.LoginTopBar()
+        }, (epoch: number) => epoch.toString())
       } else {
         this.ScrollableContent()
-        this.TitleBarOverlay()
+        ForEach([this.actionEpoch], (epoch: number) => {
+          this.TitleBarOverlay(epoch)
+        }, (epoch: number) => epoch.toString())
       }
     }
     .width('100%')
@@ -180,7 +156,7 @@ export struct LdcCreditPage {
   // ==================== 顶栏 ====================
 
   @Builder
-  private TitleBarOverlay() {
+  private TitleBarOverlay(epoch: number) {
     HdsNavigation() {
       Column()
         .width('100%')
@@ -198,6 +174,8 @@ export struct LdcCreditPage {
           icon: $r('sys.symbol.chevron_left'),
           label: '返回',
           action: () => {
+            if (!this.lifecycle.canRead() || epoch !== this.actionEpoch) return;
+            this.lifecycle.setShown(false);
             this.onBack();
           }
         }
@@ -215,36 +193,6 @@ export struct LdcCreditPage {
     .hitTestBehavior(HitTestMode.Transparent)
   }
 
-  // 登录态顶栏:盖在全屏 credit 页面之上,提供退出登录流程的出口。
-  @Builder
-  private LoginTopBar() {
-    Column() {
-    Row() {
-      Text('登录 LINUX DO Credit')
-        .fontSize(17)
-        .fontWeight(FontWeight.Bold)
-        .fontColor($r('app.color.text_primary'))
-        .layoutWeight(1)
-      Text('取消')
-        .fontSize(15)
-        .fontColor(this.accent.color)
-        .onClick(() => {
-          this.cancelLogin();
-        })
-    }
-    .width('100%')
-    .height(immersiveTitleBarContentTopSpacer(this.sysTopInset))
-    .padding({ left: PAGE_MARGIN + 4, right: PAGE_MARGIN + 4, top: this.sysTopInset })
-    .alignItems(VerticalAlign.Center)
-    .backgroundColor($r('app.color.page_bg'))
-    if (this.errorMessage.length > 0) {
-      Text(this.errorMessage).fontSize(13).lineHeight(20)
-        .fontColor($r('app.color.text_primary')).width('100%').padding(12)
-        .backgroundColor($r('app.color.page_bg'))
-    }
-    }.width('100%')
-  }
-
   // ==================== 内容 ====================
 
   @Builder
@@ -254,18 +202,22 @@ export struct LdcCreditPage {
         Blank()
           .height(immersiveTitleBarContentTopSpacer(this.sysTopInset))
 
-        if (this.phase === LdcPhase.READY && this.info) {
-          this.BalanceCard(this.info)
-          this.HistoryEntry()
-          this.DailyCard()
-          this.PoweredByFooter()
-        } else if (this.phase === LdcPhase.ANON) {
-          this.MessageState('未登录 LINUX DO Credit', '使用 LINUX DO 账号登录后，即可查看余额与获取记录', true, false)
-        } else if (this.phase === LdcPhase.ERROR) {
-          this.MessageState('暂时无法获取', this.errorMessage.length > 0 ? this.errorMessage : '可能是网络问题或需要完成人机验证', this.needsVerification, true)
-        } else if (this.phase === LdcPhase.LOADING) {
-          this.LoadingState()
-        }
+        ForEach([this.actionEpoch], (epoch: number) => {
+          if (!this.hasForumAccount) {
+            this.MessageState('请先登录论坛账号', '登录后请点“重试”，验证 Credit 账号并查看余额。', epoch)
+          } else if (this.phase === LdcPhase.READY && this.info) {
+            this.BalanceCard(epoch)
+            this.HistoryEntry(epoch)
+            this.DailyCard(epoch)
+            this.PoweredByFooter()
+          } else if (this.phase === LdcPhase.ANON) {
+            this.MessageState('未登录 LINUX DO Credit', this.errorMessage || '使用 LINUX DO 账号登录后，即可查看余额与获取记录', epoch)
+          } else if (this.phase === LdcPhase.ERROR) {
+            this.MessageState('暂时无法获取', this.errorMessage || '可能是网络问题或需要完成人机验证', epoch)
+          } else if (this.phase === LdcPhase.LOADING) {
+            this.LoadingState()
+          }
+        }, (epoch: number) => epoch.toString())
 
         Row()
           .width('100%')
@@ -284,31 +236,47 @@ export struct LdcCreditPage {
   }
 
   @Builder
-  private HistoryEntry() {
+  private HistoryEntry(epoch: number) {
     Button('红包中心', { type: ButtonType.Normal })
       .width('100%').height(48)
       .fontSize(16).fontColor(this.accent.color)
       .backgroundColor($r('app.color.surface_card'))
       .borderRadius(CARD_RADIUS)
       .margin({ bottom: CARD_GAP })
-      .onClick(() => this.onOpenHistory())
+      .onClick(() => {
+        if (this.canAct(epoch) && this.phase === LdcPhase.READY) this.onOpenHistory();
+      })
   }
 
   @Builder
-  private BalanceCard(info: LdcUserInfo) {
+  private BalanceAction(epoch: number, verify: boolean) {
+    Button(verify ? '完成访问验证' : '刷新余额', { type: ButtonType.Normal })
+      .fontSize(14).height(44).fontColor(this.accent.color).backgroundColor(Color.Transparent)
+      .padding({ left: 12, right: 12 })
+      .enabled(!this.isLoading)
+      .onClick(() => {
+        if (!this.canAct(epoch) || this.phase !== LdcPhase.READY || this.isLoading || verify !== this.needsVerification) return;
+        if (verify) this.beginLogin();
+        else this.retry();
+      })
+  }
+
+  // @Builder 按值传参：操作保留渲染时的 epoch，金额则在 Text 中读取当前的 this.info。
+  @Builder
+  private BalanceCard(epoch: number) {
     Column() {
       Row() {
         Text('可用余额')
           .fontSize(14).fontColor($r('app.color.text_secondary')).layoutWeight(1)
-        Button(this.needsVerification ? '完成访问验证' : '刷新余额', { type: ButtonType.Normal })
-          .fontSize(14).height(44).fontColor(this.accent.color).backgroundColor(Color.Transparent)
-          .padding({ left: 12, right: 12 })
-          .enabled(!this.isLoading)
-          .onClick(() => this.needsVerification ? this.beginLogin() : this.retry())
+        if (this.needsVerification) {
+          this.BalanceAction(epoch, true)
+        } else {
+          this.BalanceAction(epoch, false)
+        }
       }
       .width('100%')
       Row() {
-        Text(formatLdcAmount(info.availableBalance))
+        Text(this.info ? formatLdcAmount(this.info.availableBalance) : '')
           .fontSize(34)
           .flexShrink(1)
           .fontWeight(FontWeight.Bold)
@@ -326,6 +294,19 @@ export struct LdcCreditPage {
           .fontSize(13).lineHeight(20).fontColor($r('app.color.text_secondary')).width('100%')
           .margin({ top: 8 })
       }
+      // 保留刷新与上次余额；缓存不能隐藏原生会话不可用时的显式登录入口。
+      if (this.dnsError) {
+        this.DohRecovery(epoch)
+      } else if (!this.isLoading && !this.needsVerification && this.access?.isReady() === false) {
+        Button('去登录', { type: ButtonType.Normal })
+          .fontSize(14).height(44).fontColor(this.accent.color).backgroundColor(Color.Transparent)
+          .padding({ left: 12, right: 12 }).margin({ top: 8 })
+          .onClick(() => {
+            if (this.canAct(epoch) && this.phase === LdcPhase.READY && !this.isLoading && !this.access?.isReady()) {
+              this.beginLogin();
+            }
+          })
+      }
 
       Divider()
         .strokeWidth(0.5)
@@ -333,14 +314,14 @@ export struct LdcCreditPage {
         .margin({ top: 14, bottom: 14 })
 
       Row() {
-        this.MetricCell('社区余额', formatLdcAmount(info.communityBalance))
-        this.MetricCell('待结算', formatLdcAmount(info.pendingBalance))
+        this.MetricCell('社区余额', (info: LdcUserInfo) => info.communityBalance)
+        this.MetricCell('待结算', (info: LdcUserInfo) => info.pendingBalance)
       }
       .width('100%')
 
       Row() {
-        this.MetricCell('剩余额度', formatLdcAmount(info.remainQuota))
-        this.MetricCell('每日限额', formatLdcAmount(info.dailyLimit))
+        this.MetricCell('剩余额度', (info: LdcUserInfo) => info.remainQuota)
+        this.MetricCell('每日限额', (info: LdcUserInfo) => info.dailyLimit)
       }
       .width('100%')
       .margin({ top: 14 })
@@ -354,9 +335,9 @@ export struct LdcCreditPage {
   }
 
   @Builder
-  private MetricCell(label: string, value: string) {
+  private MetricCell(label: string, amount: (info: LdcUserInfo) => string) {
     Column() {
-      Text(value)
+      Text(this.info ? formatLdcAmount(amount(this.info)) : '')
         .fontSize(17)
         .fontWeight(FontWeight.Bold)
         .fontColor($r('app.color.text_primary'))
@@ -372,7 +353,7 @@ export struct LdcCreditPage {
   }
 
   @Builder
-  private DailyCard() {
+  private DailyCard(epoch: number) {
     Column() {
       Row() {
         Text(`最近 ${RECENT_DAYS} 天`)
@@ -401,12 +382,15 @@ export struct LdcCreditPage {
         }
         Button('重试统计', { type: ButtonType.Normal })
           .height(44).fontColor(this.accent.fill).backgroundColor(Color.Transparent)
-          .enabled(!this.dailyLoading && !this.isLoading).onClick(() => this.retryDailyStats())
+          .enabled(!this.dailyLoading && !this.isLoading).onClick(() => {
+            if (this.canAct(epoch)) this.retryDailyStats();
+          })
       }
       if (this.dailyStats.length > 0) {
+        // 同日收支变化时替换该行；复用行的条宽仍由 incomeBarWidth 读取当期最大值。
         ForEach(this.dailyStats, (stat: LdcDailyStat) => {
           this.DailyRow(stat)
-        }, (stat: LdcDailyStat) => stat.date)
+        }, (stat: LdcDailyStat) => `${stat.date}:${stat.income}:${stat.expense}`)
       } else if (this.dailyLoaded && !this.dailyLoading && this.dailyError.length === 0) {
         Text('最近没有获取记录')
           .fontSize(13)
@@ -499,7 +483,25 @@ export struct LdcCreditPage {
   }
 
   @Builder
-  private MessageState(title: string, subtitle: string, loginable: boolean, retryable: boolean) {
+  private MessageButton(label: string, action: () => void) {
+    Button(label)
+      .fontSize(15).fontWeight(FontWeight.Medium)
+      .fontColor(Color.White).backgroundColor(this.accent.fill)
+      .height(44).padding({ left: 40, right: 40 }).borderRadius(22)
+      .margin({ top: 22 }).onClick(action)
+  }
+
+  @Builder
+  private DohRecovery(epoch: number) {
+    Button('DoH 设置', { type: ButtonType.Normal })
+      .fontSize(14).height(44).fontColor(this.accent.color).backgroundColor(Color.Transparent)
+      .onClick(() => {
+        if (this.canAct(epoch) && this.dnsError && !this.dailyLoading && !this.isLoading) this.onOpenDoh();
+      })
+  }
+
+  @Builder
+  private MessageState(title: string, subtitle: string, epoch: number) {
     Column() {
       SymbolGlyph($r('sys.symbol.exclamationmark_circle'))
         .fontSize(40)
@@ -516,32 +518,25 @@ export struct LdcCreditPage {
         .textAlign(TextAlign.Center)
         .margin({ top: 6 })
         .padding({ left: 24, right: 24 })
-      if (loginable) {
-        Button('去登录')
-          .fontSize(15)
-          .fontWeight(FontWeight.Medium)
-          .fontColor(Color.White)
-          .backgroundColor(this.accent.fill)
-          .height(42)
-          .padding({ left: 40, right: 40 })
-          .borderRadius(21)
-          .margin({ top: 22 })
-          .onClick(() => {
-            this.beginLogin();
+      if (!this.hasForumAccount) {
+        this.MessageButton('登录论坛账号', () => {
+          if (this.canAct(epoch, false)) LoginGate.requestLogin();
+        })
+      } else {
+        if (this.dnsError) {
+          this.DohRecovery(epoch)
+        } else {
+          this.MessageButton('去登录', () => {
+            if (this.canAct(epoch) && !this.dnsError && (this.phase === LdcPhase.ANON || this.phase === LdcPhase.ERROR)) {
+              this.beginLogin();
+            }
           })
-      }
-      if (retryable) {
-        Button('重试')
-          .fontSize(15)
-          .fontColor(Color.White)
-          .backgroundColor(this.accent.fill)
-          .height(42)
-          .padding({ left: 40, right: 40 })
-          .borderRadius(21)
-          .margin({ top: 22 })
-          .onClick(() => {
-            this.retry();
+        }
+        if (this.phase === LdcPhase.ERROR) {
+          this.MessageButton('重试', () => {
+            if (this.canAct(epoch) && this.phase === LdcPhase.ERROR) this.retry();
           })
+        }
       }
     }
     .width('100%')
@@ -549,86 +544,64 @@ export struct LdcCreditPage {
     .justifyContent(FlexAlign.Center)
   }
 
-  // ==================== 宿主事件 ====================
+  // ==================== 原生会话与数据加载 ====================
 
-  private onHostReady(): void {
-    if (!this.active || this.isHostReady) { return; }
-    this.isHostReady = true;
-    this.loadAll();
+  private canApplyRead(generation: number): boolean {
+    // 旧读取不能探测新授权；hasAccount 可能同步撤权，返回后再核对代次。
+    if (!this.lifecycle.canRead() || generation !== this.readGeneration) return false;
+    return this.access?.hasAccount() === true && generation === this.readGeneration;
   }
 
-  private onHostLoadFailed(): void {
-    if (!this.active) { return; }
-    this.isHostReady = false;
-    this.invalidateReads();
-    this.errorMessage = '连接 credit.linux.do 失败，请检查网络后重试';
-    if (this.phase !== LdcPhase.LOGGING_IN) { this.phase = this.info ? LdcPhase.READY : LdcPhase.ERROR; }
-  }
-
-  // OAuth 回跳会连着触发好几次 onPageEnd(linux.do 授权页 → credit 回调 → 站内页),
-  // 页面地址本身不能证明登录；宿主完整验证同源文档后才读 user-info。
-  private onHostPageSettled(url: string): void {
-    if (this.phase !== LdcPhase.LOGGING_IN) {
-      return;
-    }
-    Log.i(`${LOG_TAG} login page settled sameSite=${url.startsWith(LinuxDoConstants.CREDIT_BASE_URL)}`);
-    this.settleLoginIfSessionExists();
-  }
-
-  // ==================== 数据加载 ====================
-
-  private async loadAll(): Promise<void> {
-    if (!this.lifecycle.canRead() || this.isLoading || !this.isHostReady) {
-      return;
-    }
-    this.isLoading = true;
+  private async loadAll(header?: string, visibleLogin: boolean = false): Promise<void> {
+    if (!this.lifecycle.canRead() || !this.access || this.isLoading) return;
+    if (!this.access.hasAccount()) return;
     const generation: number = ++this.readGeneration;
-    this.dailyLoading = false;
-    this.errorMessage = '';
-    const service: LdcCreditService = new LdcCreditService(this.bridge);
-    if (await this.loadUserInfo(service, generation)) { await this.loadDailyStats(service); }
-  }
-
-  private async loadUserInfo(service: LdcCreditService, generation: number): Promise<boolean> {
     const version: number = LdcCreditSession.getVersion();
     const revision: number = LdcCreditSession.getRevision();
-    const result: NetworkResult<LdcUserInfo> = await service.getUserInfo();
-    if (!this.lifecycle.canRead() || generation !== this.readGeneration) { return false; }
+    this.isLoading = true;
+    this.dnsError = false;
+    this.dailyLoading = false;
+    this.errorMessage = '';
+    const result: NativeCreditSessionResult = visibleLogin ? await this.access.adoptVisibleLogin(header) :
+      await this.access.restore();
+    if (!this.canApplyRead(generation)) return;
     this.isLoading = false;
     if (version !== LdcCreditSession.getVersion() || revision !== LdcCreditSession.getRevision()) {
+      this.access.pause();
       this.settleChangedState();
-      return false;
+      return;
     }
-    this.needsVerification = result.error?.requiresChallenge === true;
-    if (result.success && result.data) {
-      if (!LdcCreditSession.setCachedInfo(result.data, version, revision)) { this.settleChangedState(); return false; }
-      const wasLogin: boolean = this.phase === LdcPhase.LOGGING_IN;
-      this.info = result.data;
+    this.needsVerification = result.state === 'challenge' || result.state === 'identity-mismatch';
+    if (result.state === 'ready' && result.info && this.access.isReady()) {
+      if (!LdcCreditSession.setCachedInfo(result.info, version, revision)) { this.settleChangedState(); return; }
+      this.info = result.info;
       this.infoStale = false;
       this.phase = LdcPhase.READY;
-      this.stopLoginPolling();
-      if (wasLogin) { WebSessionManager.saveCookies('LdcCreditPage'); }
-      // 个人中心的入口行压在本页下面不会重新 appear,靠这条广播刷新它的数字。
       LdcCreditEventBus.notifyCreditChanged();
-      return true;
+      if (!this.canApplyRead(generation)) return;
+      await this.loadDailyStats(new LdcCreditService(this.access));
+      return;
     }
-
-    // 主站登录与 Credit 独立。未授权时，登录网页本身也会触发一次 401。
-    if (result.statusCode === 401 && result.challengeState === ChallengeState.NONE && !this.needsVerification) {
-      this.settleLoggedOut();
-      return false;
+    if (result.state === 'cancelled') return;
+    if (result.state === 'expired' || result.state === 'identity-mismatch') {
+      LdcCreditSession.clearCache();
+      this.applyCachedInfo();
+      LdcCreditEventBus.notifyCreditChanged();
+      if (!this.canApplyRead(generation)) return;
     }
-
-    // LDC 是副站点(credit.linux.do),失败文案同样是内部语言;按结构分类后再说给用户。
-    this.errorMessage = friendlyFailure(result, { subject: 'Credit 余额', action: '加载' });
-    Log.i(`${LOG_TAG} credit load failed ${rawFailure(result)}`);
     this.infoStale = true;
-    if (this.phase !== LdcPhase.LOGGING_IN) { this.phase = this.info ? LdcPhase.READY : LdcPhase.ERROR; }
-    return false;
+    this.dnsError = result.state === 'dns-error';
+    this.errorMessage = this.dnsError ? 'Credit 域名解析失败，请检查 DoH 设置后重试' :
+      result.state === 'challenge' ? '请点击登录，手动完成 Credit 访问验证后再验证账号' :
+      result.state === 'identity-mismatch' ? 'Credit 账号与当前论坛账号不一致，请重新登录' :
+        result.state === 'storage-error' ? '安全会话暂时不可用，请重试；登录凭据尚未恢复' :
+          result.state === 'expired' ? 'Credit 登录已失效，请重新登录' : '尚未建立 Credit 会话或连接未完成，请重试或登录 Credit';
+    if (!visibleLogin) this.phase = this.info ? LdcPhase.READY :
+      (result.state === 'expired' ? LdcPhase.ANON : LdcPhase.ERROR);
   }
 
   private async loadDailyStats(service: LdcCreditService): Promise<void> {
-    if (!this.lifecycle.canRead() || !this.isHostReady || this.dailyLoading || !this.info ||
+    if (!this.lifecycle.canRead() || !this.access?.isReady() || this.dailyLoading || !this.info ||
       this.info.username.toLowerCase() !== LdcCreditSession.getVerifiedUsername().toLowerCase()) { return; }
     const generation: number = this.readGeneration;
     const version: number = LdcCreditSession.getVersion();
@@ -639,9 +612,10 @@ export struct LdcCreditPage {
       this.dailyOwner = this.info.username.toLowerCase();
     }
     this.dailyLoading = true;
+    this.dnsError = false;
     this.dailyError = '';
     const result: NetworkResult<LdcDailyStat[]> = await service.getDailyStats(RECENT_DAYS);
-    if (!this.lifecycle.canRead() || generation !== this.readGeneration) { return; }
+    if (!this.canApplyRead(generation)) return;
     this.dailyLoading = false;
     if (version !== LdcCreditSession.getVersion() || revision !== LdcCreditSession.getRevision()) {
       this.settleChangedState();
@@ -651,22 +625,25 @@ export struct LdcCreditPage {
     if (result.success && result.data) {
       this.dailyStats = LdcCreditPage.sortNewestFirst(result.data);
       this.dailyLoaded = true;
-    } else if (result.statusCode === 401 && result.challengeState === ChallengeState.NONE && !result.error?.requiresChallenge) {
+    } else if ((result.notLoggedIn || result.statusCode === 401) && result.challengeState === ChallengeState.NONE &&
+      !result.error?.requiresChallenge) {
       this.settleLoggedOut();
     } else {
       this.dailyError = friendlyFailure(result, { subject: '最近七日统计', action: '加载' });
+      this.dnsError = result.error?.suggestNetworkSettings === true;
       this.needsVerification = result.error?.requiresChallenge === true;
     }
   }
 
   private retryDailyStats(): void {
     if (this.lifecycle.canRead() && !this.isLoading && this.phase === LdcPhase.READY) {
-      this.loadDailyStats(new LdcCreditService(this.bridge));
+      if (this.access?.isReady()) this.loadDailyStats(new LdcCreditService(this.access));
+      else this.retry();
     }
   }
 
-  private applyCachedInfo(): void {
-    this.info = LdcCreditSession.getCachedInfo();
+  private applyCachedInfo(allowCache: boolean = true): void {
+    this.info = allowCache && this.access?.hasAccount() ? LdcCreditSession.getCachedInfo() : undefined;
     this.infoStale = !LdcCreditSession.isCacheFresh();
     if (this.dailyOwner !== (this.info?.username || '').toLowerCase()) {
       this.dailyStats = [];
@@ -684,15 +661,11 @@ export struct LdcCreditPage {
   }
 
   private settleLoggedOut(): void {
-    // 授权前的 401 只撤销旧身份，不能收起用户正在操作的网页或停止回跳检查。
-    const loggingIn: boolean = this.phase === LdcPhase.LOGGING_IN;
-    if (loggingIn && !this.info && !LdcCreditSession.getCachedInfo()) { return; }
+    this.access?.pause();
     LdcCreditSession.clearCache();
     this.applyCachedInfo();
-    if (!loggingIn) {
-      this.phase = LdcPhase.ANON;
-      this.stopLoginPolling();
-    }
+    this.phase = LdcPhase.ANON;
+    this.errorMessage = 'Credit 登录已失效，请重新登录';
     LdcCreditEventBus.notifyCreditChanged();
   }
 
@@ -712,85 +685,39 @@ export struct LdcCreditPage {
   }
 
   private retry(): void {
-    if (!this.lifecycle.canRead() || this.isLoading) { return; }
-    this.errorMessage = '';
+    if (!this.lifecycle.canRead() || this.isLoading) return;
     this.phase = this.info ? LdcPhase.READY : LdcPhase.LOADING;
-    if (!this.hostActive) {
-      this.hostActive = true;
-      return;
-    }
-    if (!this.isHostReady || !this.bridge.canFetch()) {
-      this.isHostReady = false;
-      if (!this.bridge.reloadHost()) this.onHostLoadFailed();
-      return;
-    }
     this.loadAll();
   }
 
-  // ==================== 登录 ====================
-
-  // 拉起 credit 登录:把宿主切成全屏可交互并导航到站内页,由用户在真实页面里走完 LinuxDO OAuth。
-  // 不自己拼 OAuth 地址——授权链路是 credit 自己的,跟着它的页面走才不会因端点变更而失效。
   private beginLogin(): void {
+    if (!this.lifecycle.canRead() || !this.access?.hasAccount()) return;
+    this.actionEpoch++;
     this.invalidateReads();
-    this.isHostReady = false;
+    this.access.pause();
+    this.dnsError = false;
     this.errorMessage = '';
     this.phase = LdcPhase.LOGGING_IN;
-    if (this.hostActive) {
-      // 宿主已在跑(取数失败后改走登录):就地导航到站内页。
-      this.navigationSequence++;
-      this.hostNavTarget = `${LinuxDoConstants.CREDIT_HOME_URL}?arkdo_login=${this.navigationSequence}`;
-    } else {
-      // 宿主还没起:让它直接以站内页开局,别先加载一遍 JSON 接口再跳。
-      this.hostInitialUrl = LinuxDoConstants.CREDIT_HOME_URL;
-      this.hostActive = true;
-    }
-    this.stopLoginPolling();
-    this.loginPollCount = 0;
-    this.startLoginPolling();
+  }
+
+  private canAct(epoch: number, granted: boolean = true): boolean {
+    // hasAccount 可能同步触发撤权通知，最后再核对控件代次。
+    if (epoch !== this.actionEpoch || !this.lifecycle.canRead()) return false;
+    return this.access?.hasAccount() === granted && epoch === this.actionEpoch;
+  }
+
+  private ownsLogin(epoch: number): boolean {
+    return this.canAct(epoch) && this.phase === LdcPhase.LOGGING_IN;
   }
 
   private cancelLogin(): void {
+    this.actionEpoch++;
     this.invalidateReads();
-    this.stopLoginPolling();
+    this.access?.pause();
     this.applyCachedInfo();
-    this.infoStale = true;
+    this.dnsError = false;
     this.errorMessage = '';
     this.phase = this.info ? LdcPhase.READY : LdcPhase.ANON;
-  }
-
-  private startLoginPolling(): void {
-    if (!this.lifecycle.canRead() || this.loginPollTimer >= 0 || this.loginPollCount >= MAX_LOGIN_POLL_COUNT) {
-      return;
-    }
-    this.loginPollTimer = setInterval(() => {
-      this.loginPollCount++;
-      if (this.settleLoginIfSessionExists()) {
-        return;
-      }
-      if (this.loginPollCount >= MAX_LOGIN_POLL_COUNT) {
-        Log.i(`${LOG_TAG} login polling timeout`);
-        this.stopLoginPolling();
-        this.errorMessage = '登录验证尚未完成，可继续操作网页，或取消后重试';
-      }
-    }, LOGIN_POLL_INTERVAL_MS);
-  }
-
-  private stopLoginPolling(): void {
-    if (this.loginPollTimer < 0) {
-      return;
-    }
-    clearInterval(this.loginPollTimer);
-    this.loginPollTimer = -1;
-  }
-
-  // Cookie 只触发验证，不改 phase/interactive；否则会撤销尚未完成的 OAuth 文档就绪信号。
-  private settleLoginIfSessionExists(): boolean {
-    if (!this.lifecycle.canRead() || this.phase !== LdcPhase.LOGGING_IN || !this.isHostReady || !LdcCreditSession.hasSession()) {
-      return false;
-    }
-    this.loadAll();
-    return false;
   }
 
   private onOverlayChanged(): void {
@@ -798,12 +725,15 @@ export struct LdcCreditPage {
   }
 
   private onResume(): void {
-    if (this.phase === LdcPhase.LOGGING_IN) {
-      this.startLoginPolling();
-    } else {
-      this.applyCachedInfo();
-      this.phase = this.info ? LdcPhase.READY : (this.hostActive ? LdcPhase.LOADING : LdcPhase.ANON);
+    this.actionEpoch++;
+    this.applyCachedInfo();
+    if (!this.hasForumAccount) return;
+    if (this.pendingStartLogin) {
+      this.pendingStartLogin = false;
+      this.beginLogin();
+      if (this.phase === LdcPhase.LOGGING_IN) return;
     }
+    this.phase = this.info ? LdcPhase.READY : LdcPhase.LOADING;
     this.loadAll();
   }
 

@@ -1,11 +1,14 @@
 import { DEFAULT_ACCENT, THEME_ACCENT_KEY, ThemeAccent } from '../../common/theme/ThemeAccent';
-import { Log } from '../../services/logging/Log';
-import webview from '@ohos.web.webview';
+import { common } from '@kit.AbilityKit';
 import { HdsNavigation, HdsNavigationTitleMode } from '@kit.UIDesignKit';
 import { LinuxDoConstants } from '../../common/constants/AppConstants';
-import { WebSessionManager } from '../../services/web/WebSessionManager';
-import { CONNECT_EXTRACT_SCRIPT, ConnectLevelParser } from '../../services/connect/ConnectLevelParser';
-import { SYS_TOP_INSET_KEY } from '../../common/utils/ImmersiveWindow';
+import { IMAGE_VIEWER_VISIBLE_KEY, SEARCH_OVERLAY_VISIBLE_KEY } from '../../common/constants/StorageKeys';
+import { NativeConnectAccess } from '../../services/connect/NativeConnectAccess';
+import { NativeConnectSessionResult } from '../../services/session/NativeConnectSession';
+import { CreditReadLifecycle } from '../../services/credit/CreditReadLifecycle';
+import { DohProfiles } from '../../services/network/DohProfiles';
+import { CreditLoginView } from '../components/CreditLoginView';
+import { SYS_BOTTOM_INSET_KEY, SYS_TOP_INSET_KEY } from '../../common/utils/ImmersiveWindow';
 import {
   ConnectBarItem,
   ConnectLevelData,
@@ -23,8 +26,6 @@ import {
 } from '../../common/ui/ImmersiveLightMaterial';
 import { buildImmersiveTitleBarStyle } from '../../common/ui/ImmersiveTitleBarStyle';
 
-const LOG_TAG: string = '[ArkDO][LevelProgress]';
-
 // 页面布局:两侧留白 12,卡片圆角/内距对齐 connect(--radius-lg 16 / --sp-4 16)。
 const SECTION_TOP: number = 20;
 const SECTION_BOTTOM: number = 16;
@@ -39,93 +40,78 @@ const ICONBG_DANGER: string = '#26EF4444';
 const BAR_GRADIENT_MET: Array<[ResourceColor, number]> = [['#22C55E', 0.0], ['#4ADE80', 1.0]];
 const BAR_GRADIENT_UNMET: Array<[ResourceColor, number]> = [['#F59E0B', 0.0], ['#FBBF24', 1.0]];
 
-// 就绪超时:SSO 跳转/挑战页始终不出「升级要求」卡片时,兜底进错误态而非永久转圈。
+// 页面也有总等待上限；原生取消或迟到的完成都不能改变下一次读取。
 const READY_TIMEOUT_MS: number = 20000;
 
 enum LoadPhase {
   LOADING = 0,
   READY = 1,
   ERROR = 2,
-  ANON = 3
+  ANON = 3,
+  LOGGING_IN = 4
 }
 
-/**
- * 等级进度页:从个人中心信任等级标进入。
- * connect.linux.do 与 linux.do 不同源,host webview 跨域 fetch 会被 CORS 挡;
- * 故本页自持一个隐藏 Web 真加载 connect.linux.do(经 SSO 复用会话自动登录),
- * onPageEnd 后注入脚本把服务端渲染的数值抠成 JSON,再用 ArkUI 原生按 connect 配色重画。
- */
+/** 原生 Connect 等级卡片；仅明确点击登录时短暂挂载共享的可见登录网页。 */
 @Component
 export struct LevelProgressPage {
   @StorageProp(THEME_ACCENT_KEY) private accent: ThemeAccent = DEFAULT_ACCENT;
   // 窗口常驻全屏布局:内容层自行避让状态栏(背景层已天然铺满整屏,含状态栏条)。
   @StorageProp(SYS_TOP_INSET_KEY) private sysTopInset: number = 0;
+  @StorageProp(SYS_BOTTOM_INSET_KEY) private sysBottomInset: number = 0;
+  @StorageProp(SEARCH_OVERLAY_VISIBLE_KEY) @Watch('onOverlayChanged') private searchOverlayVisible: boolean = false;
+  @StorageProp(IMAGE_VIEWER_VISIBLE_KEY) @Watch('onOverlayChanged') private imageViewerVisible: boolean = false;
+  // 兼容路由显示提示；是否授权只由 NativeConnectAccess 的已验证论坛账号决定。
   @Prop isLoggedIn: boolean = false;
   @Prop useHostTitleBar: boolean = false;
   scroller: Scroller = new Scroller();
+  isRouteActive: () => boolean = () => true;
   onBack: () => void = () => {};
-  // 兜底:解析失败时可在内置浏览器直接打开 connect.linux.do。
   onOpenWeb: (url: string, title?: string) => void = () => {};
+  onOpenDoh: () => void = () => {};
 
-  private controller: webview.WebviewController = new webview.WebviewController();
   @State private phase: LoadPhase = LoadPhase.LOADING;
   @State private data?: ConnectLevelData = undefined;
-  private settled: boolean = true;
-  private loadId: number = 0;
-  private timers: number[] = [];
-  // 主框架加载失败(DoH 偶发解析失败/连接被 RST)时自动重载的已用次数,超上限才提示失败。
-  private reloadCount: number = 0;
+  @State private isLoading: boolean = false;
+  @State private errorTitle: string = '';
+  @State private errorMessage: string = '';
+  @State private dnsError: boolean = false;
+  @State private readGeneration: number = 0;
+  @State private loginGeneration: number = 0;
+  private access?: NativeConnectAccess;
+  private lifecycle: CreditReadLifecycle = new CreditReadLifecycle();
+  private active: boolean = false;
+  private readyTimer: number = -1;
+  private cancelPending?: () => void;
 
   aboutToAppear(): void {
-    WebSessionManager.configureCookieAccess('LevelProgress');
-    if (!this.isLoggedIn) {
-      this.phase = LoadPhase.ANON;
-      return;
-    }
-    this.startLoad();
+    if (this.active) return;
+    this.active = true;
+    const context = this.getUIContext().getHostContext() as common.Context;
+    this.access = new NativeConnectAccess(() => DohProfiles.publicReadDns(context),
+      () => this.canRead(), () => this.onAccountRevoked());
+    this.onOverlayChanged();
+    this.lifecycle.start(() => this.onResume(), () => this.onPause());
   }
 
   aboutToDisappear(): void {
-    this.settled = true;
-    this.loadId++;
-    this.clearTimers();
+    if (!this.active) return;
+    this.active = false;
+    this.lifecycle.destroy();
+    this.invalidateReads();
+    this.loginGeneration++;
+    this.access?.dispose();
+    this.access = undefined;
   }
 
   build() {
+    NavDestination() {
     Stack() {
-      // 隐藏 Web:满视口 + 近透明,被上层不透明内容完全遮挡;满视口给 CF/SSO 一个真实浏览器环境。
-      if (this.isLoggedIn) {
-        Web({ src: LinuxDoConstants.CONNECT_URL, controller: this.controller })
-          .javaScriptAccess(true)
-          .domStorageAccess(true)
-          .databaseAccess(true)
-          .imageAccess(true)
-          .onlineImageAccess(true)
-          .mixedMode(MixedMode.All)
-          .cacheMode(CacheMode.Default)
-          .onControllerAttached(() => {
-            WebSessionManager.applyUserAgent(this.controller, 'LevelProgress');
-          })
-          .onPageEnd(() => {
-            this.onConnectPageEnd();
-          })
-          .onErrorReceive((event: OnErrorReceiveEvent) => {
-            // 主框架加载失败会给出网络错误码(ERR_NAME_NOT_RESOLVED / ERR_CONNECTION_RESET
-            // / ERR_TIMED_OUT 等):DNS 没解析、TLS 被 RST(需 ECH)或纯超时。DoH 偶发抽风时
-            // 重连一次多能成,故主框架错误自动重载兜底,超上限才快速进错误态(不必干等 20s)。
-            const isMainFrame: boolean = event.request.isMainFrame();
-            Log.i(`${LOG_TAG} errorReceive isMainFrame=${isMainFrame} code=${event.error.getErrorCode()}`);
-            this.onMainFrameError(isMainFrame);
-          })
-          .onHttpErrorReceive((event: OnHttpErrorReceiveEvent) => {
-            Log.i(`${LOG_TAG} httpError status=${event.response.getResponseCode()}`);
-          })
-          .width('100%')
-          .height('100%')
-          .opacity(0.01)
-      }
-
-      if (this.useHostTitleBar) {
+      if (this.phase === LoadPhase.LOGGING_IN && this.canDisplay() && this.access?.hasAccountForDisplay() === true) {
+        // 验证失败可以在同一登录页再试，只有新一轮显式登录才换实例。
+        ForEach([this.loginGeneration], (login: number) => {
+          this.VisibleLogin(login)
+        }, (login: number) => login.toString())
+      } else if (this.useHostTitleBar) {
         this.HostNavigation()
       } else {
         this.LegacyPageContent()
@@ -134,6 +120,32 @@ export struct LevelProgressPage {
     .width('100%')
     .height('100%')
     .alignContent(Alignment.TopStart)
+    }
+    .hideTitleBar(true)
+    .backgroundColor($r('app.color.page_bg'))
+    .onShown(() => this.onShown())
+    .onHidden(() => this.lifecycle.setShown(false))
+  }
+
+  @Builder
+  private VisibleLogin(login: number) {
+    Column() {
+      CreditLoginView({
+        target: 'connect',
+        active: this.canDisplay(),
+        verifying: this.isLoading,
+        verificationMessage: this.errorMessage,
+        verificationDnsError: this.dnsError,
+        onVerify: async (header: string): Promise<void> => { await this.verifyVisibleLogin(header, login); },
+        onCancel: () => this.cancelLogin(login),
+        onOpenDoh: () => {
+          if (this.ownsLogin(login)) this.onOpenDoh();
+        }
+      })
+    }
+    .width('100%')
+    .height('100%')
+    .padding({ top: this.sysTopInset, bottom: this.sysBottomInset })
   }
 
   // ==================== 顶栏 ====================
@@ -169,7 +181,7 @@ export struct LevelProgressPage {
           icon: $r('sys.symbol.chevron_left'),
           label: '返回',
           action: () => {
-            this.onBack();
+            this.goBack();
           }
         }
       }
@@ -205,7 +217,7 @@ export struct LevelProgressPage {
       title: '等级进度',
       paddingRight: 12,
       onBack: () => {
-        this.onBack();
+        this.goBack();
       }
     })
   }
@@ -244,16 +256,19 @@ export struct LevelProgressPage {
           .height(immersiveTitleBarContentTopSpacer(this.sysTopInset))
       }
 
-      if (this.phase === LoadPhase.READY && this.data) {
-        this.LevelCard(this.data)
-        this.PoweredByFooter()
-      } else if (this.phase === LoadPhase.LOADING) {
-        this.LoadingState()
-      } else if (this.phase === LoadPhase.ANON) {
-        this.MessageState('请先登录', '登录后即可查看等级升级进度', false)
-      } else {
-        this.MessageState('暂时无法获取', '可打开网页检查网络或完成验证', true)
-      }
+      // 两个账号可能同处 ERROR；按读取代次重建内容，不能沿用旧按钮闭包或卡片。
+      ForEach([this.readGeneration], (generation: number) => {
+        if (this.phase === LoadPhase.ANON || this.access?.hasAccountForDisplay() !== true) {
+          this.MessageState('请先登录论坛账号', '请返回「我的」登录论坛账号，再查看等级进度。', false, generation)
+        } else if (this.phase === LoadPhase.READY && this.data && this.canDisplay()) {
+          this.LevelCard(this.data)
+          this.PoweredByFooter()
+        } else if (this.phase === LoadPhase.LOADING) {
+          this.LoadingState()
+        } else if (this.phase === LoadPhase.ERROR && this.canDisplay()) {
+          this.MessageState(this.errorTitle, this.errorMessage, true, generation)
+        }
+      }, (generation: number) => generation.toString())
     }
     .width('100%')
     .padding({ left: PAGE_MARGIN, right: PAGE_MARGIN })
@@ -554,7 +569,7 @@ export struct LevelProgressPage {
   }
 
   @Builder
-  private MessageState(title: string, subtitle: string, retryable: boolean) {
+  private MessageState(title: string, subtitle: string, retryable: boolean, generation: number) {
     Column() {
       SymbolGlyph($r('sys.symbol.exclamationmark_circle'))
         .fontSize(40)
@@ -581,130 +596,212 @@ export struct LevelProgressPage {
             .padding({ left: 28, right: 28 })
             .borderRadius(21)
             .onClick(() => {
-              this.retry();
+              this.retry(generation);
             })
-          Button('在应用内打开网页')
-            .fontSize(15)
-            .fontColor(this.accent.color)
-            .backgroundColor($r('app.color.surface_card'))
-            .height(42)
-            .padding({ left: 20, right: 20 })
-            .borderRadius(21)
-            .onClick(() => {
-              this.onOpenWeb(LinuxDoConstants.CONNECT_URL, '等级进度');
-            })
+          if (!this.dnsError) {
+            Button('在应用内打开网页')
+              .fontSize(15)
+              .fontColor(this.accent.color)
+              .backgroundColor($r('app.color.surface_card'))
+              .height(42)
+              .padding({ left: 20, right: 20 })
+              .borderRadius(21)
+              .onClick(() => {
+                if (this.canAct(generation)) this.onOpenWeb(LinuxDoConstants.CONNECT_URL, '等级进度');
+              })
+          }
         }
         .margin({ top: 22 })
+        if (!this.dnsError) {
+          Button('登录 / 验证 Connect')
+            .fontSize(15).height(44).fontColor(this.accent.color)
+            .backgroundColor($r('app.color.surface_card'))
+            .margin({ top: 12 })
+            .onClick(() => this.beginLogin(generation))
+        }
+        Button('DoH 设置')
+          .fontSize(14).height(44).fontColor(this.accent.color)
+          .backgroundColor(Color.Transparent)
+          .onClick(() => {
+            if (this.canAct(generation)) this.onOpenDoh();
+          })
       }
     }
     .width('100%')
-    .height(320)
+    .constraintSize({ minHeight: 320 })
     .justifyContent(FlexAlign.Center)
   }
 
-  // ==================== 数据加载 ====================
+  // ==================== 原生读取与显式登录 ====================
 
-  private onConnectPageEnd(): void {
-    if (this.settled) {
-      return;
-    }
-    // 服务端渲染,onPageEnd 时数值多已在 DOM;SSO/挑战跳转会各自再触发 onPageEnd。
-    // 立即尝试一次,再补两次延迟兜底(应对偶发晚到)。
-    this.attemptExtract();
-    this.schedule(600, () => this.attemptExtract());
-    this.schedule(1500, () => this.attemptExtract());
+  // build 期间只读；暂停和撤权都可能同步通知订阅者，留在事件及 I/O 边界处理。
+  private canDisplay(): boolean {
+    return this.active && this.lifecycle.canRead() && this.isRouteActive();
   }
 
-  private schedule(delay: number, action: () => void): void {
-    const loadId: number = this.loadId;
-    this.timers.push(setTimeout(() => {
-      if (!this.settled && loadId === this.loadId) {
-        action();
-      }
-    }, delay));
+  private canRead(): boolean {
+    if (!this.active) return false;
+    if (!this.isRouteActive()) {
+      this.lifecycle.setShown(false);
+      return false;
+    }
+    return this.lifecycle.canRead();
   }
 
-  private async attemptExtract(): Promise<void> {
-    if (this.settled) {
-      return;
-    }
-    const loadId: number = this.loadId;
-    try {
-      const raw: string = await this.controller.runJavaScript(CONNECT_EXTRACT_SCRIPT);
-      if (this.settled || loadId !== this.loadId) {
-        return;
-      }
-      const parsed: ConnectLevelData | null = ConnectLevelParser.parse(raw);
-      if (parsed) {
-        this.settled = true;
-        this.data = parsed;
-        this.phase = LoadPhase.READY;
-        this.clearTimers();
-        Log.i(`${LOG_TAG} parsed rings=${parsed.rings.length} bars=${parsed.bars.length}`);
-      } else {
-        Log.i(`${LOG_TAG} extract not ready`);
-      }
-    } catch (error) {
-      Log.i(`${LOG_TAG} extract failed`);
-    }
+  private canAct(generation: number): boolean {
+    if (generation !== this.readGeneration || this.phase !== LoadPhase.ERROR || !this.canRead()) return false;
+    return this.access?.hasAccount() === true && generation === this.readGeneration;
   }
 
-  // 主框架加载失败:自动重载兜底。上限内延迟重载(给 DoH/网络一个恢复窗口);超上限则立即进
-  // 错误态(避免干等 20s 超时)。子资源失败忽略。settled 后一律不动。
-  private onMainFrameError(isMainFrame: boolean): void {
-    if (this.settled || !isMainFrame) {
-      return;
-    }
-    if (this.reloadCount >= 2) {
-      this.failLoad();
-      Log.i(`${LOG_TAG} main frame error, auto-reload exhausted`);
-      return;
-    }
-    this.reloadCount++;
-    const attempt: number = this.reloadCount;
-    this.schedule(1200, () => {
-      Log.i(`${LOG_TAG} auto-reload attempt=${attempt}`);
-      try {
-        this.controller.loadUrl(LinuxDoConstants.CONNECT_URL);
-      } catch (error) {
-        Log.i(`${LOG_TAG} auto-reload loadUrl failed: ${JSON.stringify(error)}`);
-      }
-    });
+  private onShown(): void {
+    if (this.active) this.lifecycle.setShown(this.isRouteActive());
   }
 
-  private failLoad(): void {
-    this.settled = true;
+  private onOverlayChanged(): void {
+    this.lifecycle.setAvailable(!this.searchOverlayVisible && !this.imageViewerVisible);
+  }
+
+  private onResume(): void {
+    if (this.canRead()) this.loadAll();
+  }
+
+  private onPause(): void {
+    this.invalidateReads();
+    this.loginGeneration++;
+    this.access?.pause();
     this.phase = LoadPhase.ERROR;
-    this.clearTimers();
+    this.errorTitle = '读取已暂停';
+    this.errorMessage = '返回页面后将使用原生连接重试；Connect 登录需手动重新开始。';
   }
 
-  private startLoad(): void {
-    this.loadId++;
-    this.clearTimers();
-    this.settled = false;
+  private onAccountRevoked(): void {
+    if (!this.active) return;
+    this.invalidateReads();
+    this.loginGeneration++;
+    this.access?.pause();
+    this.phase = this.access?.hasAccount() === true ? LoadPhase.ERROR : LoadPhase.ANON;
+    this.errorTitle = '论坛账号已变化';
+    this.errorMessage = '请先登录并验证当前论坛账号，再重试或手动登录 / 验证 Connect。';
+  }
+
+  private invalidateReads(): void {
+    this.readGeneration++;
     this.data = undefined;
-    this.phase = LoadPhase.LOADING;
-    this.reloadCount = 0;
-    this.schedule(READY_TIMEOUT_MS, () => {
-      this.failLoad();
-      Log.i(`${LOG_TAG} ready timeout`);
+    this.isLoading = false;
+    this.dnsError = false;
+    this.clearReadTimer();
+    const cancel = this.cancelPending;
+    this.cancelPending = undefined;
+    cancel?.();
+  }
+
+  private clearReadTimer(): void {
+    if (this.readyTimer >= 0) clearTimeout(this.readyTimer);
+    this.readyTimer = -1;
+  }
+
+  private async loadAll(header?: string, visibleLogin: boolean = false): Promise<void> {
+    if (!this.canRead() || !this.access || this.isLoading) return;
+    if (!this.access.hasAccount()) {
+      this.data = undefined;
+      this.phase = LoadPhase.ANON;
+      return;
+    }
+    const access: NativeConnectAccess = this.access;
+    const generation: number = ++this.readGeneration;
+    this.data = undefined;
+    this.isLoading = true;
+    this.dnsError = false;
+    this.errorTitle = '';
+    this.errorMessage = '';
+    if (!visibleLogin) this.phase = LoadPhase.LOADING;
+    // 取消也结束父组件的验证 Promise；不依赖底层 I/O 及时响应取消。
+    const deadline: Promise<NativeConnectSessionResult> = new Promise((resolve) => {
+      this.cancelPending = () => resolve({ state: 'cancelled' });
+      this.readyTimer = setTimeout(() => {
+        if (generation !== this.readGeneration || !this.canRead()) return;
+        this.invalidateReads();
+        access.pause();
+        this.errorTitle = '连接超时';
+        this.errorMessage = 'Connect 原生读取超时，请重试；也可手动登录 / 验证或检查 DoH 设置。';
+        if (!visibleLogin) this.phase = LoadPhase.ERROR;
+      }, READY_TIMEOUT_MS);
     });
-  }
-
-  private retry(): void {
-    this.startLoad();
+    let result: NativeConnectSessionResult = { state: 'unavailable' };
     try {
-      this.controller.loadUrl(LinuxDoConstants.CONNECT_URL);
-    } catch (error) {
-      Log.i(`${LOG_TAG} retry loadUrl failed: ${JSON.stringify(error)}`);
+      result = await Promise.race([visibleLogin ? access.adoptVisibleLogin(header) : access.restore(), deadline]);
+    } catch (_) {
+      // 不显示原始错误、Cookie 或服务端正文。
     }
+    if (generation !== this.readGeneration || !this.canRead() || this.access !== access) return;
+    this.clearReadTimer();
+    this.cancelPending = undefined;
+    this.isLoading = false;
+    const granted: boolean = access.hasAccount();
+    if (generation !== this.readGeneration) return;
+    if (!granted) { this.data = undefined; this.phase = LoadPhase.ANON; return; }
+    if (result.state === 'ready' && result.data && access.isReady()) {
+      this.data = result.data;
+      this.loginGeneration++;
+      this.phase = LoadPhase.READY;
+      return;
+    }
+    this.data = undefined;
+    if (result.state === 'unavailable' && result.dnsError === true) {
+      this.dnsError = true;
+      this.errorTitle = '无法连接 Connect';
+      this.errorMessage = 'Connect 域名解析失败，请检查 DoH 设置后重试。';
+      if (!visibleLogin) this.phase = LoadPhase.ERROR;
+      return;
+    }
+    this.errorTitle = result.state === 'expired' ? 'Connect 登录已失效' :
+      result.state === 'identity-mismatch' ? 'Connect 账号不一致' :
+        result.state === 'challenge' ? '需要 Connect 访问验证' :
+          result.state === 'storage-error' ? '安全会话存储不可用' :
+            result.state === 'cancelled' ? '读取已取消' : '尚未获取 Connect 等级';
+    this.errorMessage = result.state === 'expired' ? 'Connect 登录已失效，请手动重新登录并验证当前账号。' :
+      result.state === 'identity-mismatch' ? 'Connect 账号与当前论坛账号不一致，请手动重新登录。' :
+        result.state === 'challenge' ? '请手动完成 Connect 访问验证，再点击验证账号；原生重试不会打开网页。' :
+          result.state === 'storage-error' ? '安全会话存储暂时不可用，请重试；凭据尚未恢复或保存。' :
+            result.state === 'cancelled' ? 'Connect 读取已取消，请重试；登录需手动开始。' :
+              '尚未建立 Connect 会话、连接失败或等级数据无法解析。请原生重试，或手动打开网页检查。';
+    if (!visibleLogin) this.phase = LoadPhase.ERROR;
   }
 
-  private clearTimers(): void {
-    for (let index: number = 0; index < this.timers.length; index++) {
-      clearTimeout(this.timers[index]);
-    }
-    this.timers = [];
+  private retry(generation: number = this.readGeneration): void {
+    if (this.canAct(generation) && !this.isLoading) this.loadAll();
+  }
+
+  private beginLogin(generation: number): void {
+    if (!this.canAct(generation) || !this.access || this.dnsError) return;
+    this.invalidateReads();
+    this.access.pause();
+    this.loginGeneration++;
+    this.errorMessage = '';
+    this.phase = LoadPhase.LOGGING_IN;
+  }
+
+  private ownsLogin(login: number): boolean {
+    if (login !== this.loginGeneration || this.phase !== LoadPhase.LOGGING_IN || !this.canRead()) return false;
+    return this.access?.hasAccount() === true && login === this.loginGeneration;
+  }
+
+  private async verifyVisibleLogin(header: string | undefined, login: number): Promise<void> {
+    if (this.ownsLogin(login)) await this.loadAll(header, true);
+  }
+
+  private cancelLogin(login: number): void {
+    if (!this.ownsLogin(login)) return;
+    this.invalidateReads();
+    this.loginGeneration++;
+    this.access?.pause();
+    this.errorTitle = 'Connect 登录已取消';
+    this.errorMessage = '尚未验证 Connect 等级会话；可原生重试或手动重新登录。';
+    this.phase = LoadPhase.ERROR;
+  }
+
+  private goBack(): void {
+    if (this.canRead()) this.onBack();
   }
 
   // ==================== 计算辅助 ====================

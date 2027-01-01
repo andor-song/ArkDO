@@ -16,10 +16,13 @@ export class CreditHistoryController {
   error: string = '';
   needsLogin: boolean = false;
   needsVerification: boolean = false;
+  dnsError: boolean = false;
   serviceDisabled: boolean = false;
   onChange: () => void = () => {};
   private owner: string = '';
   private ownerVersion: number = -1;
+  // 切换标签只废弃列表，不替换底层 Credit 会话。即使用户名相同，重新验证仍是新授权。
+  private ownerGeneration: number = 0;
   private generation: number = 0;
   private nextPage: number = 1;
   private disposed: boolean = false;
@@ -35,6 +38,7 @@ export class CreditHistoryController {
     if (this.owner === owner && this.ownerVersion === version) { return; }
     this.owner = owner;
     this.ownerVersion = version;
+    this.ownerGeneration++;
     this.reset();
   }
 
@@ -49,7 +53,8 @@ export class CreditHistoryController {
   }
 
   async refresh(): Promise<void> {
-    this.reset();
+    const generation: number = this.reset();
+    if (generation !== this.generation) { return; }
     await this.load();
   }
 
@@ -57,16 +62,23 @@ export class CreditHistoryController {
     if (this.disposed || this.owner.length === 0 || this.loading || !this.hasMore) { return; }
     if (!this.isVerifiedOwner()) { this.setOwner('', -1); return; }
     const generation: number = this.generation;
+    const ownerGeneration: number = this.ownerGeneration;
     this.loading = true;
     this.error = '';
+    this.dnsError = false;
     this.serviceDisabled = false;
     this.onChange();
-    const result: NetworkResult<CreditHistoryData> = await this.service.load(this.tab, this.nextPage);
     if (this.disposed || generation !== this.generation) { return; }
+    if (!this.isVerifiedOwner()) { this.setOwner('', -1); return; }
+    const result: NetworkResult<CreditHistoryData> = await this.service.load(this.tab, this.nextPage);
+    if (this.disposed || ownerGeneration !== this.ownerGeneration) { return; }
+    // 同会话已被服务端撤销时，新标签也不能保留私有行或继续翻页。
+    if (generation !== this.generation && !result.notLoggedIn) { return; }
     if (!this.isVerifiedOwner()) { this.setOwner('', -1); return; }
     this.loading = false;
     this.needsVerification = result.error?.requiresChallenge === true;
     this.needsLogin = result.notLoggedIn === true;
+    this.dnsError = result.error?.suggestNetworkSettings === true;
     if (result.success && result.data) {
       const data: CreditHistoryData = result.data;
       const envelopeIds: Set<string> = new Set(this.envelopes.map((item: CreditEnvelopeSummary) => item.envelope.id));
@@ -87,14 +99,19 @@ export class CreditHistoryController {
         result.error?.userReason === '红包功能未启用';
       if (this.needsLogin) {
         LdcCreditSession.clearCache();
+        this.ownerGeneration++;
+        this.generation++;
         this.owner = '';
         this.envelopes = [];
         this.transactions = [];
         this.nextPage = 1;
         this.hasMore = true;
-        LdcCreditEventBus.notifyCreditChanged();
       }
       this.error = friendlyFailure(result, { subject: '红包记录', action: '加载' });
+      if (this.needsLogin) {
+        LdcCreditEventBus.notifyCreditChanged();
+        if (this.disposed || this.owner.length > 0) { return; }
+      }
     }
     this.onChange();
   }
@@ -110,8 +127,8 @@ export class CreditHistoryController {
       this.owner === LdcCreditSession.getVerifiedUsername().toLowerCase();
   }
 
-  private reset(): void {
-    this.generation++;
+  private reset(): number {
+    const generation: number = ++this.generation;
     this.loading = false;
     this.envelopes = [];
     this.transactions = [];
@@ -121,6 +138,8 @@ export class CreditHistoryController {
     this.serviceDisabled = false;
     this.needsLogin = false;
     this.needsVerification = false;
+    this.dnsError = false;
     this.onChange();
+    return generation;
   }
 }

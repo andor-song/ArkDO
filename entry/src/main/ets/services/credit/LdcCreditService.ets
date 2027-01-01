@@ -29,7 +29,17 @@ export class LdcCreditService {
   }
 
   async getUserInfo(): Promise<NetworkResult<LdcUserInfo>> {
-    const result: NetworkResult<string> = await this.bridge.getCreditSession();
+    let result: NetworkResult<string>;
+    try {
+      result = await this.bridge.getCreditSession();
+    } catch (_) {
+      // 页面据此结束登录检查。不把连接中断当作账号已退出或触发自动重试。
+      return {
+        success: false, statusCode: 0, challengeState: ChallengeState.NONE,
+        error: { code: NetworkErrorCode.NETWORK_FAILURE, message: 'LDC 账户信息请求失败，请重试。',
+          requiresChallenge: false, failureKind: NetworkFailureKind.TRANSPORT }
+      };
+    }
     if (!result.success || result.data === undefined) {
       Log.i(`${LOG_TAG} user-info failed status=${result.statusCode} challenge=${result.challengeState}`);
       return LdcCreditService.failureOf(result);
@@ -109,6 +119,7 @@ export class LdcCreditService {
       success: false,
       statusCode: result.statusCode,
       challengeState: result.challengeState,
+      notLoggedIn: result.notLoggedIn,
       error: result.error ? result.error : {
         code: NetworkErrorCode.NETWORK_FAILURE,
         message: 'LDC 请求失败。',

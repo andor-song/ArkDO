@@ -20,11 +20,18 @@ export class CreditHistoryService {
       return unexpectedResponse(0, ChallengeState.NONE, 'Invalid Credit history request',
         '红包记录请求无效', NetworkFailureKind.LOCAL_ABORT);
     }
-    const result: NetworkResult<string> = await this.client.requestCreditHistory(tab, page);
+    let result: NetworkResult<string>;
+    try {
+      result = await this.client.requestCreditHistory(tab, page);
+    } catch (_) {
+      return unexpectedResponse(0, ChallengeState.NONE, 'Credit history request failed',
+        '暂时无法读取红包记录，请稍后重试', NetworkFailureKind.TRANSPORT);
+    }
     if (!result.success) {
       const failure: NetworkResult<CreditHistoryData> = forwardFailure<CreditHistoryData>(result);
-      failure.notLoggedIn = result.statusCode === 401 && result.challengeState === ChallengeState.NONE;
-      if (result.challengeState === ChallengeState.NONE && result.error?.requiresChallenge !== true) {
+      const challenged: boolean = result.challengeState !== ChallengeState.NONE || result.error?.requiresChallenge === true;
+      failure.notLoggedIn = !challenged && (result.notLoggedIn === true || result.statusCode === 401);
+      if (!challenged && !failure.notLoggedIn) {
         const reason: string = RedEnvelopeParser.businessReason(result.data || '');
         if (reason.length > 0) {
           failure.error = unexpectedFrom<CreditHistoryData>(result, 'Credit 红包记录请求失败。', reason).error;

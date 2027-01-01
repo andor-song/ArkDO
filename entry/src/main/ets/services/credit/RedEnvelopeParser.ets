@@ -25,18 +25,18 @@ interface RawClaim {
 interface RawData {
   red_envelope?: RawEnvelope;
   claims?: RawClaim[];
-  user_claimed?: RawClaim;
+  user_claimed?: RawClaim | null;
   amount?: string;
 }
 
 interface RawResponse {
   error_msg?: string;
-  data?: RawData;
+  data?: RawData | null;
 }
 
 // 只展示已核对的业务提示；未知错误可能是 SQL/服务内部异常，交给通用失败文案。
 const BUSINESS_REASONS: string[] = ['红包不存在', '红包已过期', '红包已领完', '您已领取过该红包',
-  '红包功能未启用', '太火爆啦，稍后再试试吧~'];
+  '不能领取自己的红包', '红包功能未启用', '太火爆啦，稍后再试试吧~'];
 
 export class RedEnvelopeParser {
   static detail(body: string): RedEnvelopeDetail | null {
@@ -53,10 +53,10 @@ export class RedEnvelopeParser {
       }
       claims.push(claim);
     }
-    const mine: RedEnvelopeClaim | null = data.user_claimed
-      ? RedEnvelopeParser.claimRecord(data.user_claimed, envelope.id) : null;
-    if (data.user_claimed && !mine) {
-      return null;
+    let mine: RedEnvelopeClaim | null = null;
+    if (data.user_claimed !== undefined && data.user_claimed !== null) {
+      mine = RedEnvelopeParser.claimRecord(data.user_claimed, envelope.id);
+      if (!mine) { return null; }
     }
     return { envelope: envelope, claims: claims, userClaimed: mine ? mine : undefined };
   }
@@ -74,6 +74,22 @@ export class RedEnvelopeParser {
     const raw: RawResponse | undefined = RedEnvelopeParser.response(body);
     return raw && typeof raw.error_msg === 'string' && BUSINESS_REASONS.indexOf(raw.error_msg) >= 0
       ? raw.error_msg : '';
+  }
+
+  // Credit 的领取接口和前置中间件用固定的 HTTP 状态及 error_msg/data 组合拒绝交易。
+  static isClaimRejection(status: number, body: string): boolean {
+    const raw: RawResponse | undefined = RedEnvelopeParser.response(body);
+    if (!raw || raw.data !== null) { return false; }
+    switch (status) {
+      case 400:
+        return raw.error_msg === '红包已过期' || raw.error_msg === '红包已领完' ||
+          raw.error_msg === '不能领取自己的红包';
+      case 401: return raw.error_msg === '未登录';
+      case 403: return raw.error_msg === '红包功能未启用';
+      case 404: return raw.error_msg === '红包不存在';
+      case 500: return raw.error_msg === '太火爆啦，稍后再试试吧~';
+      default: return false;
+    }
   }
 
   private static response(body: string): RawResponse | undefined {

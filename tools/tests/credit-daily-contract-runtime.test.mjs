@@ -71,3 +71,30 @@ test('daily service converts a rejected bridge request to a retryable failure', 
   const result = await service.getDailyStats(7);
   assert.equal(result.success, false); assert.equal(result.error.requiresChallenge, false);
 });
+
+test('credit identity check settles on disconnect so confirmation and login can be retried', async () => {
+  const f = fixture();
+  let calls = 0;
+  const service = new f.Service({ async getCreditSession() {
+    if (++calls === 1) throw new Error('transport disposed');
+    return ok(body({ username: 'Alice', available_balance: '123.45' }));
+  } });
+  const failed = await service.getUserInfo();
+  assert.equal(failed.success, false);
+  assert.equal(failed.error.failureKind, 'transport');
+  assert.equal(failed.error.requiresChallenge, false);
+  assert.equal(failed.data, undefined);
+  assert.equal(calls, 1);
+  const next = await service.getUserInfo();
+  assert.equal(next.data.username, 'Alice');
+  assert.equal(next.data.availableBalance, '123.45');
+});
+
+test('an invalid Credit balance or empty account cannot establish a successful owner check', async () => {
+  const f = fixture();
+  for (const user of [{ username: ' ' }, { username: 'alice', available_balance: null },
+    { username: 'alice', available_balance: 'not a balance' }, { username: 'alice', pending_balance: {} }]) {
+    const service = new f.Service({ getCreditSession: async () => ok(body(user)) });
+    assert.equal((await service.getUserInfo()).success, false, JSON.stringify(user));
+  }
+});

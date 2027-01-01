@@ -50,3 +50,9 @@ export interface ConnectLevelData {
   conclusion: string;
   conclusionIsMet: boolean;
 }
+
+// 只由同一次有界 SSR 解析产生，不能把旧账号标识与新卡片拼接。
+export interface ConnectDocument {
+  username: string;
+  data: ConnectLevelData;
+}

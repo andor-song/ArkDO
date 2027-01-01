@@ -1,98 +1,94 @@
 import assert from 'node:assert/strict';
-import {readFileSync} from 'node:fs';
-import {stripTypeScriptTypes} from 'node:module';
 import test from 'node:test';
-import vm from 'node:vm';
-const root=new URL('../../entry/src/main/ets/',import.meta.url);
-const read=file=>readFileSync(new URL(file,root),'utf8');
-const flush=()=>new Promise(resolve=>setImmediate(resolve));
-function method(source,name){const m=new RegExp(`^  (?:private )?(?:async )?${name}\\(`,'m').exec(source);return m?source.slice(m.index,source.indexOf('\n  }',m.index)+4):'';}
-function fixture(){
- const events={},timers=new Map(),loads=[];let id=0,ready=0,failed=0,reads=0,proxy;
- let document={documentURI:'about:blank',readyState:'complete'};
- const controller={loadUrl:url=>loads.push(url),runJavaScript:async script=>String(vm.runInNewContext(script,{document,location:new URL(document.documentURI),URL,window:{}}))};
- const chain=new Proxy({}, {get:(_o,key)=>(arg)=>{if(key==='javaScriptProxy')proxy=arg;else if(key.startsWith('on'))events[key]=arg;return chain;}});
- const context=vm.createContext({LOG_TAG:'CreditTest',LdcCreditSession:{hasSession:()=>true},Log:{i(){}},CurrentSite:{epoch:1},SessionEventBus:{getCurrentVersion:()=>0},
-   AppConstants:{HAS_ACTIVE_SITE:true,BASE_URL:'https://linux.do',HOST_BOOTSTRAP_URL:'https://linux.do/session/csrf.json',HOST_RELOAD_READY_TIMEOUT_MS:5000},
-   LinuxDoConstants:{CREDIT_BASE_URL:'https://credit.linux.do',CREDIT_BOOTSTRAP_URL:'https://credit.linux.do/api/v1/oauth/user-info'},
-   webview:{WebviewController:class{constructor(){return controller;}static initializeWebEngine(){}}},
-   WebSessionManager:{configureCookieAccess(){},applyUserAgent(){},saveCookies(){}},
-   WebResourceDiagnostics:class{beginNavigation(){}failure(){return'';}resource(){return'';}},
-   setTimeout:(fn,ms)=>{timers.set(++id,{fn,ms});return id;},clearTimeout:id=>timers.delete(id),
-   Web:({src})=>{loads.push(src);return chain;},MixedMode:{All:1},CacheMode:{Default:1},HitTestMode:{Default:1,None:0},
-   buildMessageBusStopScript:()=> 'void 0',LdcCreditService:class{},
- });
- function load(file,names,host=false){let source=read(file).replace(/^import\s+[\s\S]*?\s+from\s+['"][^'"]+['"];\s*$/gm,'').replace(/^export /gm,'');if(host)source=source.replace(/^@Component\s*$/gm,'').replace(/@Prop\s*/g,'').replace(/@Watch\('[^']+'\)\s*/g,'').replace('struct LdcCreditWebHost','class LdcCreditWebHost');Object.assign(context,vm.runInContext(stripTypeScriptTypes(`(()=>{${source}\nreturn{${names.join(',')}};})()`,{mode:'transform'}),context));}
- load('services/network/NetworkTypes.ets',['ChallengeState','NetworkErrorCode','NetworkFailureKind']);load('services/network/ArkWebNetworkBridge.ets',['ArkWebNetworkBridge']);load('views/components/LdcCreditWebHost.ets',['LdcCreditWebHost'],true);
- load('services/session/AppStateEventBus.ets',['AppStateEventBus']);load('services/credit/CreditReadLifecycle.ets',['CreditReadLifecycle']);
- const source=read('views/pages/LdcCreditPage.ets');const phases=source.match(/enum LdcPhase \{[\s\S]*?\n\}/)[0];
- vm.runInContext(stripTypeScriptTypes(`${phases}\nclass CreditPage{${['retry','loadAll','onHostReady','onHostLoadFailed','invalidateReads','settleLoginIfSessionExists'].map(n=>method(source,n)).join('\n')}}`,{mode:'transform'}),context);
- const page=vm.runInContext('new CreditPage()',context),phase=vm.runInContext('LdcPhase',context),host=new context.LdcCreditWebHost();
- Object.assign(page,{active:true,readGeneration:0,phase:phase.LOADING,hostActive:true,isHostReady:false,isLoading:false,errorMessage:'',bridge:host.bridge,stopLoginPolling(){},async loadUserInfo(){reads++;this.isLoading=false;this.phase=phase.READY;return true;},loadDailyStats(){reads++;}});
- // Network-host contract tests run in a visible foreground destination; the
- // separate full-page lifecycle tests cover visibility changes and cleanup.
- page.lifecycle=new context.CreditReadLifecycle();page.lifecycle.start(()=>{},()=>{});page.lifecycle.setShown(true);
- host.onReady=()=>{ready++;page.onHostReady();};host.onLoadFailed=()=>{failed++;page.onHostLoadFailed();};host.onPageStarted=()=>{page.isHostReady=false;};
- host.aboutToAppear();host.build();events.onControllerAttached();
- return{host,page,phase,loads,events,controller,bridge:host.bridge,ready:()=>ready,failed:()=>failed,reads:()=>reads,
-   document:url=>{document={documentURI:url,readyState:'complete'};},end:async()=>{events.onPageEnd({url:loads.at(-1)});await flush();},
-   expire:()=>{for(const [id,timer]of [...timers])if(timer.ms===12000){timers.delete(id);timer.fn();}},
-   error:()=>events.onErrorReceive({request:{getRequestUrl:()=>loads.at(-1),isMainFrame:()=>true},error:{getErrorCode:()=>-105,getErrorInfo:()=> 'DNS'}})};
-}
+import { settlePage } from './helpers/native-credit-page.mjs';
+import { creditJson, creditIdentity, creditDeferred } from './helpers/native-credit-network.mjs';
+import { managedCreditPage as fixture, creditButton, clickCredit, creditDaily } from './helpers/native-credit-scenarios.mjs';
 
-test('Credit watchdog failure can really reload its own host repeatedly',()=>{
- const f=fixture();f.expire();assert.equal(f.page.phase,f.phase.ERROR);f.page.retry();assert.equal(f.loads.length,2);assert.ok(f.loads[1].startsWith('https://credit.linux.do/'));assert.equal(f.page.phase,f.phase.LOADING);
- f.expire();assert.equal(f.page.phase,f.phase.ERROR);f.page.retry();assert.equal(f.loads.length,3);
+// Former hidden-host watchdog tests now cover the native UI -> access/session ->
+// vault/parser/transport chain. Browser documents are never a request executor.
+test('Credit native transport failure permits repeated explicit retries, never an automatic loop', async t => {
+  const f = fixture(t); await f.seed(); f.control.reply = () => creditJson({}, 503); f.mount(); await settlePage();
+  assert.equal(f.reads(), 1); assert.match(f.page.errorMessage, /重试/);
+  await clickCredit(f, '重试'); assert.equal(f.reads(), 2);
+  await clickCredit(f, '重试'); assert.equal(f.reads(), 3);
+  await settlePage(); assert.equal(f.reads(), 3); assert.equal(f.statsReads(), 0); assert.equal(f.timers.size, 0);
 });
 
-test('a failed Credit error document never becomes a usable executor',async()=>{
- const f=fixture();f.error();f.document('chrome-error://chromewebdata/');await f.end();assert.equal(f.ready(),0);assert.equal(f.bridge.canFetch(),false);
+test('an HTML error document cannot grant native Credit identity or business reads', async t => {
+  const f = fixture(t); await f.seed(); f.control.reply = () => ({ statusCode: 200, headers: { 'content-type': 'text/html' },
+    body: new TextEncoder().encode('<html><body>Connection failed</body></html>').buffer });
+  f.mount(); await settlePage(); assert.equal(f.Session.getCachedInfo(), undefined); assert.equal(f.statsReads(), 0);
+  f.draw(); assert.ok(creditButton(f, '重试')); assert.equal(f.nodes.some(n => n.name === 'LdcCreditWebHost'), false);
 });
 
-test('retry after a document error restores reads only on the new valid Credit document',async()=>{
- const f=fixture();f.error();f.page.retry();f.document(f.loads.at(-1));await f.end();assert.equal(f.ready(),1);assert.equal(f.bridge.canFetch(),true);assert.equal(f.reads(),2);
+test('a successful explicit native retry verifies identity before requesting statistics', async t => {
+  const f = fixture(t); await f.seed(); const normal = f.control.reply; f.control.reply = () => creditJson({}, 503);
+  f.mount(); await settlePage(); f.control.reply = normal; await clickCredit(f, '重试');
+  assert.equal(f.reads(), 2); assert.equal(f.statsReads(), 1); assert.equal(f.Session.getVerifiedUsername(), 'Alice');
+  assert.deepEqual(f.wire.map(r => new URL(r.url).pathname), [
+    '/api/v1/oauth/user-info', '/api/v1/oauth/user-info', '/api/v1/dashboard/stats/daily']);
 });
 
-test('OAuth intermediate origin cannot report Credit data readiness',async()=>{
- const f=fixture();f.host.interactive=true;f.document('https://linux.do/auth/oauth2/authorize');await f.end();assert.equal(f.ready(),0);assert.equal(f.bridge.canFetch(),false);
+test('only a same-origin Credit cookie plus matching verified forum identity can activate requests', async t => {
+  const f = fixture(t); f.page.startLogin = true; f.mount(); await settlePage();
+  await f.login().onVerify('_t=forum-only; session=other-origin'); await settlePage();
+  assert.equal(f.reads(), 0); assert.ok(f.login());
+  f.control.reply = () => creditJson(creditIdentity('Bob'));
+  await f.login().onVerify('linux_do_credit_session_id=wrong-account'); await settlePage();
+  assert.equal(f.reads(), 1); assert.equal(f.Session.getCachedInfo(), undefined); assert.equal(f.statsReads(), 0);
+  assert.equal(await f.vault('104').load(), undefined);
+  assert.ok(f.wire.every(row => new URL(row.url).origin === 'https://credit.linux.do'));
+  assert.equal(f.wire[0].headers.Cookie, 'linux_do_credit_session_id=wrong-account');
 });
 
-test('navigation and unmount revoke a previously valid Credit executor',async()=>{
- const f=fixture();f.document(f.loads.at(-1));await f.end();assert.equal(f.bridge.canFetch(),true);f.events.onPageBegin();assert.equal(f.bridge.canFetch(),false);
- f.host.aboutToDisappear();assert.equal(f.bridge.canFetch(),false);
+test('pause and disposal cancel in-flight native Credit transport and late results cannot publish', async t => {
+  for (const dispose of [false, true]) {
+    const held = creditDeferred(), f = fixture(t); await f.seed(); f.control.reply = () => held.promise;
+    f.mount(); await settlePage(); assert.equal(f.reads(), 1);
+    if (dispose) f.page.aboutToDisappear(); else f.hide();
+    assert.ok(f.closed.every(Boolean)); held.resolve(creditJson(creditIdentity())); await settlePage();
+    assert.equal(f.Session.getCachedInfo(), undefined); assert.equal(f.statsReads(), 0); assert.equal(f.page.isLoading, false);
+  }
 });
 
-test('native retry loadUrl exception leaves a bounded retryable error',()=>{
- const f=fixture();f.expire();f.controller.loadUrl=()=>{throw new Error('native load failed');};f.page.retry();assert.equal(f.page.phase,f.phase.ERROR);assert.equal(f.bridge.canFetch(),false);
+test('strict DoH failure fails closed and a user retry can recover after resolution is restored', async t => {
+  const f = fixture(t); await f.seed(); f.control.resolve = async () => { throw new Error('DNS unavailable'); };
+  f.mount(); await settlePage(); assert.equal(f.reads(), 0); assert.equal(f.lookups.length, 1);
+  assert.ok(creditButton(f, '重试')); assert.equal(f.page.isLoading, false);
+  f.control.resolve = async () => ['192.0.2.42']; await clickCredit(f, '重试');
+  assert.equal(f.reads(), 1); assert.equal(f.statsReads(), 1); assert.equal(f.Session.getVerifiedUsername(), 'Alice');
+  assert.ok(f.wire.every(row => row.configuration.dns));
 });
 
-test('old Credit document completion does not unlock a newer retry',async()=>{
- const f=fixture(),old=f.loads.at(-1);f.expire();f.page.retry();f.document(old);await f.end();assert.equal(f.ready(),0);assert.equal(f.bridge.canFetch(),false);
- f.document(f.loads.at(-1));await f.end();assert.equal(f.ready(),1);
+test('an older cancelled restore cannot complete a newer native retry or overwrite its balance', async t => {
+  const old = creditDeferred(), f = fixture(t); await f.seed(); f.control.reply = () => old.promise;
+  f.mount(); await settlePage(); f.hide();
+  f.control.reply = req => req.url.includes('user-info') ? creditJson(creditIdentity()) : creditDaily();
+  f.show(); await settlePage(); assert.equal(f.reads(), 2); assert.equal(f.statsReads(), 1);
+  const stale = creditIdentity(); stale.data.available_balance = '1.00'; old.resolve(creditJson(stale)); await settlePage();
+  assert.equal(f.Session.getCachedInfo().availableBalance, '12345678901234567890.01');
+  assert.equal(f.page.info.availableBalance, '12345678901234567890.01'); assert.equal(f.statsReads(), 1);
 });
 
-test('retry of an HTTP data failure reuses a valid Credit host',async()=>{
- const f=fixture();f.document(f.loads.at(-1));await f.end();f.page.isLoading=false;f.page.phase=f.phase.ERROR;f.page.retry();await flush();assert.equal(f.loads.length,1);assert.equal(f.reads(),4);
+test('statistics retry reuses a verified native session, with no new user-info or Web host', async t => {
+  const f = fixture(t); await f.seed(); let result = creditJson({}, 503);
+  f.control.reply = req => req.url.includes('user-info') ? creditJson(creditIdentity()) : result;
+  f.mount(); await settlePage(); result = creditDaily([{ date: '2026-12-22', income: '2.50', expense: '0' }]);
+  await clickCredit(f, '重试统计'); assert.equal(f.reads(), 1); assert.equal(f.statsReads(), 2);
+  assert.equal(f.page.dailyStats[0].income, '2.50'); assert.equal(f.login(), undefined);
 });
 
-test('cookie polling before OAuth document completion must not invalidate that completion',async()=>{
- const f=fixture();
- f.page.phase=f.phase.LOGGING_IN;f.host.interactive=true;
- f.host.navTarget='https://credit.linux.do/';f.host.onNavTargetChanged();f.events.onPageBegin();
- // The callback response sets the cookie before its redirected document finishes loading.
- f.document('https://credit.linux.do/');
- assert.equal(f.page.settleLoginIfSessionExists(),false);
- assert.equal(f.page.phase,f.phase.LOGGING_IN,'Cookie cannot finish OAuth before user-info');
- assert.equal(f.reads(),0);
- f.host.interactive=f.page.phase===f.phase.LOGGING_IN;
- await f.end();
- assert.equal(f.bridge.canFetch(),true,'authenticated Credit document must open the host gate');
- assert.equal(f.reads(),2);
- assert.equal(f.page.phase,f.phase.READY,'verified user-info can finish OAuth after the real host gate');
+test('a newly available vault does not poll or finish a visible OAuth attempt', async t => {
+  const f = fixture(t); f.page.startLogin = true; f.mount(); await settlePage(); assert.ok(f.login()); await f.seed();
+  for (const timer of f.timers.values()) timer.fn(); f.appState.notifyForegroundChanged(true); await settlePage();
+  assert.equal(f.reads(), 0); assert.equal(f.statsReads(), 0); assert.ok(f.login());
+  await f.login().onVerify('linux_do_credit_session_id=manual'); await settlePage();
+  assert.equal(f.reads(), 1); assert.equal(f.statsReads(), 1); assert.equal(f.login(), undefined);
 });
 
-test('a new noninteractive retry reinstates the Credit navigation marker requirement after OAuth',async()=>{
- const f=fixture();f.host.interactive=true;f.host.navTarget='https://credit.linux.do/';f.host.onNavTargetChanged();f.events.onPageBegin();
- f.host.interactive=false;f.error();f.page.retry();f.document('https://credit.linux.do/');await f.end();assert.equal(f.ready(),0);assert.equal(f.bridge.canFetch(),false);
- f.document(f.loads.at(-1));await f.end();assert.equal(f.ready(),1);
+test('hiding a visible login rejects its saved callback and resumes without opening Web or replaying writes', async t => {
+  const f = fixture(t); f.page.startLogin = true; f.mount(); await settlePage(); const login = f.login(); assert.ok(login);
+  f.hide(); await login.onVerify('linux_do_credit_session_id=late'); await settlePage();
+  f.show(); await settlePage(); assert.equal(f.login(), undefined); assert.equal(f.reads(), 0); assert.equal(f.statsReads(), 0);
+  assert.equal(f.posts(), 0); assert.equal(await f.vault('104').load(), undefined); assert.equal(f.timers.size, 0);
 });

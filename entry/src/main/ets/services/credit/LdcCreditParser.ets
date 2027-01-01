@@ -42,7 +42,10 @@ export class LdcCreditParser {
       return null;
     }
     const raw: RawCreditUserInfo | undefined = envelope ? envelope.data : undefined;
-    if (!raw || envelope.error_msg !== '' || typeof raw.username !== 'string' || raw.username.length === 0) {
+    if (!raw || envelope.error_msg !== '' || typeof raw.username !== 'string' || !raw.username.trim() ||
+      !LdcCreditParser.validBalance(raw.available_balance) || !LdcCreditParser.validBalance(raw.community_balance) ||
+      !LdcCreditParser.validBalance(raw.pending_balance) || !LdcCreditParser.validBalance(raw.remain_quota) ||
+      !LdcCreditParser.validBalance(raw.total_receive) || !LdcCreditParser.validBalance(raw.total_payment)) {
       return null;
     }
     return {
@@ -95,6 +98,11 @@ export class LdcCreditParser {
 
   private static isAmount(value: string | undefined): boolean {
     return typeof value === 'string' && /^-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?$/.test(value);
+  }
+
+  // 兼容旧响应的缺省字段；明确返回的错误类型或非金额不能当作零。
+  private static validBalance(value?: string): boolean {
+    return value === undefined || LdcCreditParser.isAmount(value);
   }
 
   // 金额兜底成 '0':字段缺失时展示空字符串会让金额行看起来「加载失败」,而 0 是语义正确的。

@@ -111,6 +111,14 @@ export default function redEnvelopeTest() {
       expect(LdcCreditParser.parseUserInfo('{"error_msg":"","data":{}}')).assertNull();
     });
 
+    it('acceptsNullButRejectsMalformedPersonalClaimBeforeOfferingAWrite', 0, () => {
+      const prefix: string = detailBody().slice(0, -2) + ',"user_claimed":';
+      expect(RedEnvelopeParser.detail(prefix + 'null}}')?.envelope.id).assertEqual(ID);
+      expect(RedEnvelopeParser.detail(prefix + 'false}}')).assertNull();
+      expect(RedEnvelopeParser.detail(prefix + '0}}')).assertNull();
+      expect(RedEnvelopeParser.detail(prefix + '""}}')).assertNull();
+    });
+
     it('refusesInvalidIdsAndMismatchedServerIdsBeforeEnablingClaim', 0, async () => {
       const client = new FakeCreditClient();
       const service = new RedEnvelopeService(client);
@@ -128,6 +136,15 @@ export default function redEnvelopeTest() {
       client.detail = response('{"error_msg":"未登录","data":null}', 401);
       expect((await service.getDetail(ID)).notLoggedIn).assertTrue();
       expect(client.writes).assertEqual(1);
+    });
+
+    it('keepsExplicitCreditExpiryEvenOnHttpSuccess', 0, async () => {
+      const client = new FakeCreditClient();
+      const service = new RedEnvelopeService(client);
+      client.detail = { success: false, statusCode: 200, challengeState: ChallengeState.NONE, notLoggedIn: true };
+      client.claim = client.detail;
+      expect((await service.getDetail(ID)).notLoggedIn).assertTrue();
+      expect((await service.claim(ID)).notLoggedIn).assertTrue();
     });
 
     // Controller/Session/AttemptStore 生命周期测试已迁到可直接执行真实生产类的 Node VM：

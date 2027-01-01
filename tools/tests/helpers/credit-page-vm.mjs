@@ -26,7 +26,7 @@ export function creditPageFixture(name = 'LdcCreditPage', options = {}) {
   const f = uiFixture({
     PAGE_MARGIN: 16, CARD_RADIUS: 16, CARD_GAP: 12, CARD_PADDING: 16,
     SYS_TOP_INSET_KEY: 'top', SYS_BOTTOM_INSET_KEY: 'bottom',
-    LinuxDoConstants: { CREDIT_BASE_URL: 'https://credit.linux.do', CREDIT_BOOTSTRAP_URL: 'https://credit.linux.do/api/v1/oauth/user-info', CREDIT_HOME_URL: 'https://credit.linux.do/home' },
+    LinuxDoConstants: { CREDIT_BASE_URL: 'https://credit.linux.do', CREDIT_HOME_URL: 'https://credit.linux.do/home' },
     Scroller: class { scrollTo(offset) { this.offset = offset; } }, ArkWebNetworkBridge: class { canFetch() { return true; } reloadHost() { return true; } },
     setInterval: (fn, ms) => { timers.set(++timerId, { fn, ms }); return timerId; }, clearInterval: id => timers.delete(id),
     WebSessionManager: { configureCookieAccess() {}, hasCookieForUrl: () => options.cookie !== false, saveCookies() { saves++; } },
