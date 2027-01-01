@@ -6,7 +6,7 @@
 
 **[LINUX DO](https://linux.do) 社区的第三方 HarmonyOS 原生客户端**
 
-界面以 ArkTS / ArkUI 构建。公开阅读可独立启动；主客户端的登录、会话网络和部分内容渲染仍依赖 ArkWeb。
+本分支（2026-12-29 修订方案）专注于 `linux.do`。浏览、搜索和互动使用原生网络与 ArkUI 界面；登录、访问验证和查看网页时才按需打开 ArkWeb。
 
 [![Platform](https://img.shields.io/badge/platform-HarmonyOS%207%2B-black)](https://developer.huawei.com/consumer/cn/)
 [![Language](https://img.shields.io/badge/language-ArkTS-blue)](https://developer.huawei.com/consumer/cn/arkts/)
@@ -25,11 +25,11 @@
 
 从 1.0.21 起，桌面名称和应用图标已更新。包名仍为 `com.kavin.linux.do`，原有 `arkdo://` 链接继续可用。升级请使用同一签名的安装包覆盖安装，不要先卸载，以免丢失本机草稿。
 
-社区主站：**https://linux.do**
+设置中的「论坛地址」只读显示 `linux.do`。覆盖升级时会保留旧版草稿和偏好，不会把其他站点的草稿、收藏或账号导入 Linux.DO。
 
 ## 界面
 
-底部导航为 **话题 · 板块 · 消息 · 我的**。「消息」集中提供提醒、私信、聊天和佬友入口。以下截图为历史版本展示，尚未重新拍摄本轮导航与消息中心界面，不作为当前送审截图。
+底部导航为 **话题 · 版块 · 消息 · 我的**。「消息」集中提供提醒、私信、聊天和佬友入口。以下截图为历史版本展示，尚未重新拍摄本轮导航与消息中心界面，不作为当前送审截图。
 
 <div align="center">
 
@@ -60,9 +60,9 @@
 - 引用卡与被引用楼层按需展开、跨帖跳转
 - 采纳答案面板、话题摘要卡、按帖子 ID 直跳
 - 站内搜索：话题 / 用户两类结果，配分类、标签、@用户、时间、范围、排序等高级筛选
-- Linux.DO 专用发行链路：启动直接进入主站。设置 → 网络与存储只读显示 `linux.do`，不提供添加或切换论坛入口。升级时保留旧站点、草稿、收藏和独立会话数据，不再激活旧站点
-- 普通帖子外链及 Credit / Connect 必需网页仍可使用；旧非 Linux.DO 推送会被忽略，不会切站或误开同编号话题
-- `arkdo://` 深链：`arkdo://t/<主题 id>`、`arkdo://u/<用户名>`、`arkdo://browse?url=…`，也能直接打开站内网页链接
+- 启动直接进入 `linux.do`，不提供添加或切换论坛入口。升级保留旧站点、草稿、收藏和独立会话数据，不再激活旧站点；其他论坛的推送不会打开主站同编号话题
+- 帖子中的话题、用户主页和官方红包优先打开原生页面；普通外链和没有原生页面的链接默认在应用内打开
+- `arkdo://` 深链：`arkdo://t/<主题 id>`、`arkdo://u/<用户名>`、`arkdo://browse?url=…`。推送和深链只接受主站 HTTPS 目标，需用网页查看时先请你确认
 - 草稿箱：正文与新建主题写到一半自动存草稿，回来可续写、编辑、删除
 - 抽奖帖回复提醒：命中抽奖标签的帖子里，回复框上方直接给出规则提示与贴合场景的占位文字（只提示不拦截，可在设置里关掉；高级推广帖、已关闭/归档帖与楼主本人都不打扰）
 
@@ -73,19 +73,19 @@
 - 话题内「正在回复」在线条（Discourse presence 频道），谁在写回复一眼可见
 - 帖子级通知档位：关注 / 跟踪 / 正常 / 静默，详情页顶栏铃铛一键切换
 - 长按帖子列表项：复制链接 / 分享 / 标为已读
-- LDC 红包：识别官方 Credit 分享链接，原生查看详情、手动领取、查看到账金额与领取记录；领取结果不明时跨页面、重启保留“仅查询”，不自动重复领取
-- 红包中心：原生已发 / 已领红包列表与红包流水，分页、刷新及失败重试；发红包通过明确提示跳转官网，不收集支付密码或导出 Cookie
+- LDC 红包：官方分享链接打开原生详情。只有主动点「领取红包」才提交一次拆红包请求；结果不明时可「查询领取结果」，离页或重启后也不会自动补发
+- [红包中心](docs/credit-red-envelopes.md)：原生查看已发、已领红包和流水；「前往官网发红包」在应用内打开 Credit 交易页。积分乐园的第三方红包由对应网站处理
 
 **账号**
-- ArkWeb 网页登录，会话持久化，未登录写操作自动引导登录
+- 按需打开可见的论坛登录页；登录或恢复会话后由原生接口核验账号。发帖、回复、投票等操作需要有效登录，登录完成不会代你提交
 - 个人主页、用户动态（我的话题 / 回复 / 点赞）、徽章墙
 - 静音 / 忽略用户（忽略可选时长，到期自动恢复；入口按服务端权限位显示）
-- 等级进度（读取 connect.linux.do 的升级要求）
+- 等级进度：原生读取 `connect.linux.do` 的升级要求，需要时可手动「登录 / 验证 Connect」
 - 消息中心：提醒 / 私信 / 聊天 / 佬友四个栏目；提醒覆盖 30+ 种通知类型（含 Boost、Follow），可按类型筛选（回复 / 提及 / 私信 / 点赞）
 - 私信读取 Discourse 私信话题收件箱，聊天独立读取 Discourse Chat 私聊 / 群聊列表，两者不互相回退或混充；私信支持原生新建与话题阅读，聊天进入原生聊天页
 - 佬友显示当前账号关注的人，可打开原生用户主页；关注动态单独进入原生动态页。刷新和从详情返回保留当前栏目及提醒筛选
 - 提醒未读数在头像挖孔胶囊上显数、底栏「消息」红点提示（不是私信、聊天的合计未读数，也不是铃铛角标）
-- LINUX DO Credit：余额、最近七日统计与红包中心；独立登录须经账户接口确认，余额过期和统计失败分别提示、分别恢复，不冒充退出或空记录
+- 「我的 → LINUX DO Credit」：论坛账号验证后，还需独立核对同名 Credit 账号。余额待更新时可点「刷新余额」，最近七日统计加载失败时可点「重试统计」
 
 **阅读体验**
 - ArkTS 版 Discourse 阅读进度跟踪，蓝点淡出、"上次访问"红线
@@ -94,7 +94,7 @@
 - 图片预览（双击缩放、下拉关闭）、音视频播放、附件下载
 - 站内 Emoji、FontAwesome 徽章图标、标签图标完整还原
 - 实时新帖 / 新回复提示：列表顶部提示条，点按增量插入并高亮新行
-- 网页工具栏：常驻刷新与更多入口，可复制链接、用浏览器打开或直接返回 App
+- 网页工具栏显示实际域名，可刷新、复制链接或关闭网页；只有主动选择「用系统浏览器打开」才会跳出应用
 
 **系统推送**（需自建中继，见 [`server/`](server/)）
 - App 关闭时也能收到回复 / @ / 私信的系统通知，点击直达对应楼层
@@ -109,42 +109,52 @@
 
 ## 技术实现
 
+### 主客户端的原生网络与登录
+
+主客户端可直接以访客身份读取公开内容，不启动常驻 WebView。`ArkWebNetworkBridge` 只是沿用旧名的原生网络入口：访客请求走 `NativeForumClient`，账号请求走经验证的 `NativeRcpClient`。缓存的头像和用户名不能授权读取私信或提交操作。
+
+论坛登录使用可见的 `LoginPage`。启动恢复和登录完成后都要重新核验论坛身份；Credit、Connect 各自验证会话。写请求遇到访问验证或提交结果不明时，不会改用网页重发。
+
+> 核心文件：`services/network/ArkWebNetworkBridge.ets`、`services/session/NativeForumSession.ets`、`views/pages/RootTabPage.ets`
+
 ### 公开阅读（开发中）
 
-长按桌面图标选择「公开阅读」，可直接启动 `PublicReaderAbility`，无需启动主客户端或加载 ArkWeb。在主客户端内，也可从「设置 → 网络与连接 → 公开阅读」或首页连接错误提示进入同一阅读界面；这两种入口不会卸载主客户端已启动的网络桥。
+长按桌面图标选择「公开阅读」，可直接启动独立的 `PublicReaderAbility`，无需启动主客户端或加载 ArkWeb。主客户端内也可从「设置 → 网络与连接 → 公开阅读」进入同一只读界面。
 
-- NetworkKit 只请求 LINUX DO 的公开话题、搜索、楼层及指定的图片目录。访客请求不使用登录会话，不同步阅读进度，不发帖、不领取红包。站点拒绝访问、要求验证或连接超时会显示错误，不会自动切换通道。
+- 仅通过原生网络请求 LINUX DO 的公开话题、搜索、楼层及指定的图片目录。不使用登录会话，不同步阅读进度，不发帖、不领取红包。站点拒绝访问、要求验证或连接超时会显示错误，不会自动切换到网页。
 - 列表和正文分别沿用已有字号与行距。普通段落支持粗体、斜体、代码和部分站内话题跳转；复杂内容以文字展示，不下载附件。
 - 头像及正文图片进入屏幕后才加载。仅支持主站及指定的 `ldstatic.com` 静态资源目录，每楼最多 8 张正文图、单张下载上限 4 MiB。点击可全屏查看缩略图，失败可手动重试。只在当前详情页内存中复用允许缓存的图片（最多 8 MiB、40 张、5 分钟），不写磁盘。
 - 刷新始终向站点确认。若服务端允许，页面可在内存中保留最多 5 分钟的首屏数据用于条件请求；收到有效 `304` 时保留已翻页的内容。搜索词和结果不写入持久缓存。
-- 关闭 DoH 时使用系统 DNS，自动模式沿用选中的 DoH 服务。由于 NetworkKit 的 `dnsOverHttps` 没有与 ArkWeb 严格模式等价的开关，严格模式下不发起访客请求。
 
 > 核心文件：`entryability/PublicReaderAbility.ets`、`services/topic/PublicTopicReader.ets`、`views/pages/PublicReaderPage.ets`
 
-### 主客户端的 ArkWeb 网络桥
-主客户端保留承载登录会话的 WebView，依赖该会话的请求由浏览器侧发出，JSON 回传给 ArkTS 并由 ArkUI 渲染。独立公开阅读不经过此桥。
+### 应用内网页与访问验证
 
-> 核心文件：`services/network/ArkWebNetworkBridge.ets`
+普通网页默认在发起页所在的导航栈（主栈 `RootTabPage` 或搜索栈 `SearchFlow`）打开应用内 `WebViewPage`。关闭网页回到原处，不切换论坛。初始地址为 `linux.do`、其子域或指定的第三方红包站点时使用共享网页会话，其他外站使用临时会话。
 
-### Cloudflare 挑战的静默恢复
-遇到挑战时先在后台重载宿主页，让挑战脚本自己跑通，每 2 秒用 `/latest.json` 探测是否放行；~12 秒还不通才弹出可见页面让用户手动点一下。首页也留了"手动验证"逃生口。
+主客户端的访客首页遇到访问验证时，可主动选「网页查看」。已登录的论坛请求遇到 Cloudflare 验证时，按提示点「手动验证」打开可见页面。应用不会在隐藏网页中自动处理挑战，网页完成验证也不保证原生请求可用。
 
-**明确不做的事**：不拦截 Cloudflare 内部端点，不隐藏、不自动绕过人机验证——该让用户看见的验证必须让用户看见。
-
-> 核心文件：`services/challenge/ChallengeRecoveryCoordinator.ets`、`views/pages/CfChallengePage.ets`
+> 核心文件：`services/content/LinkRouter.ets`、`views/components/SearchFlow.ets`、`views/pages/WebViewPage.ets`、`views/pages/CfChallengePage.ets`
 
 ### DoH
-应对 DNS 污染。通过 `webview.setHttpDns` 把 DoH 下发给 ArkWeb 引擎，内置优选服务器，也可自己加。设置页能测速对比。
-内置项只可切换与测速（它们是可复用的公共解析服务，删掉只会让列表变空），自定义项可增删；删掉当前生效项会自动回退到内置默认并重新下发。
 
-> 核心文件：`services/network/DohManager.ets`
+「设置 → 网络与连接 → DoH 配置」可选服务和解析模式。主客户端和公开阅读都支持严格模式：
+
+- 关闭（新安装默认）：使用系统 DNS。
+- 自动（AUTO）：优先使用所选 DoH，未解析到地址时可能使用系统 DNS。
+- 仅 DoH（严格）：原生请求先解析目标域名，再连接返回的地址。解析失败就报错，不静默回退到系统 DNS；配置不可用也不会当作已关闭。
+
+应用启动时只读取原生网络配置，不初始化网页引擎。业务服务不导入 ArkWeb SDK；只有打开应用内网页、登录或验证界面时，页面才通过平台适配器按需启动 ArkWeb 并应用解析设置。
+
+若选用「论坛优选」或「论坛备用」并开启「仅 DoH」，外站网页主框架的域名解析失败时可点「本次临时借用自动解析重试」。只有点选后才会临时把 ArkWeb 的全局解析模式切到 AUTO，离页时尝试恢复。此操作不改保存的设置或原生请求策略。测速成功不代表站点可访问。
+
+> 核心文件：`services/network/DohProfiles.ets`、`services/network/StrictDohRequest.ets`、`services/network/NativeRcpTransport.ets`、`services/network/DohManager.ets`、`platform/web/VisibleWebDns.ets`
 
 ### 头像与静态图
-原生 `Image` 走系统网络栈会在 TLS 握手阶段被按 SNI 阻断，所以头像也统一经宿主 WebView 取字节再解码成 PixelMap，带并发限流和内存缓存。
-缓存按**插入序淘汰（FIFO，不是 LRU）**：命中缓存时不重新插入。列表是单向滚动的，头像不会回头再看，把「最近用过」提到队首只会让真正要淘汰的旧图留在内存里。
-另有字节预算做意外兜底（站点把头像配成大图时先按字节收口），淘汰只移除引用不主动 release——仍绑定在某个 `Image` 上的 PixelMap 被销毁会崩。
 
-> 核心文件：`services/network/AvatarImageCache.ets`
+访客头像和正文图通过 `PublicImageLoader` 加载，不复用登录账号的图片缓存。登录后的头像可由原生 `Image` 显示，或通过原生媒体请求取图并解码为 PixelMap，不依赖 WebView。头像 PixelMap 缓存限制并发、条数和字节数，按插入顺序淘汰，淘汰时只移除引用。
+
+> 核心文件：`views/components/UserAvatar.ets`、`services/topic/PublicImageLoader.ets`、`services/network/AvatarImageCache.ets`、`services/network/BridgeImageLoader.ets`
 
 ### 编辑器预览
 点击「预览」后，鸿蒙 TaskPool 在工作线程上按需加载随应用分发的 markdown-it，将正文编译成供 ArkUI 富文本组件解析的 HTML。此过程不创建 WebView，也不执行帖子里的脚本。切回编辑、修改正文、关闭编辑器或更换账号后，旧预览不会覆盖当前内容。编译失败时保留正文，可直接重试。附件地址解析、上传和发表仍使用原会话。
@@ -180,10 +190,13 @@ LINUX DO ──Web Push（加密）──▶ 自建中继 ──解密──▶ 
 entry/src/main/ets/
 ├── common/          常量、主题管理、断点适配
 ├── models/          数据模型
-├── navigation/      路由定义（单 @Entry + Navigation 路由栈）
-├── services/        28 个服务子域
-│   ├── network/     ArkWeb 网桥、DoH、头像缓存
-│   ├── challenge/   Cloudflare 挑战检测与恢复
+├── entryability/    主客户端与独立公开阅读入口
+├── pages/           入口页面
+├── navigation/      主栈与搜索栈的路由定义
+├── services/        业务与平台服务
+│   ├── network/     原生请求、DoH、媒体传输与图片缓存
+│   ├── challenge/   访问验证状态与手动验证入口
+│   ├── credit/      Credit 账户、红包记录与领取防重
 │   ├── content/     cooked HTML 解析、公式、下载、链接路由
 │   ├── topic/       话题分页、回应、投票
 │   ├── session/     登录态与写操作拦截
@@ -191,15 +204,15 @@ entry/src/main/ets/
 │   ├── quickaction/ 长按图标的快捷入口（发帖 / 搜索 / 消息）
 │   └── ...          auth / bookmark / connect / draft / logging / notification / reading / site / user / web
 └── views/
-    ├── pages/       33 个页面
-    └── components/  49 个组件
+    ├── pages/       业务页面与应用内网页
+    └── components/  通用组件与搜索导航
 
 server/              推送中继（Python，部署在自己的服务器上）
 ├── relay.py         Web Push 解密 → 华为 Push Kit 转发
 └── README.md        部署文档
 ```
 
-约 7.1 万行 ArkTS，唯一的第三方运行时依赖是 `@rv/image-preview`。
+`entry` 模块声明的第三方运行时依赖是 `@rv/image-preview`。
 
 ## 构建
 
@@ -238,10 +251,10 @@ hvigorw assembleApp -m project -p product=default -p buildMode=release \
 ## 常见问题
 
 **打开一直转圈 / 提示网络异常？**
-多半是 DNS 被污染。进「设置 → DoH 设置」开启 DoH 并切换服务器，页面里可以测速。
+先检查网络并点「重试」。若提示解析失败，进入「设置 → 网络与连接 → DoH 配置」核对模式和服务，可手动测速。「仅 DoH」解析失败不会自动改用系统 DNS。
 
 **卡在人机验证？**
-正常情况下 App 会在后台静默过盾。若首页空白超过几秒，会浮现「手动验证」按钮，点进去完成验证即可。也可在「设置 → 刷新 Cloudflare 通行证」主动刷新。
+访客首页可按提示选「网页查看」。已登录时可点「手动验证」，或进入「设置 → 网络与连接 → 刷新 Cloudflare 通行证」。请在可见页面自行完成验证；如果提交结果不明，先核对记录，不要重复提交。
 
 **能发新帖吗？**
 能：发新主题、回复、上传图片/附件/音视频都在原生编辑器里完成。「消息 → 私信」按私信话题阅读与回复；「消息 → 聊天」是独立的 Discourse Chat 原生聊天页，不将私信话题当成聊天频道。

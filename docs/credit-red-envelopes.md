@@ -1,30 +1,37 @@
 # Credit 与红包中心
 
-## 当前范围（2026-12-23）
+## 当前范围（2026-12-29 修订方案 / 分支实现）
 
 协议依据是 [linux-do/credit](https://github.com/linux-do/credit) 的提交
-`7cae0143000a12cea0a62a67abcf861e46732133`。本批实现：
+`7cae0143000a12cea0a62a67abcf861e46732133`。以下说明分支行为，不代表已发布或已通过线上验收。
 
-- Credit 账户余额、最近七日统计、独立登录与访问验证。
-- 官方红包分享链接识别、原生详情、显式手动领取、到账金额和领取记录。
-- Credit 页进入“红包中心”，原生“已发红包 / 已领红包 / 红包流水”分页、刷新和重试。
-- “前往官网发红包”在应用内打开 `https://credit.linux.do/trade`，可通过“活动 → 积分红包 → 发红包”操作。
-  交易页使用 Credit 网页会话。支付密码和发放操作由 Credit 网页处理。
+- 「我的 → LINUX DO Credit」原生显示余额和最近七日统计。「红包中心」提供「已发红包」「已领红包」「红包流水」，支持分页、刷新和重试。
+- 官方分享链接打开原生详情，可查看到账金额和领取记录。只有本人主动「拆红包」（本分支按钮为「领取红包」）才提交领取请求；打开链接、登录或刷新都不会领取。
+- 发放走官网：「已发红包」中的「前往官网发红包」在应用内打开 `https://credit.linux.do/trade`。交易页使用网页会话，支付密码和发放由官网处理，原生页面不创建红包。
 
-分享地址为 `https://credit.linux.do/redenvelope/<id>`。ID 是 uint64 字符串，金额为十进制字符串，
-客户端不把它们转成 JS number。普通正文中的链接保留上下文；独立链接和 onebox 提升为红包卡片。
+官方分享地址为 `https://credit.linux.do/redenvelope/<id>`。红包 ID 是非零 uint64 的十进制字符串，红包金额为十进制字符串，
+不转成 JS number。普通正文中的链接保留上下文；独立链接和 onebox 提升为红包卡片。
+
+积分乐园中符合指定格式的 `hb.unsnow.org` 分享和 `hb.lafi.sh` 红包图片链接可显示为第三方卡片。
+解析帖子不执行 iframe，不预加载领取页。点卡片后由对应网站处理登录、授权和手动领取，不调用 Credit 领取接口。
+
+第三方分享、官网交易和详情页的「在应用内查看网页」默认都在发起页所在导航栈（主栈 `RootTabPage` 或搜索栈 `SearchFlow`）压入 `WebViewPage`。只有主动选择「用系统浏览器打开」才会离开应用。
+
+论坛专用服务开启「仅 DoH」时，只有外站网页主框架的域名解析失败才提供「本次临时借用自动解析重试」，不适用于 `credit.linux.do`。点选后 ArkWeb 临时使用 AUTO（可能使用系统 DNS），离页时尝试恢复，不改变原生请求或持久设置。
 
 ## 固定接口与数据语义
 
 | 操作 | 接口 | 请求／响应 |
 | --- | --- | --- |
+| 核验账号与读取余额 | `GET /api/v1/oauth/user-info` | 核对用户名，读取余额等账户信息 |
+| 最近七日统计 | `GET /api/v1/dashboard/stats/daily?days=7` | 按日读取收支 |
 | 查看详情 | `GET /api/v1/redenvelope/{id}` | `data: {red_envelope, claims, user_claimed?}` |
 | 手动领取 | `POST /api/v1/redenvelope/claim` | `{"id":"…"}` → `data: {amount, red_envelope}` |
 | 已发 / 已领列表 | `POST /api/v1/redenvelope/list` | `{"page":1,"page_size":20,"type":"sent"}`，或 `type:"received"` |
 | 红包流水 | `POST /api/v1/order/transactions` | `{"page":1,"page_size":20,"types":["red_envelope_send","red_envelope_receive","red_envelope_refund"]}` |
 
-列表接口虽然使用 POST，但只读取记录，不创建或领取红包。页码从 1 开始，每页固定 20 条。
-桥只提供这些固定请求，不接受任意 URL 或任意 POST body。响应外层是 `{error_msg, data}`，
+列表和流水接口虽然使用 POST，但只读取记录，不创建或领取红包。页码从 1 开始，每页固定 20 条。
+原生客户端限定 Credit 来源、路径和请求参数，不自动跟随重定向。红包响应外层是 `{error_msg, data}`，
 非空 `error_msg`、错误结构或不符合契约的数据不能当成功或空列表。
 
 - 已领列表的 `total_amount` 是红包总额，不是本人到账额；`created_at` 是红包创建时间，不是领取时间。
@@ -32,47 +39,42 @@
 - 发放支出包含手续费，过期退款不含手续费。未发生交易的 Go 零值时间不能展示成已成交。
 - tab、账号、刷新代次和销毁状态隔离迟到响应；分页按业务 ID 去重，失败保留可重试状态。
 
-主要实现：`CreditHistoryParser/Service/Controller.ets`、`CreditHistoryPage.ets`、
-`RedEnvelopeParser/Service/Controller.ets`，以及 `ArkWebFetchScriptFactory` / `ArkWebNetworkBridge` 的专用方法。
+接口实现见 `entry/src/main/ets/services/network/NativeCreditClient.ets`，分享链接识别与分流见
+`entry/src/main/ets/services/credit/RedEnvelopeLink.ets` 和 `entry/src/main/ets/services/content/LinkRouter.ets`。
 
 ## 会话、领取与生命周期
 
-Credit 使用自己的 `linux_do_credit_session_id` Cookie。`LdcCreditWebHost` 加载 Credit 同源页面，
-独立桥只在 `window.location.origin === 'https://credit.linux.do'` 时发送红包请求，携带同源 Cookie、
-`X-Requested-With: XMLHttpRequest` 和 JSON body；不使用论坛 `/session/csrf.json` 或论坛登录头。
-请求禁止自动跟随重定向，Credit 的访问验证由本页处理，不触发论坛的验证页。
+### 先确认论坛账号，再验证 Credit
 
-Cookie 存在只是连接提示，登录必须经 `user-info` 成功确认。余额失效保留已验证身份、标为待刷新；
-七日统计有自己的错误、旧数据提示和重试入口，不把网络或访问验证失败当作零记录或退出。
-明确的非挑战 401 才撤销身份，迟到的旧身份响应不能覆盖新账号。
+没有有效的论坛账号授权时，不恢复或请求 Credit 数据。请先点「登录论坛账号」，返回红包详情或红包中心后点「刷新」。
+`NativeCreditAccess` 通过 `NativeCreditSession` 按论坛账号 ID 隔离独立会话；恢复或登录时，原生 `user-info` 返回的用户名须与当前论坛账号一致（忽略大小写）。缓存余额和网页登录状态都不能替代验证。Credit 请求不使用论坛登录头或论坛 CSRF 预检。
 
-领取前按“已验证 Credit 用户名 + 红包 ID”持久化意图并等待 flush；存储失败不提交。
-进入详情、刷新、登录完成和恢复可见都只读，不自动领取。点击领取后在途按钮锁定，成功金额以服务端为准。
-断网、超时、5xx 或无法解析成功响应时可能已领取，只读复查 `user_claimed`；仍未确认时，
-跨页面、进程重启保留“查询领取结果”，不自动补发 POST，也不提供清空未知结果后重领的入口。
-明确未提交或服务端明确拒绝才可解除待确认锁。`expires_at` 与服务端状态共同决定是否可领取。
+需要登录或验证时，按页面提示点「去登录」「登录 Credit」「完成访问验证」或红包中心的「登录 / 完成验证」。在可见的 `CreditLoginView` 中完成操作，再点「我已完成登录，验证账号」。网页加载完成不会自动确认身份，也没有后台登录轮询。
 
-到账已确认与领取记录加载分开：记录失败不抹掉到账金额，显示“记录尚未更新”并提供仅查询重试。
-离页后晚到的成功仍保存全局领取结果并使余额过期，但不写已失效页面。
+红包详情核验遇到非挑战 401 时需重新「登录 Credit」，账号不符时也不能继续。访问验证由 Credit 页面处理，不拉起论坛验证页；临时连接失败可点「重新加载」，不会自动打开网页。
 
-`CreditReadLifecycle.ets` 同时检查页面挂载、NavDestination 可见、宿主可用及 App 前台状态；
-搜索和图片浮层覆盖时暂停读取与登录轮询。恢复只做有界的账号验证和读取，不重发领取；
-只有显式重新登录才重置登录探测预算。
+余额过期与账号失效分开处理，可「刷新余额」；统计失败时标明已有的旧记录，可「重试统计」。红包中心未验证身份时禁用记录标签；可恢复的翻页失败保留已有行，点「重试」只读失败页。需要验证、连接失败或「红包功能未启用」都不等于「暂无记录」。
 
-红包的每秒状态时钟仅更新本地过期状态，不覆盖账号验证失败后的登录 / 验证 / 重试入口。
-历史页未验证当前账号时禁用记录标签并保留恢复提示；验证成功后恢复切换。列表自身的网络失败
-不撤销已验证身份，仍可切换标签读取其他记录，不把身份验证失败显示成“暂无记录”。
+「仅 DoH」下，如果原生核验账号或读取红包时无法解析域名，可从当前页进入「DoH 设置」，返回后继续查看同一红包。手动登录后核验遇到相同问题，也可从验证页进入设置。解析失败不等于账号失效，不会自动改用系统 DNS，也不会代替用户提交领取。
+
+`CreditReadLifecycle` 仅允许前台且可见的页面读取。搜索覆盖时暂停主栈读取，搜索栈中的红包只在搜索可见时读取；图片浮层覆盖或退到后台也会暂停。恢复时只核验身份和读取数据，不重开登录网页或重发领取。红包的本地时钟只更新有效期状态。
+
+### 手动领取与只读对账
+
+1. 当前账号已验证、红包可领且未过 `expires_at` 时，主动点「领取红包」才会发起一次领取。按钮在请求期间锁定；`RedEnvelopeAttemptStore` 先按「已验证 Credit 用户名 + 红包 ID」写入待确认记录并等待落盘，读写失败不提交。
+2. 只有明确未发送，或响应的 HTTP 状态、业务提示和 `data: null` 一起符合 Credit 的明确拒绝条件时，才解除待确认锁。下一次领取仍须手动点击。例如 `500` 只有匹配交易前的「太火爆啦，稍后再试试吧~」才算明确拒绝。未知 4xx、访问验证、普通 5xx、提示已领过、派发后断网或回执无法解析，都不能证明未到账。离页或重启后也只查询结果，不补发领取 POST。
+3. 原生详情 GET 通过同一账号的 `user_claimed` 核对到账；暂时没有个人记录不代表领取失败。金额以服务端确认为准。重启后，同一账号重新打开已确认的红包，即使领取记录暂时加载失败，也会保留已保存的确认金额。「重试记录（仅查询）」不会再次领取。迟到的结果不能更新已失效页面或其他账号的界面。
+4. 同一页手动刷新时，先隐藏旧详情并重新核对身份。只有账号、会话版本和红包 ID 都一致，才能沿用上次的领取进度。服务端先查红包再查记录，二者可能暂时不同步。客户端分别核对余量、结束状态和本人回执，避免旧详情把剩余数量改大、重新开放已结束的红包，或清空刚刚看到的记录。记录未同步或加载失败时，记录卡片提供一次只读查询入口。
+5. 再次打开红包时，如果上一个页面的领取结果在详情查询期间返回，客户端会在查询结束时重新核对该账号和红包的本地状态。已确认的金额不会因本地写入失败退回待确认。明确拒绝后如仍可领取，必须点击当前页面重新显示的「领取红包」，上一次的点击和加载中的按钮都不能再次提交。
+
+页面入口在 `entry/src/main/ets/views/pages/` 下的 `LdcCreditPage.ets`、`CreditHistoryPage.ets` 和 `RedEnvelopePage.ets`。领取与对账逻辑在 `entry/src/main/ets/services/credit/` 下的 `RedEnvelopeController.ets`、`RedEnvelopeService.ets` 和 `RedEnvelopeAttemptStore.ets`。
 
 ## 验证与尚未验收的边界
 
-Node 入口为 `tools/tests/credit-*.test.mjs`、`linux-credit-retry-runtime.test.mjs`、
-`linux-only-ui.test.mjs` 等，执行真实 parser、controller、session、preferences 锁与页面方法；
-网络和系统边界使用假响应，生成的固定 Credit 脚本使用假 fetch 执行。
-设备侧测试入口仍保留 `entry/src/test/RedEnvelope.test.ets` 与 `ArkWebNetworkBridge.test.ets`。
+离线测试在 `tools/tests/`，以模拟网络和系统接口检查原生请求、页面交互及持久化防重。可从 `native-credit-access.test.mjs`、`native-credit-detail-history.test.mjs`、`credit-visible-login.test.mjs`、`credit-claim-button-runtime.test.mjs` 和 `native-credit-claim-safety.test.mjs` 查看对应断言。
+`entry/src/test/RedEnvelope.test.ets` 覆盖链接、解析和服务；`entry/src/test/ArkWebNetworkBridge.test.ets` 沿用旧文件名，其中 Credit 用例直接测试 `NativeCreditClient`。
 
-2026-12-23 当前离线结果与 Release 构建记录见 [发布准备](appgallery-release-readiness.md#构建与验证记录)。
-本批未连接或安装设备，未真实领取、发放红包或发布社区内容。VM 不能证明 ArkUI 真机事件顺序、
-实际 OAuth、Cookie 恢复和持久化 flush 的平台行为；这些仍须在获准的账号 / 环境完成验收。
+这些用例不能证明真机上的页面时序、网页登录与授权回跳、会话恢复、持久化或实际到账。以下版本记录及[发布准备中的历史结果](appgallery-release-readiness.md#构建与验证记录)只对应当时的实现，不作为本分支验收证据。
 
 ### 1.0.24–1.0.25 真机复测（2026-12-28）
 

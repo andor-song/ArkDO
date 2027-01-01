@@ -37,3 +37,10 @@ __pycache__/
 
 # 真机部署基线备份(签名 HAP,大文件不入库,留本地回滚用)
 backups/
+
+/work/
+
+/.local-signing/
+
+# 本地历史验收输出含设备标识和本机路径，仅本地保留。
+/docs/artifacts/
