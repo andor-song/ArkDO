@@ -1,181 +1,294 @@
-import { afterAll, describe, it, expect } from '@ohos/hypium';
-import { ArkWebJsonExecutor, ArkWebNetworkBridge } from '../main/ets/services/network/ArkWebNetworkBridge';
-import { ChallengeState, NetworkErrorCode, NetworkFailureKind, NetworkResult } from '../main/ets/services/network/NetworkTypes';
-import { ChallengeEventBus, ChallengeRequiredEvent } from '../main/ets/services/challenge/ChallengeEventBus';
-import { SiteFixture } from './SiteFixture';
+import { describe, it, expect } from '@ohos/hypium';
+import { rcp } from '@kit.RemoteCommunicationKit';
+import { AppConstants } from '../main/ets/common/constants/AppConstants';
+import { ChallengeEventBus } from '../main/ets/services/challenge/ChallengeEventBus';
+import { ArkWebNetworkBridge } from '../main/ets/services/network/ArkWebNetworkBridge';
+import { NativeCreditClient } from '../main/ets/services/network/NativeCreditClient';
+import { NativeForumClient } from '../main/ets/services/network/NativeForumClient';
+import { NativeRcpClient } from '../main/ets/services/network/NativeRcpClient';
+import { ChallengeState, JsonRequestOptions, NetworkErrorCode, NetworkFailureKind,
+  NetworkResult } from '../main/ets/services/network/NetworkTypes';
+import { PublicDnsPolicy } from '../main/ets/services/network/PublicDnsPolicy';
+import { SessionEventBus } from '../main/ets/services/session/SessionEventBus';
+import { CurrentSite } from '../main/ets/services/site/CurrentSite';
+import { FixtureRequest, NativeRcpFixture } from '../mock/NativeRcpFixture';
 
-class FakeJsonExecutor implements ArkWebJsonExecutor {
-  private result: string;
-  lastScript: string = '';
+const CHALLENGE_HTML = '<html><title>Just a moment...</title><body>cf-chl</body></html>';
 
-  constructor(result: string) {
-    this.result = result;
+// Hypium 1.0.25 skips afterEach when a spec throws. Own the fixture for the whole spec.
+function isolated(body: () => Promise<void>): () => Promise<void> {
+  return async (): Promise<void> => {
+    NativeRcpFixture.reset();
+    try {
+      await body();
+    } finally {
+      NativeRcpFixture.reset();
+    }
+  };
+}
+
+function requestOwner(): () => boolean {
+  // Construct only, never open a session unless the kit resolved to our Local Test fixture.
+  if (!(new rcp.Request('https://fixture.invalid/', 'GET', {}) instanceof FixtureRequest)) {
+    throw new Error('Local Test RCP mock is not bound');
   }
+  const epoch = CurrentSite.epoch;
+  const version = SessionEventBus.getCurrentVersion();
+  return (): boolean => CurrentSite.isCurrentEpoch(epoch) && SessionEventBus.getCurrentVersion() === version;
+}
 
-  run(script: string): Promise<string> {
-    this.lastScript = script;
-    return Promise.resolve(this.result);
+function onlyRequest(method: string, url: string): FixtureRequest {
+  expect(NativeRcpFixture.requests.length).assertEqual(1);
+  const request = NativeRcpFixture.requests[0];
+  expect(request.method).assertEqual(method);
+  expect(request.url).assertEqual(url);
+  return request;
+}
+
+async function readLatest(onChallenge?: (status: number, state: ChallengeState) => void,
+  options?: JsonRequestOptions): Promise<NetworkResult<string>> {
+  const client = new NativeRcpClient({ mode: 'cookie', authToken: 'synthetic-forum' },
+    (): string => '', requestOwner(), onChallenge);
+  try {
+    const result = await client.getJson('/latest.json', options);
+    const request = onlyRequest('GET', 'https://linux.do/latest.json');
+    expect(request.headers['Cookie']).assertEqual('_t=synthetic-forum');
+    return result;
+  } finally {
+    client.dispose();
   }
+}
+
+function expectChallenge(result: NetworkResult<string>): void {
+  expect(result.success).assertFalse();
+  expect(result.statusCode).assertEqual(403);
+  expect(result.challengeState).assertEqual(ChallengeState.REQUIRED);
+  expect(result.error?.code).assertEqual(NetworkErrorCode.CHALLENGE_REQUIRED);
+  expect(result.error?.requiresChallenge).assertTrue();
+  expect(result.error?.failureKind).assertUndefined();
+}
+
+function creditClient(sessionId: string = 'synthetic-credit'): NativeCreditClient {
+  return new NativeCreditClient({ sessionId: sessionId }, (): string => '', requestOwner());
+}
+
+function expectCreditHeaders(request: FixtureRequest, referer: string): void {
+  const headers = request.headers;
+  expect(headers['Cookie']).assertEqual('linux_do_credit_session_id=synthetic-credit');
+  expect(headers['X-Requested-With']).assertEqual('XMLHttpRequest');
+  expect(headers['Accept']).assertEqual('application/json');
+  expect(headers['Content-Type']).assertEqual('application/json');
+  expect(headers['Referer']).assertEqual(referer);
+  const names = Object.keys(headers).map((name: string): string => name.toLowerCase());
+  expect(names.includes('x-csrf-token')).assertFalse();
+  expect(names.includes('discourse-logged-in')).assertFalse();
+  expect(names.includes('user-api-key')).assertFalse();
+}
+
+function expectNotSent(result: NetworkResult<string>): void {
+  expect(result.success).assertFalse();
+  expect(result.statusCode).assertEqual(0);
+  expect(result.challengeState).assertEqual(ChallengeState.NONE);
+  expect(result.error?.failureKind).assertEqual(NetworkFailureKind.LOCAL_ABORT);
+  expect(NativeRcpFixture.requests.length).assertEqual(0);
 }
 
 export default function arkWebNetworkBridgeTest() {
   describe('arkWebNetworkBridgeTest', () => {
-    // 这个套件原先**没钉站点**,于是除第一条(本来就该在「无站点」下跑)之外全部被桥的
-    // `HAS_ACTIVE_SITE` 早退拦掉:注入的 executor 根本没被调用,断言拿到空串/0。
-    // 3 条用例因此红了三个月,还被误记成「只能在真机跑」—— 它注入的是 FakeJsonExecutor,
-    // 不碰任何设备能力,缺的只是站点这个进程级全局态。
-    //
-    // 钉站点按用例做而不是放进 beforeAll:第一条要的正是「没有站点」这一态。
-    // pinLinuxDo 幂等,重复调用不会把已钉的值当成原值存下来。
-    afterAll(() => SiteFixture.restore());
+    it('recordsHeadersAtDispatchRatherThanConstructionOrAssertion', 0, isolated(async () => {
+      requestOwner();
+      const headers: Record<string, string> = { 'X-Fixture': 'builder' };
+      const first = new rcp.Request('https://fixture.invalid/first', 'GET', headers);
+      const second = new rcp.Request('https://fixture.invalid/second', 'GET', headers);
+      const session = rcp.createSession();
+      try {
+        NativeRcpFixture.enqueue(200, 'application/json', '{}');
+        NativeRcpFixture.enqueue(200, 'application/json', '{}');
+        headers['X-Fixture'] = 'one';
+        await session.fetch(first);
+        headers['X-Fixture'] = 'two';
+        await session.fetch(second);
+        headers['X-Fixture'] = 'later';
+        const sent = NativeRcpFixture.requests;
+        expect(sent.length).assertEqual(2);
+        expect(sent[0].url).assertEqual('https://fixture.invalid/first');
+        expect(sent[1].url).assertEqual('https://fixture.invalid/second');
+        expect(sent[0].headers['X-Fixture']).assertEqual('one');
+        expect(sent[1].headers['X-Fixture']).assertEqual('two');
+      } finally {
+        session.close();
+      }
+    }));
 
-    // 无站点时**不发请求**,并给出可区分的一档:用户该去「添加论坛」,不是检查网络。
-    it('returnsNoActiveSiteFailureBeforeSendingAnything', 0, async () => {
-      const bridge: ArkWebNetworkBridge = new ArkWebNetworkBridge();
-      const result: NetworkResult<string> = await bridge.getJson('/latest.json');
+    it('returnsNoActiveSiteFailureBeforeSendingAnything', 0, isolated(async () => {
+      const baseUrl = AppConstants.BASE_URL;
+      const host = AppConstants.HOST;
+      const bridge = new ArkWebNetworkBridge();
+      let dnsReads = 0;
+      try {
+        AppConstants.setActiveSite('', '');
+        bridge.setPublicClient(new NativeForumClient((): PublicDnsPolicy => {
+          dnsReads++;
+          return undefined;
+        }));
+        const result = await bridge.getJson('/latest.json');
+        expect(result.success).assertFalse();
+        expect(result.statusCode).assertEqual(0);
+        expect(result.challengeState).assertEqual(ChallengeState.NONE);
+        expect(result.error?.code).assertEqual(NetworkErrorCode.NETWORK_FAILURE);
+        expect(result.error?.requiresChallenge).assertFalse();
+        expect(result.error?.failureKind).assertEqual(NetworkFailureKind.NO_ACTIVE_SITE);
+        // A userReason would take precedence over the NO_ACTIVE_SITE classification.
+        expect(result.error?.userReason).assertUndefined();
+        expect(dnsReads).assertEqual(0);
+        expect(NativeRcpFixture.requests.length).assertEqual(0);
+      } finally {
+        AppConstants.setActiveSite(baseUrl, host);
+        bridge.setPublicClient(undefined); // Disposes the guest client.
+      }
+    }));
 
-      expect(result.success).assertFalse();
-      expect(result.statusCode).assertEqual(0);
-      expect(result.challengeState).assertEqual(ChallengeState.NONE);
-      expect(result.error?.code).assertEqual(NetworkErrorCode.NETWORK_FAILURE);
-      expect(result.error?.requiresChallenge).assertFalse();
-      // 界面靠 failureKind 区分「没选论坛」与「断网」。这一档**只标 kind 不标 userReason**:
-      // 两个都标会让分类层先命中 USER_REASON,NO_ACTIVE_SITE 永远走不到(文案一样,看不出来)。
-      expect(result.error?.failureKind).assertEqual(NetworkFailureKind.NO_ACTIVE_SITE);
-      expect(result.error?.userReason).assertUndefined();
-    });
+    it('rejectsUnboundAccountReadsEvenWithPinnedConstants', 0, isolated(async () => {
+      const baseUrl = AppConstants.BASE_URL;
+      const host = AppConstants.HOST;
+      try {
+        AppConstants.setActiveSite('https://linux.do', 'linux.do');
+        const bridge = new ArkWebNetworkBridge();
+        expect(bridge.canFetch()).assertFalse();
+        const result = await bridge.getJson('/latest.json');
+        expect(result.success).assertFalse();
+        expect(result.statusCode).assertEqual(0);
+        expect(result.challengeState).assertEqual(ChallengeState.NONE);
+        expect(result.error?.requiresChallenge).assertFalse();
+        // Local Test has no Ability startup. Pinning constants alone does not initialize CurrentSite.
+        if (CurrentSite.isLinuxDo) {
+          expect(result.error?.code).assertEqual(NetworkErrorCode.NETWORK_FAILURE);
+          expect(result.error?.failureKind).assertEqual(NetworkFailureKind.HOST_NOT_READY);
+        } else {
+          expect(result.error?.code).assertEqual(NetworkErrorCode.UNEXPECTED_RESPONSE);
+          expect(result.error?.failureKind).assertEqual(NetworkFailureKind.LOCAL_ABORT);
+        }
+        expect(NativeRcpFixture.requests.length).assertEqual(0);
+      } finally {
+        AppConstants.setActiveSite(baseUrl, host);
+      }
+    }));
 
-    // 选了论坛但 executor 还没挂上:这是「请求环境正在准备」,不是网络错误。
-    it('returnsHostNotReadyFailureWhenExecutorMissing', 0, async () => {
-      SiteFixture.pinLinuxDo();
-      const bridge: ArkWebNetworkBridge = new ArkWebNetworkBridge();
-      const result: NetworkResult<string> = await bridge.getJson('/latest.json');
-
-      expect(result.success).assertFalse();
-      expect(result.statusCode).assertEqual(0);
-      expect(result.error?.code).assertEqual(NetworkErrorCode.NETWORK_FAILURE);
-      expect(result.error?.failureKind).assertEqual(NetworkFailureKind.HOST_NOT_READY);
-    });
-
-    it('returnsJsonBodyFromArkWebExecutor', 0, async () => {
-      SiteFixture.pinLinuxDo();
-      const executor: FakeJsonExecutor = new FakeJsonExecutor('{"statusCode":200,"contentType":"application/json","body":"{\\"topic_list\\":{\\"topics\\":[]}}"}');
-      const bridge: ArkWebNetworkBridge = new ArkWebNetworkBridge();
-      bridge.setExecutor(executor);
-
-      const result: NetworkResult<string> = await bridge.getJson('/latest.json');
-
-      expect(executor.lastScript).assertContain('/latest.json');
+    it('returnsJsonBodyFromNativeLatestRead', 0, isolated(async () => {
+      NativeRcpFixture.enqueue(200, 'application/json', '{"topic_list":{"topics":[]}}');
+      const result = await readLatest();
       expect(result.success).assertTrue();
       expect(result.statusCode).assertEqual(200);
       expect(result.challengeState).assertEqual(ChallengeState.NONE);
       expect(result.data).assertEqual('{"topic_list":{"topics":[]}}');
-    });
+    }));
 
-    it('returnsChallengeRequiredForCloudflareHtml', 0, async () => {
-      SiteFixture.pinLinuxDo();
-      const executor: FakeJsonExecutor = new FakeJsonExecutor('{"statusCode":403,"contentType":"text/html","body":"<html><title>Just a moment...</title><body>cf-chl</body></html>"}');
-      const bridge: ArkWebNetworkBridge = new ArkWebNetworkBridge();
-      bridge.setExecutor(executor);
+    it('returnsChallengeRequiredForCloudflareHtml', 0, isolated(async () => {
+      NativeRcpFixture.enqueue(403, 'text/html', CHALLENGE_HTML);
+      expectChallenge(await readLatest());
+    }));
 
-      const result: NetworkResult<string> = await bridge.getJson('/latest.json');
-
-      expect(result.success).assertFalse();
-      expect(result.statusCode).assertEqual(403);
-      expect(result.challengeState).assertEqual(ChallengeState.REQUIRED);
-      expect(result.error?.code).assertEqual(NetworkErrorCode.CHALLENGE_REQUIRED);
-      expect(result.error?.requiresChallenge).assertTrue();
-    });
-
-    it('publishesChallengeEventForCloudflareHtml', 0, async () => {
-      SiteFixture.pinLinuxDo();
-      const executor: FakeJsonExecutor = new FakeJsonExecutor('{"statusCode":403,"contentType":"text/html","body":"<html><title>Just a moment...</title><body>cf-chl</body></html>"}');
-      const bridge: ArkWebNetworkBridge = new ArkWebNetworkBridge();
-      let receivedSource: string = '';
-      let receivedStatusCode: number = 0;
-      let receivedChallengeState: ChallengeState = ChallengeState.NONE;
-      const unsubscribe: () => void = ChallengeEventBus.subscribe((event: ChallengeRequiredEvent) => {
-        receivedSource = event.source;
-        receivedStatusCode = event.statusCode;
-        receivedChallengeState = event.challengeState;
+    it('reportsCloudflareStatusAndStateToTheAccountOwnerOnce', 0, isolated(async () => {
+      NativeRcpFixture.enqueue(403, 'text/html', CHALLENGE_HTML);
+      const statuses: number[] = [];
+      const states: ChallengeState[] = [];
+      // Root, not this client, assigns the event source 'native-account-read'.
+      const result = await readLatest((status: number, state: ChallengeState): void => {
+        statuses.push(status);
+        states.push(state);
       });
-      bridge.setExecutor(executor);
+      expectChallenge(result);
+      expect(statuses.length).assertEqual(1);
+      expect(statuses[0]).assertEqual(403);
+      expect(states[0]).assertEqual(ChallengeState.REQUIRED);
+    }));
 
-      await bridge.getJson('/latest.json');
-      unsubscribe();
+    it('canSuppressChallengeEventForInternalProbe', 0, isolated(async () => {
+      NativeRcpFixture.enqueue(403, 'text/html', CHALLENGE_HTML);
+      let notifications = 0;
+      const result = await readLatest((): void => { notifications++; }, { notifyChallenge: false });
+      expectChallenge(result);
+      expect(notifications).assertEqual(0);
+    }));
 
-      expect(receivedSource).assertEqual('/latest.json');
-      expect(receivedStatusCode).assertEqual(403);
-      expect(receivedChallengeState).assertEqual(ChallengeState.REQUIRED);
-    });
+    it('usesCreditSessionAndXhrWithoutDiscourseCsrfForManualClaim', 0, isolated(async () => {
+      const client = creditClient();
+      try {
+        NativeRcpFixture.enqueue(400, 'application/json', '{"error_msg":"红包已领完","data":null}');
+        const result = await client.requestRedEnvelope('9007199254740993', true);
+        const request = onlyRequest('POST', 'https://credit.linux.do/api/v1/redenvelope/claim');
+        expect(request.body).assertEqual('{"id":"9007199254740993"}');
+        expect(request.headers['Origin']).assertEqual('https://credit.linux.do');
+        expectCreditHeaders(request, 'https://credit.linux.do/redenvelope/9007199254740993');
+        expect(result.success).assertFalse();
+        expect(result.statusCode).assertEqual(400);
+        expect(result.challengeState).assertEqual(ChallengeState.NONE);
+        expect(result.data).assertEqual('{"error_msg":"红包已领完","data":null}');
+      } finally {
+        client.dispose();
+      }
+    }));
 
-    it('canSuppressChallengeEventForInternalProbe', 0, async () => {
-      SiteFixture.pinLinuxDo();
-      const executor: FakeJsonExecutor = new FakeJsonExecutor('{"statusCode":403,"contentType":"text/html","body":"<html><title>Just a moment...</title><body>cf-chl</body></html>"}');
-      const bridge: ArkWebNetworkBridge = new ArkWebNetworkBridge();
-      let receivedSource: string = '';
-      const unsubscribe: () => void = ChallengeEventBus.subscribe((event: ChallengeRequiredEvent) => {
-        receivedSource = event.source;
-      });
-      bridge.setExecutor(executor);
+    it('rejectsInvalidCreditIdBeforeDispatch', 0, isolated(async () => {
+      const client = creditClient();
+      try {
+        expectNotSent(await client.requestRedEnvelope('12/claim', true));
+      } finally {
+        client.dispose();
+      }
+    }));
 
-      await bridge.getJson('/latest.json', { notifyChallenge: false });
-      unsubscribe();
+    it('checksCreditLoginOnItsOwnOriginWithoutDiscourseCsrf', 0, isolated(async () => {
+      const client = creditClient();
+      try {
+        const body = '{"error_msg":"","data":{"username":"synthetic-user"}}';
+        NativeRcpFixture.enqueue(200, 'application/json', body);
+        const result = await client.getCreditSession();
+        const request = onlyRequest('GET', 'https://credit.linux.do/api/v1/oauth/user-info');
+        expectCreditHeaders(request, 'https://credit.linux.do/home');
+        expect(request.body).assertUndefined();
+        expect(result.success).assertTrue();
+        expect(result.statusCode).assertEqual(200);
+        expect(result.data).assertEqual(body);
+      } finally {
+        client.dispose();
+      }
+    }));
 
-      expect(receivedSource).assertEqual('');
-    });
+    it('marksInvalidCreditCredentialAsDefinitelyNotSent', 0, isolated(async () => {
+      const client = creditClient('invalid;session');
+      try {
+        expectNotSent(await client.requestRedEnvelope('123', true));
+      } finally {
+        client.dispose();
+      }
+    }));
 
-    it('usesCreditSessionAndXhrWithoutDiscourseCsrfForManualClaim', 0, async () => {
-      const executor = new FakeJsonExecutor('{"statusCode":400,"contentType":"application/json","body":"{\\"error_msg\\":\\"红包已领完\\",\\"data\\":null}"}');
-      const bridge = new ArkWebNetworkBridge();
-      bridge.setExecutor(executor);
-      const result = await bridge.requestRedEnvelope('9007199254740993', true);
-      expect(result.statusCode).assertEqual(400);
-      expect(result.data).assertContain('红包已领完');
-      expect(executor.lastScript).assertContain('https://credit.linux.do');
-      expect(executor.lastScript).assertContain('/api/v1/redenvelope/claim');
-      expect(executor.lastScript).assertContain('9007199254740993');
-      expect(executor.lastScript).assertContain('XMLHttpRequest');
-      expect(executor.lastScript.includes('/session/csrf.json')).assertFalse();
-      expect(executor.lastScript.includes('Discourse-Logged-In')).assertFalse();
-    });
+    it('rejectsForumOriginAsCreditReferrerBeforeDispatch', 0, isolated(async () => {
+      const client = creditClient();
+      try {
+        expectNotSent(await client.getJsonWithHeaders('/api/v1/dashboard/stats/daily?days=7', [],
+          'https://linux.do/home'));
+      } finally {
+        client.dispose();
+      }
+    }));
 
-    it('rejectsInvalidCreditIdBeforeExecutingScript', 0, async () => {
-      const executor = new FakeJsonExecutor('');
-      const bridge = new ArkWebNetworkBridge();
-      bridge.setExecutor(executor);
-      expect((await bridge.requestRedEnvelope('12/claim', true)).success).assertFalse();
-      expect(executor.lastScript).assertEqual('');
-    });
-
-    it('checksCreditLoginOnItsOwnOriginWithoutDiscourseCsrf', 0, async () => {
-      const executor = new FakeJsonExecutor('{"statusCode":200,"contentType":"application/json","body":"{\\"error_msg\\":\\"\\",\\"data\\":{\\"username\\":\\"alice\\"}}"}');
-      const bridge = new ArkWebNetworkBridge();
-      bridge.setExecutor(executor);
-      expect((await bridge.getCreditSession()).success).assertTrue();
-      expect(executor.lastScript).assertContain('/api/v1/oauth/user-info');
-      expect(executor.lastScript).assertContain('https://credit.linux.do');
-      expect(executor.lastScript.includes('/session/csrf.json')).assertFalse();
-    });
-
-    it('marksWrongCreditOriginAsDefinitelyNotSent', 0, async () => {
-      const executor = new FakeJsonExecutor('{"statusCode":0,"errorMessage":"Credit origin is not ready","failureKind":"local_abort"}');
-      const bridge = new ArkWebNetworkBridge();
-      bridge.setExecutor(executor);
-      const result = await bridge.requestRedEnvelope('123', true);
-      expect(result.error?.failureKind).assertEqual(NetworkFailureKind.LOCAL_ABORT);
-    });
-
-    it('keepsCreditChallengeInsideCreditPage', 0, async () => {
-      const executor = new FakeJsonExecutor('{"statusCode":403,"contentType":"text/html","body":"<html><title>Just a moment...</title>cf-chl</html>"}');
-      const bridge = new ArkWebNetworkBridge();
-      bridge.setExecutor(executor);
-      let notified: boolean = false;
-      const unsubscribe = ChallengeEventBus.subscribe(() => { notified = true; });
-      const result = await bridge.requestRedEnvelope('123', false);
-      unsubscribe();
-      expect(result.challengeState).assertEqual(ChallengeState.REQUIRED);
-      expect(notified).assertFalse();
-    });
+    it('keepsCreditChallengeInsideCreditPage', 0, isolated(async () => {
+      const client = creditClient();
+      let notifications = 0;
+      const unsubscribe = ChallengeEventBus.subscribe((): void => { notifications++; });
+      try {
+        NativeRcpFixture.enqueue(403, 'text/html', CHALLENGE_HTML);
+        const result = await client.requestRedEnvelope('123', false);
+        const request = onlyRequest('GET', 'https://credit.linux.do/api/v1/redenvelope/123');
+        expectCreditHeaders(request, 'https://credit.linux.do/redenvelope/123');
+        expectChallenge(result);
+        expect(notifications).assertEqual(0);
+      } finally {
+        unsubscribe();
+        client.dispose();
+      }
+    }));
   });
 }

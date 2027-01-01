@@ -20,7 +20,7 @@ export function isChallengeCompletionResponse(response: ChallengeCompletionRespo
 }
 
 function isBareChallengeUrl(url: string): boolean {
-  // 用 startsWith 而非严格等于:CF Managed Challenge 过盾成功后回跳的 URL 会带查询参数
-  // (如 /challenge?__cf_chl_rt_tk=...),严格等于会漏掉这类"真过盾后的 404",导致过盾页不自动关。
-  return url.startsWith(AppConstants.CHALLENGE_URL);
+  // 回跳可携带查询参数或片段。相同前缀的其他路径及子路径不属于验证页。
+  const expected = AppConstants.CHALLENGE_URL;
+  return url === expected || url.startsWith(`${expected}?`) || url.startsWith(`${expected}#`);
 }

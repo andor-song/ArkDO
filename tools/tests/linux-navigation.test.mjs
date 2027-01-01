@@ -45,7 +45,7 @@ function fixture() {
     Column: callback => { callback(); return chain; },
     Text: () => chain, $r: value => value, FlexAlign: { Center: 'center' }
   });
-  for (const name of ['TopicDetailPage', 'UserProfilePage', 'ActivityListPage', 'BadgesPage',
+  for (const name of ['TopicAudiencePage', 'UserProfilePage', 'ActivityListPage', 'BadgesPage',
     'SolvedPostsPage', 'UserHistoryListPage', 'FollowersListPage', 'RedEnvelopePage', 'WebDestination', 'DohSettingsPage']) {
     context[name] = props => { rendered.push({ name, props }); return chain; };
   }
@@ -53,14 +53,15 @@ function fixture() {
     return vm.runInContext(stripTypeScriptTypes(code, { mode: 'transform' }), context);
   }
   for (const path of ['common/constants/StorageKeys.ets', 'services/site/SiteUrl.ets',
-    'services/site/ForumProvider.ets', 'services/content/WebAddress.ets',
+    'services/content/WebAddress.ets',
     'services/credit/RedEnvelopeLink.ets', 'services/content/LinkRouter.ets', 'navigation/AppRoutes.ets']) {
     run(read(path).replace(/^import .*;\s*$/gm, '').replace(/^export /gm, ''));
   }
   run(searchSource.slice(searchSource.indexOf('const SEARCH_FLOW_TOPIC_DETAIL'), searchSource.indexOf('@Component')));
-  const Root = run(`class Root { ${['consumeTopicDetailBack', 'consumeViewerBack', 'consumeProfilePmBack']
+  const Root = run(`class Root { ${['consumeViewerBack', 'isTopRouteParam', 'consumeMainBack']
     .map(name => method(rootSource, name)).join('\n')} }; Root`);
   const host = Object.assign(new Root(), {
+    activeRoot: true, showSearchFlow: true, searchFlowMounted: true, searchRevision: 1,
     bridge: {}, isArkWebReady: true, currentUser: { id: 7, username: 'reader' }, searchBackTick: 0,
     showImageViewer: false, closeSearch: () => closes++
   });
@@ -71,10 +72,14 @@ function fixture() {
   const Search = run(`class Search { ${methods}\n${lowerBuilder(method(searchSource, 'NavDestinationBuilder'))} }; Search`);
   const stack = [];
   const page = Object.assign(new Search(), {
-    ...props, onConsumeOverlayBack: props.onConsumeOverlayBack ?? (() => false), composerVisible: false,
+    ...props, overlayBack: run('new RouteOverlayBack()'),
     navPathStack: { pushPath: entry => stack.push(entry), pop: () => stack.pop(), size: () => stack.length,
       getParamByIndex: index => stack[index]?.param }
   });
+  host.searchNavPathStack = page.navPathStack;
+  const startOverlay = searchSource.indexOf('SearchOverlay({') + 'SearchOverlay('.length;
+  const endOverlay = searchSource.indexOf('\n      })', startOverlay) + '\n      }'.length;
+  const results = run(`(function() { return ${searchSource.slice(startOverlay, endOverlay)}; })`).call(page);
   const Index = run(`class Index { ${method(indexSource, 'onBackPress')} }; Index`);
   const index = Object.assign(new Index(), {
     activeForumUrl: 'https://linux.do', imageViewerVisible: false,
@@ -89,10 +94,10 @@ function fixture() {
   }
   function overlay(kind, visible = true) {
     if (kind === 'image') host.showImageViewer = visible;
-    if (kind === 'composer') { storage.set('composerOverlayVisible', visible); page.composerVisible = visible; }
+    if (kind === 'composer') storage.set('composerOverlayVisible', visible);
     if (kind === 'pm') storage.set('profilePmComposerVisible', visible);
   }
-  return { index, page, props, host, stack, storage, ticks, timers, renderTop, overlay, closes: () => closes };
+  return { index, page, props, host, results, stack, storage, ticks, timers, renderTop, overlay, closes: () => closes };
 }
 
 test('category sheet consumes system Back, closes, then normal root Back can leave the app', () => {
@@ -128,24 +133,26 @@ test('stale legacy forum mirrors do not change the single-root Back ownership', 
   }
 });
 
-test('RootTabPage supplies a shared consumer that gives root images priority over editor and PM', () => {
+test('root images outrank the top editor, and its parent PM resumes only after the topic leaves', () => {
   const s = fixture();
-  assert.equal(typeof s.props.onConsumeOverlayBack, 'function');
+  s.page.openUserProfile('alice', '', '', 42);
+  const leavePm = s.renderTop().props.registerOverlayBack(() => { s.ticks.push('pm'); return true; });
+  s.page.openTopic({ id: 17, title: '鸿蒙' });
+  const leaveEditor = s.renderTop().props.registerOverlayBack(() => { s.ticks.push('editor'); return true; });
   s.overlay('image'); s.overlay('composer'); s.overlay('pm');
-  assert.equal(s.props.onConsumeOverlayBack(), true);
+  assert.equal(s.page.consumeBack(), true);
   assert.deepEqual(s.ticks, ['imageViewerBackTick']);
   s.overlay('image', false);
-  assert.equal(s.props.onConsumeOverlayBack(), true);
-  assert.deepEqual(s.ticks, ['imageViewerBackTick', 'composerOverlayBackTick']);
-  s.overlay('composer', false);
-  assert.equal(s.props.onConsumeOverlayBack(), true);
-  assert.deepEqual(s.ticks, ['imageViewerBackTick', 'composerOverlayBackTick', 'profilePmComposerBackTick']);
-  s.overlay('pm', false);
-  assert.equal(s.props.onConsumeOverlayBack(), false);
+  assert.equal(s.page.consumeBack(), true);
+  assert.deepEqual(s.ticks, ['imageViewerBackTick', 'editor']);
+  leaveEditor(); s.overlay('composer', false); s.page.consumeBack(); assert.equal(s.stack.length, 1);
+  assert.equal(s.page.consumeBack(), true);
+  assert.deepEqual(s.ticks, ['imageViewerBackTick', 'editor', 'pm']);
+  leavePm(); s.overlay('pm', false); s.page.consumeBack();
+  assert.equal(s.page.consumeBack(), false);
 });
 
-for (const [kind, tick] of [['image', 'imageViewerBackTick'], ['composer', 'composerOverlayBackTick'],
-  ['pm', 'profilePmComposerBackTick']]) {
+for (const [kind, tick] of [['image', 'imageViewerBackTick'], ['composer', 'editor'], ['pm', 'pm']]) {
   for (const entry of ['destination', 'backTick', 'header']) {
     test(`search ${entry} Back closes ${kind} before popping exactly one page`, () => {
       const s = fixture();
@@ -153,6 +160,7 @@ for (const [kind, tick] of [['image', 'imageViewerBackTick'], ['composer', 'comp
       if (kind !== 'pm') s.page.openTopic({ id: 17, slug: 'harmony', title: '鸿蒙' });
       const previous = s.stack.slice();
       const screen = s.renderTop();
+      const release = kind === 'image' ? undefined : screen.props.registerOverlayBack(() => { s.ticks.push(kind === 'pm' ? 'pm' : 'editor'); return true; });
       const back = entry === 'destination' ? screen.destination.back ?? (() => false)
         : entry === 'backTick' ? () => s.page.handleBackTickChanged() : screen.props.onBack;
       s.overlay(kind);
@@ -161,7 +169,7 @@ for (const [kind, tick] of [['image', 'imageViewerBackTick'], ['composer', 'comp
       assert.deepEqual(s.ticks, [tick]);
       assert.deepEqual(s.stack, previous, 'overlay return must preserve every search route');
       assert.equal(s.closes(), 0);
-      s.overlay(kind, false);
+      s.overlay(kind, false); release?.();
       const normalConsumed = back();
       if (entry === 'destination' && !normalConsumed) s.stack.pop(); // ArkUI default only when not consumed.
       assert.equal(s.stack.length, previous.length - 1, 'one Back must never double pop');
@@ -181,6 +189,68 @@ test('search root Back waits for its close task and does not close while a root 
   assert.equal(s.timers.length, 1);
   s.timers.shift()();
   assert.equal(s.closes(), 1);
+});
+
+for (const kind of ['composer', 'pm']) {
+  test(`a covered main ${kind} never consumes Back from search results or a new destination`, () => {
+    const s = fixture(); s.overlay(kind);
+    s.page.openUserProfile('alice', '', '', 42);
+    s.renderTop().props.onBack();
+    assert.equal(s.stack.length, 0);
+    s.page.handleBackTickChanged(); s.timers.forEach(fn => fn());
+    assert.equal(s.closes(), 1); assert.deepEqual(s.ticks, []);
+  });
+}
+
+for (const change of ['push', 'reopen', 'closing']) {
+  test(`deferred search close cannot discard a later ${change}`, () => {
+    const s = fixture(); s.page.handleBackTickChanged();
+    assert.equal(s.timers.length, 1);
+    if (change === 'push') s.page.openUserProfile('alice', '', '', 42);
+    if (change === 'reopen') s.host.searchRevision++;
+    if (change === 'closing') s.host.showSearchFlow = false;
+    s.timers.shift()(); assert.equal(s.closes(), 0);
+  });
+}
+
+test('a late Cancel from the search results cannot close a pushed editor', () => {
+  const s = fixture(); s.results.onOpenUser({ id: 42, username: 'alice' });
+  s.results.onClose(); assert.equal(s.closes(), 0);
+  s.renderTop().props.onBack(); s.results.onClose(); assert.equal(s.closes(), 1);
+});
+
+test('system Back delivered to the covered main destination forwards only to the live search', () => {
+  const s = fixture(), param = { username: 'alice' };
+  s.host.navPathStack = { size: () => 1, getParamByIndex: () => param };
+  s.host.overlayBack = { consume() { throw new Error('covered editor got Back'); } };
+  assert.equal(s.host.consumeMainBack(param), true);
+  assert.equal(s.host.consumeMainBack({ ...param }, true), true);
+  assert.deepEqual(s.ticks, []);
+  assert.equal(s.host.consumeMainBack(param, true), true);
+  assert.deepEqual(s.ticks, ['searchOverlayBackTick']);
+  s.page.handleBackTickChanged(); s.timers.shift()(); assert.equal(s.closes(), 1);
+  s.host.showSearchFlow = false;
+  assert.equal(s.host.consumeMainBack(param, true), true);
+  assert.deepEqual(s.ticks, ['searchOverlayBackTick']);
+});
+
+test('search profile editor belongs to the exact visible route, not a repeated username', () => {
+  const s = fixture(), open = () => { s.page.openUserProfile('alice', '', '', 42); return s.renderTop(); };
+  const a = open(), b = open();
+  assert.equal(a.props.isRouteActive(), false);
+  a.props.onBack(); a.destination.back(); assert.equal(s.stack.length, 2);
+  b.props.onBack(); assert.equal(s.stack.length, 1); assert.ok(a.props.isRouteActive());
+  s.host.showSearchFlow = false;
+  assert.equal(a.props.isRouteActive(), false); a.props.onBack(); assert.equal(s.stack.length, 1);
+  s.host.showSearchFlow = true;
+  a.props.onBack(); open(); a.props.onBack(); assert.equal(s.stack.length, 1);
+});
+
+test('late topic header and system Back cannot pop a different instance of that topic', () => {
+  const s = fixture(); s.page.openTopic({ id: 19, title: 'article' });
+  const first = s.renderTop(); s.page.openTopic({ id: 19, title: 'article' });
+  const second = s.renderTop(); first.props.onBack(); first.destination.back();
+  assert.equal(s.stack.length, 2); second.props.onBack(); assert.equal(s.stack.length, 1);
 });
 
 for (const [callback, kind, title] of [

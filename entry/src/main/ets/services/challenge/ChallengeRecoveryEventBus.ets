@@ -5,21 +5,18 @@ const LOG_TAG: string = '[ArkDO][ChallengeRecovery]';
 // 挑战恢复协调器的状态机。定义在 bus 而非协调器,避免协调器 <-> bus 循环依赖。
 export enum ChallengeRecoveryState {
   IDLE = 0,
-  RESOLVING = 1,
+  // 用户仍在可见页操作，尚未发起原生确认。
   AWAITING_SHEET = 2,
   COOLDOWN = 3,
-  // 用户关掉兜底弹窗且未过盾:进入"已放弃、等手动"保持期。期间吞掉后续自动挑战信号(不再后台重跑探测,
-  // 杜绝"关弹窗→接口又 429→从头静默探测十几秒才再弹"的空白死窗口),页面停在"访问验证未完成 + 手动验证"。
-  // 只有用户点手动验证才重新弹窗;保持期超时回 IDLE,避免永久卡死。
-  DISMISSED = 4
+  // 验证未完成，等待下一次用户操作。
+  DISMISSED = 4,
+  CONFIRMING = 5
 }
 
 export type ChallengeRecoveryStateListener = (state: ChallengeRecoveryState) => void;
 export type ManualChallengeListener = () => void;
 
-// 双向通道:
-// - 协调器 → UI:每次状态迁移广播,首页据此在"静默中/终态"两态间切换空态。
-// - UI → 协调器:首页"手动验证"按钮请求接管,RootTabPage 订阅后调 forceEscalate。
+// 协调器广播状态。只有用户点击手动验证按钮才通知 RootTabPage 打开可见页。
 export class ChallengeRecoveryEventBus {
   private static stateListeners: Map<number, ChallengeRecoveryStateListener> = new Map();
   private static manualListeners: Map<number, ManualChallengeListener> = new Map();
@@ -68,7 +65,6 @@ export class ChallengeRecoveryEventBus {
     };
   }
 
-  // 首页"手动验证"按钮:请求协调器立即接管(停后台轮询、弹可见验证页)。
   static requestManual(): void {
     const listeners: ManualChallengeListener[] = [];
     ChallengeRecoveryEventBus.manualListeners.forEach((listener: ManualChallengeListener) => {

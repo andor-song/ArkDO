@@ -62,9 +62,8 @@ export default function muteServiceTest() {
     // 当前静音态来自 /u/{username}.json 的 user.muted_category_ids / user.muted_tags。
     // 脏值(非数字 id / 空标签)在这里就滤掉,别让它们变成界面上的空行。
     it('readsMutedPrefsFromUserJson', 0, async () => {
-      const bridge: FakeBridge = new FakeBridge(ok(JSON.stringify({
-        user: { muted_category_ids: [3, 0, 7], muted_tags: ['抽奖', '', 'linux'] }
-      })));
+      const payload: string = '{"user":{"muted_category_ids":[3,0,7],"muted_tags":["抽奖","","linux"]}}';
+      const bridge: FakeBridge = new FakeBridge(ok(payload));
       const result: NetworkResult<MutePrefs> = await new MuteService(bridge).loadPrefs(' alice ');
 
       expect(result.success).assertTrue();

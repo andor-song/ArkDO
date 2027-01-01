@@ -41,7 +41,7 @@ function fixture(kind, density = 2) {
   const windowBoundary = { AvoidAreaType: { TYPE_SYSTEM: 0, TYPE_KEYBOARD: 1 },
     getLastWindow: async () => ({ getWindowAvoidArea: () => ({ bottomRect: { height: 0 } }), on() {} }) };
   const context = vm.createContext({ $r: v => v, Log: { i() {} }, window: windowBoundary,
-    KeyboardAvoidMode: { NONE: 0 }, SHADOW_SOFT: '', CUTOUT_GAP_VP: 3, NO_CUTOUT_FALLBACK_GAP_VP: 4,
+    KeyboardAvoidMode: { NONE: 0 }, SHADOW_SOFT: '',
     FontWeight: {}, HitTestMode: {}, Curve: {}, Alignment: {}, VerticalAlign: {}, ButtonType: {}, Color: {},
     TransitionEffect: inert, TransitionEdge: {}, SafeAreaType: {}, SafeAreaEdge: {}, EnterKeyType: {},
     ON_DARK_FG: '', SCRIM: '', INPUT_MIN_HEIGHT: 44, INPUT_MAX_HEIGHT: 160,
@@ -49,6 +49,9 @@ function fixture(kind, density = 2) {
     NotificationEventBus: { current: () => ({ unread: 1, highPriority: 0 }), subscribe: () => () => {} }
   });
   vm.runInContext(stripTypeScriptTypes(read('common/utils/ImmersiveWindow.ets').split('\n').filter(l => l.startsWith('export const ')).join('\n').replaceAll('export ', '')), context);
+  if (kind === 'MessageCutoutCapsule') {
+    vm.runInContext(stripTypeScriptTypes(source.split('\n').filter(l => /^const \w+: number = /.test(l)).join('\n')), context);
+  }
   for (const name of ['Stack','Column','Row','Button','SymbolGlyph','Text','TextArea','FaIconView','EmojiPicker','Blank','LoadingProgress']) {
     context[name] = (...args) => {
       const children = typeof args.at(-1) === 'function' ? args.pop() : undefined;
@@ -56,12 +59,12 @@ function fixture(kind, density = 2) {
       let mods; mods = new Proxy({}, { get: (_, prop) => (...a) => { node.props[prop] = a[0]; return mods; } }); return mods;
     };
   }
-  const names = kind === 'MessageCutoutCapsule' ? ['build','hasCutout','capsuleCenterX','capsuleTop','formatCount'] : ['aboutToAppear','build','activeBottomOffset'];
+  const names = kind === 'MessageCutoutCapsule' ? ['aboutToAppear','aboutToDisappear','build','hasCutout','capsuleCenterX','capsuleTop','formatCount'] : ['aboutToAppear','build','activeBottomOffset'];
   const Klass = vm.runInContext(stripTypeScriptTypes(`class Runtime { ${names.map(n => lower(method(source,n))).join('\n')} }; Runtime`, { mode: 'transform' }), context);
   const page = Object.assign(new Klass(), { getUIContext: () => ({ px2vp: v => v / density, setKeyboardAvoidMode() {}, getHostContext() { return {}; } }),
     accent: { fill: '#1264C5' }, initialText: '', richEmojiMode: false, hintText: '', mentionSuggestions: [], showExpand: false,
     text: '', keyboardHeight: 0, showEmojiKeyboard: false, emojiPanelHeight: 300, unread: 1, highPriority: 0,
-    canSubmit: () => false, emojiToggleIcon: () => ({}), replyIcon: () => ({}), onOpen() {} });
+    canSubmit: () => false, emojiToggleIcon: () => ({}), replyIcon: () => ({}), onOpen() {}, onLeadingEdgeChange() {} });
   let renderEnabled = false;
   const render = () => { nodes.length = 0; page.build(); renderEnabled = true; };
   // Wire only the actual ArkUI scalar declarations. A plain field intentionally
@@ -75,8 +78,16 @@ function fixture(kind, density = 2) {
     } else page[name] = Number(value);
   }
   page.unread = 1;
-  return { page, nodes, render, setInset(v) { storage.set('sysBottomInsetVp',v); if(renderEnabled) render(); },
-    area(width) { nodes.find(n => n.props.onAreaChange)?.props.onAreaChange({}, {width,height:800}); } };
+  if (kind === 'MessageCutoutCapsule') {
+    const bus = read('services/notification/NotificationEventBus.ets')
+      .replace(/^import .*$/gm, '').replaceAll('export ', '');
+    context.NotificationEventBus = vm.runInContext(stripTypeScriptTypes(`(() => { ${bus}
+      return NotificationEventBus; })()`, { mode: 'transform' }), context);
+    context.LOG_TAG = '[cutout]';
+  }
+  return { page, nodes, render, bus: context.NotificationEventBus, setInset(v) { storage.set('sysBottomInsetVp',v); if(renderEnabled) render(); },
+    area(width) { nodes.find(n => n.type === 'Stack')?.props.onAreaChange?.({}, {width,height:800}); },
+    badge(width) { nodes.find(n => n.type === 'Row')?.props.onAreaChange?.({}, {width,height:25}); } };
 }
 
 // Would fail if vp coordinates were divided by physical display density again,
@@ -91,6 +102,69 @@ test('cutout geometry stays in vp and retains its anchor during resize',()=>{
   f.render(); f.area(600); const pos=f.nodes.find(n=>n.props.position).props.position;
   assert.equal(pos.x,200); assert.equal(pos.y,28);
 });
+for (const [left, top] of [[0, 0], [344, 0], [0, 325], [170, 768], [560, 4]]) {
+  test(`misaligned cutout at ${left},${top} leaves the badge visible and both title buttons free`, () => {
+    const f = fixture('MessageCutoutCapsule');
+    Object.assign(f.page, { sysTopInset: 39, cutoutLeftVp: left, cutoutTopVp: top, cutoutWidthVp: 16, cutoutHeightVp: 20 });
+    f.bus.publish({ unread: 100, highPriority: 0 }); f.page.aboutToAppear();
+    f.render(); f.area(360); f.badge(70);
+    const pos = f.nodes.find(n => n.type === 'Row').props.position;
+    assert.equal(pos.x, 180);
+    assert.equal(pos.y, 43);
+  });
+}
+test('a centered camera higher than the status bar does not place the tap target inside the system overlay', () => {
+  const f = fixture('MessageCutoutCapsule');
+  Object.assign(f.page, { sysTopInset: 39, cutoutLeftVp: 152, cutoutTopVp: 3, cutoutWidthVp: 16, cutoutHeightVp: 20 });
+  f.bus.publish({ unread: 1, highPriority: 0 }); f.page.aboutToAppear();
+  f.render(); f.area(360); f.badge(49);
+  const pos = () => f.nodes.find(n => n.type === 'Row').props.position;
+  assert.equal(pos().x, 160); assert.equal(pos().y, 43);
+  f.page.cutoutHeightVp = 42;
+  assert.equal(pos().y, 48);
+});
+test('a growing 99+ badge or a narrower split window leaves space for the native back and menu controls', () => {
+  const f = fixture('MessageCutoutCapsule');
+  Object.assign(f.page, { sysTopInset: 36, cutoutLeftVp: 274, cutoutWidthVp: 16, cutoutHeightVp: 20 });
+  f.bus.publish({ unread: 2, highPriority: 0 }); f.page.aboutToAppear();
+  f.render(); f.area(360); f.badge(48);
+  const x = () => f.nodes.find(n => n.type === 'Row').props.position.x;
+  assert.equal(x(), 282);
+  f.badge(70); assert.equal(x(), 180);
+  f.area(500); assert.equal(x(), 282);
+  f.area(220); assert.equal(x(), 110);
+  f.area(360); f.badge(48); assert.equal(x(), 282);
+});
+test('home receives a measured leading edge while the badge is present, never from a fading or detached row', () => {
+  const f = fixture('MessageCutoutCapsule'), edges = [];
+  f.page.onLeadingEdgeChange = value => edges.push(value);
+  f.bus.publish({ unread: 2, highPriority: 0 }); f.page.aboutToAppear(); f.render();
+  f.area(360); f.badge(48); assert.equal(edges.at(-1), 156);
+  f.bus.publish({ unread: 100, highPriority: 0 }); f.badge(64); assert.equal(edges.at(-1), 148);
+  f.area(300); f.badge(64); assert.equal(edges.at(-1), 118);
+  const report = f.nodes.find(n => n.type === 'Row').props.onAreaChange;
+  f.bus.publish({ unread: 0, highPriority: 0 }); assert.equal(edges.at(-1), 0);
+  report({}, { width: 64 }); assert.equal(edges.at(-1), 0);
+  f.bus.publish({ unread: 4, highPriority: 0 }); f.badge(48); assert.equal(edges.at(-1), 126);
+  f.page.aboutToDisappear(); report({}, { width: 64 }); assert.equal(edges.at(-1), 0);
+});
+test('the top camera alone determines the anchor even if a foldable reports other cutouts', () => {
+  const storage = new Map(), type = { TYPE_SYSTEM: 0, TYPE_NAVIGATION_INDICATOR: 1, TYPE_CUTOUT: 2 };
+  const empty = { left: 0, top: 0, width: 0, height: 0 };
+  const cut = { topRect: { left: 290, top: 6, width: 40, height: 48 },
+    leftRect: { left: 0, top: 730, width: 48, height: 80 }, rightRect: empty,
+    bottomRect: { left: 320, top: 1500, width: 80, height: 60 } };
+  const win = { getWindowAvoidArea: key => key === type.TYPE_CUTOUT ? cut : { topRect: { height: 78 }, bottomRect: empty } };
+  const source = read('common/utils/ImmersiveWindow.ets').replace(/^import .*$/gm, '').replaceAll('export ', '');
+  const geom = vm.runInNewContext(stripTypeScriptTypes(`${source}\nImmersiveWindow`, { mode: 'transform' }), {
+    window: { AvoidAreaType: type }, display: { getDefaultDisplaySync: () => ({ densityPixels: 2 }) },
+    AppStorage: { setOrCreate: (k, v) => storage.set(k, v) }
+  });
+  const rect = () => ['Left', 'Top', 'Width', 'Height'].map(key => storage.get(`cutout${key}Vp`));
+  geom.syncInsets(win); assert.deepEqual(rect(), [145, 3, 20, 24]);
+  cut.topRect = empty; geom.syncInsets(win); assert.deepEqual(rect(), [0, 0, 0, 0]);
+  assert.equal(storage.get('sysTopInsetVp'), 39);
+});
 test('comment bar follows shared navigation inset despite empty SYSTEM bottom area',async()=>{
   const f=fixture('CommentInputBar'); f.setInset(24); f.page.aboutToAppear(); await new Promise(resolve=>setImmediate(resolve)); f.render();
   const bar=()=>f.nodes.find(n=>n.props.geometryTransition!==undefined);
@@ -100,4 +174,39 @@ test('comment bar follows shared navigation inset despite empty SYSTEM bottom ar
   f.page.keyboardHeight=0; f.page.showEmojiKeyboard=true; f.render();
   assert.equal(bar().props.padding.bottom,8); assert.equal(bar().props.margin.bottom,312);
   const emoji=f.nodes.find(n=>n.type==='EmojiPicker'); assert.equal(emoji.props.height,312); assert.equal(emoji.props.padding.bottom,12);
+});
+
+test('cutout renders the same total as the message tab, including private messages only once', () => {
+  const { bus, page, nodes, render } = fixture('MessageCutoutCapsule');
+  bus.publish({ unread: 7, highPriority: 3 }); page.aboutToAppear(); render();
+  const count = () => nodes.find(n => n.type === 'Text')?.args[0];
+  assert.equal(count(), '7');
+  bus.publish({ unread: 99, highPriority: 1 }); assert.equal(count(), '99');
+  bus.publish({ unread: 100, highPriority: 2 }); assert.equal(count(), '99+');
+  bus.publish({ unread: 1, highPriority: 1 }); assert.equal(count(), '1');
+  bus.decrementUnread(true); assert.equal(count(), undefined);
+  page.aboutToDisappear(); bus.publish({ unread: 4, highPriority: 1 }); assert.equal(count(), undefined);
+});
+
+test('last read cannot leave a priority-only ghost capsule if its priority flag was missing', () => {
+  const { bus, page, nodes, render } = fixture('MessageCutoutCapsule');
+  bus.publish({ unread: 1, highPriority: 1 }); page.aboutToAppear(); render();
+  bus.decrementUnread(false);
+  assert.equal(bus.current().highPriority, 0);
+  assert.equal(nodes.filter(n => n.type === 'Text').length, 0);
+  page.aboutToDisappear();
+});
+
+test('cutout announces the uncapped total and ignores a fading tap after the last read', () => {
+  const { bus, page, nodes, render } = fixture('MessageCutoutCapsule');
+  let opened = 0; page.onOpen = () => opened++;
+  bus.publish({ unread: 103, highPriority: 2 }); page.aboutToAppear(); render();
+  const row = nodes.find(n => n.type === 'Row').props;
+  assert.equal(row.accessibilityGroup, true);
+  assert.equal(row.accessibilityText, '103 条未读消息，打开消息中心');
+  row.onClick(); assert.equal(opened, 1);
+  bus.publish({ unread: 0, highPriority: 0 }); row.onClick(); assert.equal(opened, 1);
+  bus.publish({ unread: 7, highPriority: 0 });
+  const stale = nodes.find(n => n.type === 'Row').props.onClick;
+  page.aboutToDisappear(); stale(); assert.equal(opened, 1);
 });

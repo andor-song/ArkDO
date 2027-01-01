@@ -22,6 +22,8 @@ test('local references and protocol-relative links resolve without changing the 
   assert.equal(router.resolve('/unknown?q=1#part').url, 'https://linux.do/unknown?q=1#part');
   assert.equal(router.resolve('//credit.linux.do/redenvelope/82').redEnvelopeId, '82');
   for (const link of ['//linux.do.example/u/b', '//linux.do@other.test/t/12', '/u/a/preferences',
+    '/u/a/follow', '/u/a/follow/followers?offset=5', '/u/a/follow/following#row',
+    '/u/a/follow/favorites', '/u/a/follow/following/more', 'https://example.test/u/a/follow/followers',
     '/u/a/activity/bookmarks', '/u/a/activity/topics?order=likes', '/u/password-reset/abc',
     '/u/..', '/u/%2Fa', '/t/42/7/unrecognized', '/t/999999999999999999999', '/t/42/0']) {
     assert.equal(router.resolve(link).kind, 'web', link);
@@ -43,6 +45,12 @@ for (const entry of ['body', 'search', 'push']) test(`${entry}: native user sect
     open('https://linux.do/u/%61lice/' + suffix + '/');
     const { name, param } = paths.pop();
     assert.equal(name, 'activity'); assert.equal(param.username, 'alice'); assert.equal(param.filter, filter);
+  }
+  for (const [kind, label] of [['followers', '粉丝'], ['following', '关注']]) {
+    open('https://linux.do/u/%61lice/follow/' + kind + '/');
+    const { name, param } = paths.pop();
+    assert.equal(name, 'followList'); assert.equal(param.username, 'alice');
+    assert.equal(param.kind, kind); assert.equal(param.title, 'alice 的' + label);
   }
   open('https://linux.do/u/bob/badges');
   assert.equal(paths[0].name, 'badges'); assert.equal(paths[0].param.username, 'bob');

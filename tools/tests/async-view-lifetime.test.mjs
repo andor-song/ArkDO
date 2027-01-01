@@ -24,21 +24,24 @@ function clock() {
 function component(f, name) {
   const source = readEts(`views/components/${name}`);
   const code = source.slice(source.indexOf(`export struct ${name}`)).replace('export struct', 'class')
-    .replace(method(source, 'build'), '').replace(/@State |@StorageProp\(\w+\) |@Watch\('[^']+'\) /g, '');
+    .replace(method(source, 'build'), '').replace(/@State |@Prop |@StorageProp\(\w+\) |@Watch\('[^']+'\) /g, '');
   return f.run(`${code}\nnew ${name}()`);
 }
 
-function mediaFixture(name = 'AudioPlayer', local = true) {
+function mediaFixture(name = 'AudioPlayer', src = 'https://linux.do/uploads/short-url/song.mp3') {
   const download = Promise.withResolvers(), creations = [], opened = [], closed = [];
-  const f = uiFixture({ Log, LOG_TAG: name, REMOTE_MEDIA_UA: 'test', AppConstants: { BASE_URL: 'https://linux.do' },
-    MediaSource: { needsDownloadBridge: () => local }, fileUri: { getUriFromPath: p => 'file://' + p }, VideoController: class {},
+  const f = uiFixture({ Log, LOG_TAG: name, canIUse: () => true, AppConstants: { BASE_URL: 'https://linux.do' },
+    url: { URL: { parseURL: value => new URL(value) } },
+    fileUri: { getUriFromPath: p => 'file://' + p }, VideoController: class {},
     fs: { OpenMode: { READ_ONLY: 0 }, openSync: path => ({ fd: opened.push(path) }), closeSync: file => closed.push(file.fd) },
     media: { createMediaSourceWithUrl: url => url, createAVPlayer() {
       const request = Promise.withResolvers(); creations.push(request); return request.promise;
     } } });
   f.load('services/content/MediaPlaybackCoordinator');
+  f.load('services/content/MediaSource');
+  f.load('services/content/WebAddress');
   const page = component(f, name);
-  page.src = 'audio-or-video'; page.onResolveMedia = () => download.promise; page.aboutToAppear();
+  page.src = src; page.onResolveMedia = () => download.promise; page.aboutToAppear();
   return { page, creations, opened, closed, download, coordinator: f.run('MediaPlaybackCoordinator') };
 }
 
@@ -55,8 +58,9 @@ test('closing a post before audio download finishes never opens a file or create
   assert.equal(creations.length, 0);
 });
 
-for (const local of [true, false]) test(`late ${local ? 'file' : 'stream'} player is released once without attaching events`, async () => {
-  const { page, download, creations, opened, closed } = mediaFixture('AudioPlayer', local);
+for (const src of ['https://linux.do/uploads/short-url/song.mp3', 'https://external.test/song.mp3']) {
+test(`late player for ${src} is released once without attaching events`, async () => {
+  const { page, download, creations, opened, closed } = mediaFixture('AudioPlayer', src);
   page.onPrimaryTap(); download.resolve('/old'); await settle();
   page.aboutToDisappear();
   const old = player(); creations[0].resolve(old); await settle();
@@ -65,6 +69,7 @@ for (const local of [true, false]) test(`late ${local ? 'file' : 'stream'} playe
   assert.equal(page.player, undefined);
   assert.equal(opened.length, closed.length);
 });
+}
 
 test('audio failure frees the file immediately and late events cannot corrupt a successful retry', async () => {
   const { page, download, creations, closed } = mediaFixture();
@@ -87,12 +92,14 @@ test('audio failure frees the file immediately and late events cannot corrupt a 
 });
 
 test('another player taking over between play() and the playing event stops the late starter', async () => {
-  const { page, creations, coordinator } = mediaFixture('AudioPlayer', false);
-  const old = player(); page.onPrimaryTap(); creations[0].resolve(old); await settle();
+  const { page, creations, coordinator, download } = mediaFixture('AudioPlayer', 'https://external.test/song.mp3');
+  const old = player(); page.onPrimaryTap(); download.resolve('/song'); await settle();
+  creations[0].resolve(old); await settle();
   old.events.stateChange('prepared');
   coordinator.notifyStarted(coordinator.register(() => {}));
   old.events.stateChange('playing');
   assert.equal(old.pauses, 1);
+  page.aboutToDisappear();
 });
 
 test('a downloaded video cannot populate a recycled component', async () => {
@@ -181,19 +188,29 @@ test('math respects input and output budgets and keeps inline and block renders 
 
 function inputFixture() {
   const time = clock(), frames = [], windows = [], events = [];
-  const f = uiFixture({ ...time, DEFAULT_ACCENT: {}, KeyboardAvoidMode: { NONE: 0, OFFSET: 1 }, INPUT_MIN_HEIGHT: 40,
+  const f = uiFixture({ ...time, DEFAULT_ACCENT: {}, Curve: { EaseOut: 0 }, KeyboardAvoidMode: { NONE: 0, OFFSET: 1 }, INPUT_MIN_HEIGHT: 40,
     INPUT_FOCUS_ID: 'input', EMOJI_PANEL_DEFAULT_HEIGHT: 300, NO_MAX_CHARS: 0, TextAreaController: class {}, RichEditorController: class {},
     window: { getLastWindow() { const req = Promise.withResolvers(); windows.push(req); return req.promise; } },
     CommentInputNextFrameTask: class { constructor(fn) { this.run = fn; } } });
   f.load('services/topic/MentionQuery');
   const page = component(f, 'CommentInputBar');
-  page.getUIContext = () => ({ setKeyboardAvoidMode() {}, getHostContext() {}, postFrameCallback: cb => frames.push(cb),
+  page.getUIContext = () => ({ setKeyboardAvoidMode() {}, getHostContext() {}, animateTo: (_, update) => update(), postFrameCallback: cb => frames.push(cb),
     getFocusController: () => ({ requestFocus: () => events.push('focus'), clearFocus() {} }) });
   page.measureRichEditorHeight = () => events.push('measure');
   page.textController.setTextSelection = () => events.push('selection');
   page.aboutToAppear();
   return { page, time, frames, windows, events };
 }
+
+test('a reply bar Back closes the emoji panel before closing the editor', () => {
+  const { page, events } = inputFixture();
+  page.onClose = () => events.push('close');
+  page.showEmojiKeyboard = true;
+  page.onComposerBackTick();
+  assert.equal(page.showEmojiKeyboard, false); assert.deepEqual(events, []);
+  page.onComposerBackTick(); assert.deepEqual(events, ['close']);
+  page.aboutToDisappear();
+});
 
 test('late window lookup cannot attach a stale keyboard listener after reopening the reply bar', async () => {
   const { page, windows, events } = inputFixture();
@@ -232,40 +249,36 @@ test('a successful submission for a closed bar cannot dismiss its replacement', 
   assert.equal(page.text, 'new'); assert.deepEqual(events, []);
 });
 
+import { connectData, nativeConnectPage } from './helpers/native-connect-ui.mjs';
+
 function levelFixture() {
-  const time = clock(), requests = [];
-  const f = uiFixture({ ...time, Log, LOG_TAG: 'connect', WebSessionManager: { configureCookieAccess() {} },
-    LinuxDoConstants: { CONNECT_URL: 'connect' }, ConnectLevelParser: { parse: JSON.parse }, CONNECT_EXTRACT_SCRIPT: 'extract',
-    webview: { WebviewController: class {
-      loadUrl() {}
-      runJavaScript(script) {
-        if (script !== 'extract') return Promise.resolve('');
-        const req = Promise.withResolvers(); requests.push(req); return req.promise;
-      }
-    } } });
-  const src = readEts('views/pages/LevelProgressPage');
-  const state = src.slice(src.indexOf('  private controller:'), src.indexOf('  build()'));
-  const code = src.slice(src.indexOf('  private onConnectPageEnd('), src.indexOf('  private ringPercent('));
-  const page = f.run(`${src.slice(src.indexOf('const READY_TIMEOUT_MS'), src.indexOf('/**'))}
-    new class Page { ${state.replaceAll('@State ', '')} ${code} }()`);
-  page.isLoggedIn = true; page.aboutToAppear(); page.onConnectPageEnd();
-  return { page, time, requests };
+  const requests = [];
+  const f = nativeConnectPage({ restore: () => {
+    const request = Promise.withResolvers(); requests.push(request); return request.promise;
+  } });
+  f.mount();
+  return { ...f, requests };
 }
 
-const payload = id => JSON.stringify({ id, rings: [], bars: [] });
-test('a timed-out Connect extraction cannot overwrite a retry or cancel its timeout', async () => {
-  const { page, requests, time } = levelFixture();
-  time.fire(20000); page.retry(); page.onConnectPageEnd();
-  requests[0].resolve(payload('old')); await settle();
+test('a timed-out Connect native request cannot overwrite a retry or cancel its timeout', async t => {
+  const { page, requests, time, button } = levelFixture();
+  t.after(() => page.aboutToDisappear());
+  assert.equal(requests.length, 1, 'shown Connect starts a native restore');
+  time.fire(20000); button('重试').props.onClick();
+  assert.equal(requests.length, 2);
+  requests[0].resolve({ state: 'ready', data: connectData('old') }); await settle();
   assert.equal(page.data, undefined);
   assert.ok([...time.jobs.values()].some(job => job.delay === 20000));
-  requests[1].resolve(payload('current')); await settle();
-  assert.equal(page.data.id, 'current'); assert.equal(time.jobs.size, 0);
+  requests[1].resolve({ state: 'ready', data: connectData('current') }); await settle();
+  assert.equal(page.data.title, 'current'); assert.equal(time.jobs.size, 0);
 });
 
-test('Connect ignores both late results and new web callbacks after closing', async () => {
-  const { page, requests, time } = levelFixture();
-  page.aboutToDisappear(); page.onConnectPageEnd(); page.onMainFrameError(true);
-  requests[0].resolve(payload('stale')); await settle();
+test('Connect ignores both late native results and saved shown/retry callbacks after closing', async () => {
+  const { page, requests, time, destination, accesses, show } = levelFixture();
+  assert.equal(requests.length, 1, 'shown Connect starts a native restore');
+  const shown = destination().props.onShown, retry = () => page.retry();
+  page.aboutToDisappear(); shown(); retry(); show();
+  requests[0].resolve({ state: 'ready', data: connectData('stale') }); await settle();
   assert.equal(requests.length, 1); assert.equal(page.data, undefined); assert.equal(time.jobs.size, 0);
+  assert.equal(accesses[0].disposed, true);
 });

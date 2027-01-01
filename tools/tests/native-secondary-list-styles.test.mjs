@@ -12,13 +12,16 @@ const plain = value => JSON.parse(JSON.stringify(value));
 // is executed from the production builder. The recorder stands in for ArkUI,
 // which is unavailable to Node, and contains no application style decisions.
 function closing(source, start, open, close) {
-  let depth = 0, quote = '';
+  let depth = 0, quote = '', comment = '';
   for (let i = start; i < source.length; i++) {
-    const char = source[i];
+    const char = source[i], next = source[i + 1];
+    if (comment === '//') { if (char === '\n') comment = ''; continue; }
+    if (comment === '/*') { if (char === '*' && next === '/') { comment = ''; i++; } continue; }
     if (quote) {
       if (char === '\\') i++;
       else if (char === quote) quote = '';
-    } else if (['"', "'", '`'].includes(char)) quote = char;
+    } else if (char === '/' && (next === '/' || next === '*')) { comment = char + next; i++; }
+    else if (['"', "'", '`'].includes(char)) quote = char;
     else if (char === open) depth++;
     else if (char === close && --depth === 0) return i;
   }
@@ -26,7 +29,7 @@ function closing(source, start, open, close) {
 }
 function lowerContainers(source) {
   const edits = [];
-  for (const match of source.matchAll(/\b(?:Column|Row|Button)\(/g)) {
+  for (const match of source.matchAll(/\b(?:Column|Row|Button|Stack|List|ListItem|Flex|Text|Menu)\(/g)) {
     const open = match.index + match[0].length - 1;
     const end = closing(source, open, '(', ')');
     const block = end + 1 + (source.slice(end + 1).match(/^\s*/)[0].length);
@@ -37,97 +40,180 @@ function lowerContainers(source) {
   for (const [start, end, value] of edits.sort((a, b) => b[0] - a[0])) source = source.slice(0, start) + value + source.slice(end);
   return source;
 }
-function fixture(kind) {
-  const source = read(`views/pages/${kind === 'search' ? 'SiteSearchPage' : 'SiteLibraryPage'}.ets`);
-  const nodes = [], stack = [], storage = new Map();
-  const context = vm.createContext({
-    $r: value => value, FontWeight: { Regular: 400, Medium: 500, SemiBold: 600 },
-    TextOverflow: { Ellipsis: 'ellipsis' }, HorizontalAlign: { Start: 'start' },
-    Color: { Transparent: 'transparent' }, ButtonType: { Circle: 'circle' },
-    ForEach: (items, render) => items.forEach(render)
-  });
-  for (const name of ['Column', 'Row', 'Text', 'Button', 'SymbolGlyph']) {
-    context[name] = (...args) => {
+function recordUi(context, types) {
+  const nodes = [], stack = [];
+  for (const type of types) {
+    context[type] = (...args) => {
       const children = typeof args.at(-1) === 'function' ? args.pop() : undefined;
-      const node = { type: name, args, props: {}, parent: stack.at(-1), children: [] };
-      if (node.parent) node.parent.children.push(node);
-      nodes.push(node);
+      const node = { type, args, props: {}, parent: stack.at(-1), children: [] };
+      node.parent?.children.push(node); nodes.push(node);
       if (children) { stack.push(node); children(); stack.pop(); }
-      let modifiers;
-      modifiers = new Proxy({}, { get: (_, name) => (...args) => { node.props[name] = args[0]; return modifiers; } });
+      const modifiers = new Proxy({}, { get: (_, key) => (...values) => { node.props[key] = values[0]; return modifiers; } });
       return modifiers;
     };
   }
-  for (const file of ['Metrics', 'TopicListStylePrefs']) {
-    const module = read(`common/theme/${file}.ets`).replace(/^import .*;\s*$/gm, '').replace(/^export /gm, '');
-    vm.runInContext(stripTypeScriptTypes(module, { mode: 'transform' }), context);
+  return nodes;
+}
+
+function method(source, name) {
+  const match = new RegExp(`^  (?:private )?${name}\\(`, 'm').exec(source);
+  assert.ok(match, `production method ${name} exists`);
+  const open = source.indexOf('{', match.index);
+  return source.slice(match.index, closing(source, open, '{', '}') + 1);
+}
+
+// Builder/preference integration only, not a whole Search lifecycle or network
+// test. SDK UI/preferences/keyboard are controlled; row expressions, scalar
+// declarations, normalization, history and click handlers all stay real.
+function nativeSearchFixture(persisted = {}) {
+  const storage = new Map();
+  const stores = new Map([['app_settings', new Map(Object.entries(persisted))]]);
+  const opened = [], keyboard = [];
+  const context = vm.createContext({
+    $r: value => value, $rawfile: value => value,
+    ForEach: (items, render) => items.forEach(render),
+    Log: { i() {}, e() {} },
+    AppStorage: { setOrCreate: (key, value) => storage.set(key, value) },
+    preferences: { getPreferencesSync(_context, { name }) {
+      if (!stores.has(name)) stores.set(name, new Map());
+      const values = stores.get(name);
+      return { getSync: (key, fallback) => values.has(key) ? values.get(key) : fallback,
+        putSync: (key, value) => values.set(key, value), flush: () => Promise.resolve() };
+    } },
+    inputMethod: { getController: () => ({ stopInputSession: () => keyboard.push('hidden') }) }
+  });
+  for (const name of ['FontWeight', 'Color', 'TextOverflow', 'TextVerticalAlign', 'ImageSpanAlignment',
+    'HorizontalAlign', 'VerticalAlign', 'Curve', 'TouchType', 'ResponseType', 'FlexWrap', 'FlexAlign',
+    'ItemAlign', 'SafeAreaType', 'SafeAreaEdge', 'Alignment']) {
+    context[name] = new Proxy({}, { get: (_, key) => key });
   }
-  const title = '实际渲染的主题标题';
-  const item = { title, meta: '实际渲染的搜索摘要', url: 'https://www.52pojie.cn/thread-42-1-1.html', time: 1000 };
-  const opened = [];
-  const page = { items: [item], saved: true, savingLibrary: false, onOpenPage(url) { opened.push(url); } };
-  // Bind the real scalar declarations: missing/wrong keys or frozen reads fail
-  // when the same mounted page renders again after the storage values change.
-  for (const match of source.matchAll(/@StorageProp\((TOPIC_LIST_\w+_KEY)\) private (\w+): number = ([^;]+);/g)) {
-    const key = vm.runInContext(match[1], context), fallback = vm.runInContext(match[3], context);
-    Object.defineProperty(page, match[2], { get: () => storage.has(key) ? storage.get(key) : fallback });
+  const nodes = recordUi(context, ['Column', 'Row', 'Button', 'Stack', 'List', 'ListItem', 'Flex', 'Text', 'Span',
+    'Menu', 'MenuItem', 'Divider', 'LoadingProgress', 'UserAvatar', 'TopicMetadataBadges']);
+  const evaluate = source => vm.runInContext(stripTypeScriptTypes(source, { mode: 'transform' }), context);
+  function load(path, source = read(path)) {
+    const exports = [...source.matchAll(/^export (?:class|const|function) (\w+)/gm)].map(match => match[1]);
+    source = source.replace(/^import\s+[\s\S]*?\s+from\s+['"][^'"]+['"];\s*$/gm, '').replace(/^export /gm, '');
+    Object.assign(context, evaluate(`(() => { ${source}; return { ${exports.join(',')} }; })()`));
   }
-  let body;
-  if (kind === 'search') {
-    const start = source.indexOf('ForEach(this.items,');
-    assert.ok(start >= 0, 'execute the actual search result loop');
-    body = source.slice(start, closing(source, source.indexOf('(', start), '(', ')') + 1);
-  } else {
-    const start = source.indexOf('private LibraryEntry(');
-    const open = source.indexOf('{', start);
-    assert.ok(start >= 0, 'execute the actual library entry builder');
-    body = source.slice(open + 1, closing(source, open, '{', '}'));
+  for (const path of ['common/constants/AppConstants.ets', 'services/site/SiteScope.ets',
+    'services/search/SearchHistoryStore.ets', 'services/search/SearchScope.ets',
+    'common/theme/TopicListStylePrefs.ets', 'services/site/CategoryIndex.ets',
+    'common/utils/RelativeTime.ets', 'services/topic/TopicMetadata.ets']) load(path);
+  const incoming = read('views/components/HomeIncomingTopicsPrompt.ets');
+  load('views/components/HomeIncomingTopicsPrompt.ets', incoming.slice(0, incoming.indexOf('@Component')));
+  evaluate("AppConstants.setActiveSite('https://linux.do', 'linux.do'); TopicListStylePrefs.load({});");
+  function bindScalars(page, source) {
+    for (const match of source.matchAll(/@StorageProp\((TOPIC_LIST_\w+_KEY)\) private (\w+): number = ([^;]+);/g)) {
+      const key = evaluate(match[1]), fallback = evaluate(match[3]);
+      Object.defineProperty(page, match[2], { get: () => storage.has(key) ? storage.get(key) : fallback });
+    }
   }
-  const render = vm.runInContext(stripTypeScriptTypes(`(function(entry) { ${lowerContainers(body)} })`, { mode: 'transform' }), context);
+  const rowSource = read('views/components/TopicListItem.ets');
+  const rowMethods = ['build', 'unreadBadgeFontSizeValue', 'inlineIconSizeValue', 'hasUnreadBadge', 'hasRowMenu',
+    'canMarkRead', 'RowMenu', 'replyCountText', 'getRelativeTime', 'hasBadges', 'getTags',
+    'blurbSegments', 'titleSegments', 'segmentsOf'];
+  evaluate(rowSource.slice(rowSource.indexOf('const CARD_RADIUS_COMPACT'), rowSource.indexOf('@Component')));
+  const RowView = evaluate(`class RowView { ${lowerContainers(rowMethods.map(name => method(rowSource, name)).join('\n'))} }; RowView`);
+  const row = Object.assign(new RowView(), { accent: { color: '#1264C5', surface: '#E8F1FE' },
+    searchHighlights: [], contentHorizontalPadding: 0, cardMode: false, rowMenuAppearedAt: 0,
+    incomingHighlightActive: false, incomingInsertProgress: 1, incomingInsertDistance: 0,
+    incomingInsertFadeIn: false, pressed: false });
+  bindScalars(row, rowSource);
+  context.TopicListItem = props => { Object.assign(row, props); row.build(); };
+  const overlaySource = read('views/components/SearchOverlay.ets');
+  // Current production constants, not fixture copies of filter/layout values.
+  evaluate(overlaySource.slice(overlaySource.indexOf('const LOG_TAG'), overlaySource.indexOf('@Component'))
+    .replace(/^export /gm, ''));
+  const overlayMethods = ['ResultsView', 'searchBarBottomOffset', 'resultCount', 'handleResultClick',
+    'handleResultUnreadClick', 'saveHistory', 'trimmedQuery', 'hostContext', 'hideKeyboard'];
+  const Overlay = evaluate(`class Overlay { ${lowerContainers(overlayMethods.map(name => method(overlaySource, name)).join('\n'))} }; Overlay`);
+  const topic = { id: 42, title: '实际原生搜索标题', author: { username: 'reader' },
+    searchBlurb: '实际原生搜索摘要', postsCount: 1, lastPostedAt: '' };
+  const page = Object.assign(new Overlay(), { searchType: context.SEARCH_TYPE_TOPICS, results: [topic], userResults: [],
+    categories: [], highlights: [], isLoadingMore: false, hasMore: false, isSearching: false,
+    errorMessage: '', hasSearched: true, sysTopInset: 0, query: '  原生搜索  ',
+    getUIContext: () => ({ getHostContext: () => ({}) }), onOpenTopic: value => opened.push(value) });
   return {
-    set(values) { for (const [key, value] of Object.entries(values)) storage.set(key, value); },
-    open() { nodes.find(node => node.props.onClick)?.props.onClick(); return [...opened]; },
-    summaryLines() { return nodes.find(node => node.type === 'Text' && node.args[0] === item.meta)?.props.maxLines; },
+    topic,
+    // Read the raw preference mirror before row helpers can clamp it again.
+    scalar(key) { return storage.get(key); },
+    style(values) {
+      for (const [name, value] of Object.entries(values)) context.TopicListStylePrefs[`set${name}`](value);
+    },
     render() {
       nodes.length = 0;
-      render.call(page, item);
-      const titleNode = nodes.find(node => node.type === 'Text' && node.args[0] === title);
-      assert.ok(titleNode, 'the visible result title is rendered');
-      const secondary = titleNode.parent.children.find(node => node.type === 'Text' && node !== titleNode);
-      assert.ok(secondary, 'the visible result summary/date is rendered');
-      const padding = titleNode.parent.props.padding;
-      return plain({ titleSize: titleNode.props.fontSize, titleHeight: titleNode.props.lineHeight,
-        titleWeight: titleNode.props.fontWeight, secondarySize: secondary.props.fontSize,
-        top: typeof padding === 'number' ? padding : padding?.top,
-        bottom: typeof padding === 'number' ? padding : padding?.bottom });
+      page.ResultsView();
+      const title = nodes.find(node => node.type === 'Text' && node.children.some(child => child.type === 'Span' && child.args[0] === topic.title));
+      const summary = nodes.find(node => node.type === 'Text' && node.children.some(child => child.type === 'Span' && child.args[0] === topic.searchBlurb));
+      assert.ok(title && summary, 'actual native row renders title and search summary');
+      return plain({ titleSize: title.props.fontSize, titleHeight: title.props.lineHeight, titleWeight: title.props.fontWeight,
+        secondarySize: summary.props.fontSize, top: title.parent.parent.props.padding?.top,
+        bottom: title.parent.parent.props.padding?.bottom, summaryLines: summary.props.maxLines });
+    },
+    open() {
+      const rowClick = nodes.find(node => node.type === 'Column' && node.props.onClick);
+      assert.ok(rowClick, 'actual native row click is available');
+      rowClick.props.onClick();
+      return { opened, history: plain(context.SearchHistoryStore.load({})), keyboard: [...keyboard] };
     }
   };
 }
 
-// Regression break: hardcoded row modifiers, a wrong scalar storage key or an
-// omitted clamp leaves visible search/library rows unaffected by list settings.
-for (const kind of ['search', 'library']) {
-  test(`${kind} rows rerender with small and maximum list preferences`, () => {
-    const view = fixture(kind);
-    view.set({ topicListTitleFontSize: 13, topicListTitleFontWeight: 400, topicListLineHeightRatio: 1.15, topicListRowPadding: 4 });
-    assert.deepEqual(view.render(), { titleSize: 13, titleHeight: 15, titleWeight: 400, secondarySize: 10, top: kind === 'search' ? 8 : 11, bottom: kind === 'search' ? 8 : 11 });
-    view.set({ topicListTitleFontSize: 21, topicListTitleFontWeight: 600, topicListLineHeightRatio: 1.9, topicListRowPadding: 20 });
-    assert.deepEqual(view.render(), { titleSize: 21, titleHeight: 40, titleWeight: 600, secondarySize: 17, top: kind === 'search' ? 20 : 27, bottom: kind === 'search' ? 20 : 27 });
+// Breaks caught: hardcoded row styles, wrong scalar keys, or missing preference
+// normalization leave actual native results unresponsive to user choices.
+test('native search rows rerender with small and maximum list preferences', () => {
+  const view = nativeSearchFixture();
+  view.style({ TitleFontSize: 13, TitleFontWeight: 400, LineHeightRatio: 1.15, RowPadding: 4 });
+  assert.deepEqual(view.render(), { titleSize: 13, titleHeight: 15, titleWeight: 400, secondarySize: 10, top: 4, bottom: 4, summaryLines: 2 });
+  view.style({ TitleFontSize: 21, TitleFontWeight: 600, LineHeightRatio: 1.9, RowPadding: 20 });
+  assert.deepEqual(view.render(), { titleSize: 21, titleHeight: 40, titleWeight: 600, secondarySize: 17, top: 20, bottom: 20, summaryLines: 2 });
+});
+
+test('native search rows use shared defaults and clamp corrupt setter preferences', () => {
+  const view = nativeSearchFixture();
+  assert.equal(view.scalar('topicListLineHeightRatio'), 1.35, 'load mirrors the default ratio before rendering');
+  assert.deepEqual(view.render(), { titleSize: 17, titleHeight: 23, titleWeight: 400, secondarySize: 13, top: 5, bottom: 5, summaryLines: 2 });
+  view.style({ TitleFontSize: 999, TitleFontWeight: 700, LineHeightRatio: NaN, RowPadding: -1 });
+  assert.equal(view.scalar('topicListLineHeightRatio'), 1.35, 'the setter mirrors the normalized NaN fallback before rendering');
+  assert.deepEqual(view.render(), { titleSize: 21, titleHeight: 28, titleWeight: 400, secondarySize: 17, top: 4, bottom: 4, summaryLines: 2 });
+});
+
+test('native search normalizes corrupt persisted styles before its first result render', () => {
+  const view = nativeSearchFixture({ topic_list_title_font_size: 999, topic_list_title_font_weight: 700,
+    topic_list_line_height_ratio: NaN, topic_list_row_padding: -1 });
+  assert.equal(view.scalar('topicListLineHeightRatio'), 1.35, 'load mirrors the normalized NaN fallback before the first render');
+  assert.deepEqual(view.render(), { titleSize: 21, titleHeight: 28, titleWeight: 400, secondarySize: 17, top: 4, bottom: 4, summaryLines: 2 });
+});
+
+// Breaks caught: omitted load/setter clamps can be hidden by titleLineHeight's
+// own clamp. Check the raw scalar mirror first, with independent literal bounds.
+for (const { bound, input, ratio, height } of [
+  { bound: 'below-minimum', input: 1, ratio: 1.15, height: 20 },
+  { bound: 'above-maximum', input: 2, ratio: 1.9, height: 32 }
+]) {
+  test(`native search clamps ${bound} setter ratio before row rendering`, () => {
+    const view = nativeSearchFixture();
+    view.style({ LineHeightRatio: input });
+    assert.equal(view.scalar('topicListLineHeightRatio'), ratio, 'the setter clamps the raw mirrored ratio, not only the row height');
+    assert.deepEqual(view.render(), { titleSize: 17, titleHeight: height, titleWeight: 400, secondarySize: 13, top: 5, bottom: 5, summaryLines: 2 });
   });
-  test(`${kind} rows use shared defaults and clamp corrupt list preferences`, () => {
-    const view = fixture(kind);
-    assert.deepEqual(view.render(), { titleSize: 17, titleHeight: 23, titleWeight: 400, secondarySize: 13, top: kind === 'search' ? 8 : 12, bottom: kind === 'search' ? 8 : 12 });
-    view.set({ topicListTitleFontSize: 999, topicListTitleFontWeight: 700, topicListLineHeightRatio: NaN, topicListRowPadding: -1 });
-    assert.deepEqual(view.render(), { titleSize: 21, titleHeight: 28, titleWeight: 400, secondarySize: 17, top: kind === 'search' ? 8 : 11, bottom: kind === 'search' ? 8 : 11 });
+  test(`native search clamps ${bound} persisted ratio before its first row render`, () => {
+    const view = nativeSearchFixture({ topic_list_line_height_ratio: input });
+    assert.equal(view.scalar('topicListLineHeightRatio'), ratio, 'load clamps the raw mirrored ratio before the first render');
+    assert.deepEqual(view.render(), { titleSize: 17, titleHeight: height, titleWeight: 400, secondarySize: 13, top: 5, bottom: 5, summaryLines: 2 });
   });
 }
 
 // Breaks caught: a compact result drops its action, rewrites the destination, or
 // lets the excerpt expand to rival the user-selected maximum-size title.
-test('compact search keeps maximum title size, bounded summary and original destination', () => {
-  const view = fixture('search');
-  view.set({ topicListTitleFontSize: 21 });
+test('compact native search keeps maximum title size, bounded summary and original topic destination', () => {
+  const view = nativeSearchFixture();
+  view.style({ TitleFontSize: 21 });
   assert.equal(view.render().titleSize, 21);
-  assert.equal(view.summaryLines(), 2);
-  assert.deepEqual(view.open(), ['https://www.52pojie.cn/thread-42-1-1.html']);
+  assert.equal(view.render().summaryLines, 2);
+  const result = view.open();
+  assert.equal(result.opened.length, 1);
+  assert.equal(result.opened[0], view.topic, 'the same topic is forwarded, without a URL rewrite or clone');
+  assert.deepEqual(result.history, ['原生搜索']);
+  assert.deepEqual(result.keyboard, ['hidden']);
 });

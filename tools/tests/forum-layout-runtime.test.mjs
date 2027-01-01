@@ -8,7 +8,7 @@ function pageWith(f, file, names) {
   return Object.assign(f.run(`new (class { ${lower(methods)} })()`), { accent: { color: '#1264C5' } });
 }
 
-test('scroll jump buttons stack vertically above the reply FAB on the active thumb side', () => {
+function detailLayout(globals = {}, methods = []) {
   const f = uiFixture({
     SCROLL_NAV_BUTTON_SIZE: 40,
     SCROLL_NAV_BUTTON_GAP: 8,
@@ -38,24 +38,32 @@ test('scroll jump buttons stack vertically above the reply FAB on the active thu
     buildImmersiveFloatingActionButtonModifier: () => ({}),
     buildImmersiveTitleBarStyle: () => ({}),
     requiresHdsComponentSafeArea: () => false,
-    requiresHdsLayoutSafeAreaAvoidance: () => false
+    requiresHdsLayoutSafeAreaAvoidance: () => false,
+    ...globals
   });
   f.load('common/ui/FloatingActionLayout');
   f.load('common/ui/SmartReachLayout');
   for (const name of ['RelativeContainer', 'HdsNavigation', 'HdsActionBar', 'TopicScrubber']) {
     f.context[name] = f.component(name);
   }
-  const taps = [];
   const page = Object.assign(pageWith(f, 'pages/TopicDetailPage', [
     'DetailMainContent', 'build', 'replyFabButton', 'replyFabStyle', 'replyFabSymbolModifier',
-    'scrollNavButton', 'scrollNavButtonStyle', 'scrollNavSymbolModifier'
+    'scrollNavButton', 'scrollNavButtonStyle', 'scrollNavSymbolModifier', ...methods
   ]), {
     detail: {}, listScrollable: true, sysBottomInset: 20, currentPostNumber: 1,
-    getHighestPostNumber: () => 189, initialListStartOffset: 0, presenceUsers: [],
+    initialListStartOffset: 0, presenceUsers: [],
     incomingNewPostCount: 0, topicReloadPending: false, createdPostRefreshNeeded: false,
     showComposer: false, showFullComposer: false, isRewindowing: false, isLoadingEarlier: false,
-    PostListSection: f.component('Posts'), DetailTitleBarContent: () => {},
-    ReactionUsersSheetBuilder: () => {}, onBack: () => {},
+    DetailTitleBarContent: () => {}, ReactionUsersSheetBuilder: () => {}, onBack: () => {}
+  });
+  return { f, page };
+}
+
+test('scroll jump buttons stack vertically above the reply FAB on the active thumb side', () => {
+  const { f, page } = detailLayout();
+  const taps = [];
+  Object.assign(page, {
+    getHighestPostNumber: () => 189, PostListSection: f.component('Posts'),
     jumpToFirstPost: () => taps.push(1), scrollToPageBottom: () => taps.push(189),
     openComposerForTopic: () => taps.push('reply')
   });
@@ -85,19 +93,23 @@ test('scroll jump buttons stack vertically above the reply FAB on the active thu
   }
 });
 
-test('the side track has no idle thumb on either edge and still shows the active floor during a jump', async () => {
-  const f = uiFixture({
+function scrubberView(f) {
+  Object.assign(f.context, {
     Axis: { Vertical: 1 }, SliderBlockType: { SHAPE: 1 }, Rect: class {},
     SliderChangeMode: { Moving: 1, End: 2, Click: 3 }, HitTestMode: { Transparent: 0 },
-    SCRUBBER_STACK_WIDTH: 200, ON_DARK_FG: '#fff', SCRIM: '#0004',
-    setTimeout: () => 1, clearTimeout() {}
+    SCRUBBER_STACK_WIDTH: 200, ON_DARK_FG: '#fff', SCRIM: '#0004'
   });
   f.context.RelativeContainer = f.component('RelativeContainer');
   f.context.Slider = f.component('Slider');
-  const view = Object.assign(pageWith(f, 'components/TopicScrubber', [
+  return Object.assign(pageWith(f, 'components/TopicScrubber', [
     'build', 'isActive', 'clamp', 'thumbCenterY', 'bubbleAnchorX', 'beginJump', 'endJump',
-    'clearJumpTimer', 'syncFromCurrent'
+    'clearJumpTimer', 'syncFromCurrent', 'aboutToAppear', 'aboutToDisappear', 'onSmartReachSideChanged'
   ]), { highestPostNumber: 100, jumpEpoch: 0, jumpTimerId: -1, trackHeightPx: 400 });
+}
+
+test('the side track has no idle thumb on either edge and still shows the active floor during a jump', async () => {
+  const f = uiFixture({ setTimeout: () => 1, clearTimeout() {} });
+  const view = scrubberView(f);
   const render = () => {
     f.nodes.length = 0;
     view.build();
@@ -127,6 +139,239 @@ test('the side track has no idle thumb on either edge and still shows the active
     await Promise.resolve();
     assert.equal(render().blockColor, f.context.Color.Transparent);
   }
+});
+
+// Feed only native measurements, scroll events and service completions into the real builders.
+function scrubberFixture(numbers = [1, 2, 3, 4, 5, 6, 7]) {
+  const scrolls = [], reads = [], requests = [], timers = new Map();
+  let timerId = 0;
+  const { f, page } = detailLayout({
+    ScrollAlign: { AUTO: 'auto', START: 'start' }, LOG_TAG: 'topic', Log: { i() {} },
+    POSTS_CACHED_COUNT: 4,
+    CategoryIndex: { find() {}, findParent() {} }, LazyForEach: (source, render) => source.getAll().forEach(render),
+    setTimeout(fn) { timers.set(++timerId, fn); return timerId; }, clearTimeout(id) { timers.delete(id); },
+    TopicService: class {
+      getTopicDetail(id, slug, target) {
+        return new Promise(resolve => requests.push({ target, resolve }));
+      }
+    }
+  }, [
+    'PostListSection', 'getHighestPostNumber', 'lastListIndex', 'updateScrubberFromScroll',
+    'normalizeTargetListStartOffsetAtTop', 'tryFlushEarlierPosts', 'clearIncomingBanner',
+    'jumpFromScrubber', 'jumpToFirstPost', 'jumpToPostNumber', 'scrollToListIndexBelowTitleBar', 'scrollToPageBottom',
+    'armTargetFlash', 'rewindowToPost', 'invalidateEarlierPrefetch', 'updateLastVisitedAnchor'
+  ]);
+  for (const name of ['List', 'ListItem', 'ListFooter', 'TopicSummaryCard', 'TopicPostItem']) {
+    f.context[name] = f.component(name);
+  }
+  f.load('common/ui/ImmersiveTitleBarLayout');
+  f.load('services/topic/PostStreamPager');
+  f.load('services/topic/PostDataSource');
+  f.run(readEts('views/pages/TopicDetailPage').match(/^const POST_LIST_.*;$/gm).join('\n'));
+  const detail = floors => ({ id: 9, slug: 'fixture', highestPostNumber: 7,
+    posts: floors.map(postNumber => ({ id: 100 + postNumber, postNumber })) });
+  Object.assign(page, {
+    detail: detail(numbers), draftPageActive: true, topicRequestEpoch: 0, earlierEpoch: 0,
+    dataSource: f.run('new PostDataSource()'), postCount: numbers.length, pendingPosts: [], pendingEarlier: [],
+    hasMorePosts: numbers.at(-1) < 7, atListEnd: false, sysTopInset: 39, lastVisitedSnapshot: 0,
+    currentUser: { id: 0 }, flashClearTimerId: -1, flashTargetPostId: 0,
+    getTitle: () => 'Topic', getTags: () => [], getTopicMetaText: () => '', showsLotteryNotice: () => false,
+    readController: { onVisibleRange: (...range) => reads.push(range) }, loadMorePosts() {},
+    scroller: {
+      getItemIndex: () => -1,
+      scrollToIndex(index, smooth, align, options) { scrolls.push([index, smooth, align, options?.extraOffset]); }
+    }
+  });
+  page.dataSource.reset(page.detail.posts);
+  page.build();
+  const list = f.nodes.find(n => n.name === 'List').props;
+  const regular = f.nodes.find(n => n.name === 'TopicPostItem').args[0].onJumpToPost;
+  const view = Object.assign(scrubberView(f), f.nodes.find(n => n.name === 'TopicScrubber').args[0]);
+  view.aboutToAppear();
+  const render = () => {
+    f.nodes.length = 0;
+    view.build();
+    return f.nodes.find(n => n.name === 'Slider');
+  };
+  const sync = () => { view.currentPostNumber = page.currentPostNumber; view.syncFromCurrent(); };
+  const range = (start, end) => { list.onScrollIndex(start, end); sync(); };
+  const resize = height => list.onSizeChange({}, { width: 360, height });
+  const rect = (y, height) => {
+    page.scroller.getItemRect = index => index === numbers.length ? { x: 0, y, width: 360, height } : undefined;
+  };
+  const tap = async target => {
+    render().props.onChange(target, f.context.SliderChangeMode.Click);
+    await new Promise(setImmediate);
+  };
+  return { f, page, view, list, regular, render, tap, resize, range, sync, rect, scrolls, reads, requests, detail, timers };
+}
+
+test('scrubber edge: repeated short tails reach footer, both tops include summary, middle and regular jumps stay AUTO', async () => {
+  const s = scrubberFixture();
+  s.resize(780);
+  s.range(0, 3);
+  await s.tap(7);
+  assert.deepEqual(s.scrolls.shift(), [7, true, 'start', -95], 'offscreen target is the post, not the footer');
+  s.range(4, 7);
+  s.rect(700, 180);
+  for (let i = 0; i < 2; i++) {
+    const readCount = s.reads.length;
+    await s.tap(7);
+    assert.deepEqual(s.scrolls.shift(), [8, true, 'start', -95]);
+    assert.equal(s.page.atListEnd, false);
+    assert.equal(s.page.currentPostNumber, 4, 'no synthetic end until the List reports it');
+    assert.equal(s.render().args[0].value, 4);
+    assert.equal(s.reads.length, readCount);
+    assert.deepEqual(s.reads.at(-1), [3, 6]);
+    s.range(4, 8);
+    s.list.onReachEnd(); s.sync();
+    assert.equal(s.render().args[0].value, 7);
+    await s.tap(1);
+    assert.deepEqual(s.scrolls.shift(), [0, true, undefined, undefined]);
+    s.range(0, 4);
+    assert.equal(s.render().args[0].value, 1);
+    await s.tap(4);
+    assert.deepEqual(s.scrolls.shift(), [4, true, 'auto', undefined]);
+    assert.equal(s.page.flashTargetPostId, 104);
+    s.range(4, 7);
+  }
+  await s.regular(7);
+  s.range(0, 4);
+  await s.regular(1);
+  assert.deepEqual(s.scrolls, [[7, true, 'auto', undefined], [1, true, 'auto', undefined]]);
+  assert.equal(s.requests.length, 0);
+});
+
+test('scrubber edge: #1 includes the summary even when the first post is visible', async () => {
+  const s = scrubberFixture();
+  for (const start of [4, 1]) {
+    s.range(start, 7);
+    await s.tap(1);
+    assert.deepEqual(s.scrolls.shift(), [0, true, undefined, undefined]);
+    assert.equal(s.page.flashTargetPostId, 0);
+  }
+});
+
+test('scrubber edge: long final post starts below title on repeat and from a sliver, even with gaps', async () => {
+  const s = scrubberFixture([1, 4, 7]);
+  s.resize(780);
+  for (const [start, y] of [[3, 95], [2, 775]]) {
+    s.range(start, 3); s.rect(y, 2300);
+    await s.tap(7);
+    assert.equal(s.page.flashTargetPostId, 107);
+  }
+  assert.deepEqual(s.scrolls.splice(0), [[3, true, 'start', -95], [3, true, 'start', -95]]);
+  s.page.initialListStartOffset = 95;
+  await s.tap(7);
+  assert.deepEqual(s.scrolls.shift(), [3, true, 'start', -0]);
+  s.page.initialListStartOffset = 0;
+  // The footer isn't necessarily in the visible range yet. Verify the reserved row against its real builder.
+  s.f.nodes.length = 0;
+  Object.assign(pageWith(s.f, 'components/ListFooter', ['build', 'displayMessage']), { message: 'end' }).build();
+  const footerHeight = s.f.nodes.find(n => n.name === 'Row').props.height;
+  s.rect(500, 780 - 95 - footerHeight - 28 - 20 + 1);
+  await s.tap(7);
+  assert.deepEqual(s.scrolls.shift(), [3, true, 'start', -95], 'one vp too tall with title, footer and bottom inset');
+  s.resize(781);
+  await s.tap(7);
+  assert.deepEqual(s.scrolls.shift(), [4, true, 'start', -95], 'same item fits after resize');
+});
+
+test('scrubber edge: unknown measurements, pending section and later windows cannot shortcut to footer', async () => {
+  const s = scrubberFixture();
+  s.range(4, 7); s.rect(700, 160);
+  await s.tap(7);
+  assert.deepEqual(s.scrolls.shift(), [7, true, 'start', -95], 'unmeasured List');
+  s.resize(780);
+  for (const [y, height] of [[700, 0], [700, -1], [700, NaN], [700, Infinity], [700, undefined],
+    [780, 150], [-160, 160], [NaN, 160]]) {
+    s.rect(y, height);
+    await s.tap(7);
+    assert.deepEqual(s.scrolls.shift(), [7, true, 'start', -95]);
+  }
+  s.page.scroller.getItemRect = () => undefined;
+  await s.tap(7);
+  assert.deepEqual(s.scrolls.shift(), [7, true, 'start', -95]);
+  s.page.scroller.getItemRect = () => { throw Error('unbound'); };
+  await s.tap(7);
+  assert.deepEqual(s.scrolls, []);
+  s.rect(700, 160); s.page.pendingPosts = [{ id: 99 }];
+  await s.tap(7);
+  assert.deepEqual(s.scrolls.shift(), [7, true, 'start', -95]);
+  s.page.pendingPosts = []; s.page.hasMorePosts = true;
+  await s.tap(7);
+  assert.deepEqual(s.scrolls.shift(), [7, true, 'auto', undefined]);
+  s.page.hasMorePosts = false; s.page.detail.highestPostNumber = 6;
+  await s.tap(6);
+  assert.deepEqual(s.scrolls.shift(), [6, true, 'auto', undefined], 'max does not match the real tail');
+});
+
+test('scrubber edge: invalid, detached and busy callbacks have no effects', async () => {
+  const s = scrubberFixture();
+  s.range(4, 7); s.resize(780); s.rect(700, 180);
+  for (const value of [0, -1, NaN, 1.5, 8, Infinity]) {
+    const jump = s.view.onJump(value);
+    assert.equal(s.requests.length, 0);
+    await jump;
+  }
+  for (const [key, value] of [['draftPageActive', false], ['isRewindowing', true], ['isLoading', true], ['detail', undefined]]) {
+    const old = s.page[key]; s.page[key] = value;
+    for (const target of [1, 4, 7]) await s.view.onJump(target);
+    s.page[key] = old;
+  }
+  assert.deepEqual(s.scrolls, []);
+  assert.deepEqual(s.requests, []);
+  assert.equal(s.page.flashTargetPostId, 0);
+});
+
+test('scrubber edge: unloaded endpoints keep the actual jump pending until the window settles', async () => {
+  for (const target of [1, 7]) {
+    const s = scrubberFixture([3, 4, 5]);
+    s.range(1, 2);
+    await s.tap(target);
+    assert.deepEqual(s.requests.map(r => r.target), [target]);
+    assert.equal(s.page.rewindowingToTop, target === 1);
+    s.range(2, 3);
+    assert.equal(s.render().args[0].value, target);
+    assert.ok(s.f.nodes.some(n => n.name === 'LoadingProgress'));
+    assert.deepEqual(s.scrolls, []);
+    s.requests[0].resolve({ success: true, data: s.detail(target === 1 ? [1, 2] : [6, 7]) });
+    await new Promise(setImmediate);
+    assert.equal(s.page.initialListIndex, target === 1 ? 0 : 2);
+    assert.equal(s.page.flashTargetPostId, target === 1 ? 0 : 107);
+    assert.equal(s.render().args[0].value, 4, 'settles to actual prop until the rebuilt List reports its range');
+    assert.equal(s.view.jumping, false);
+  }
+});
+
+test('scrubber edge: no teardown state writes or late settle after reappearing on the other side', async () => {
+  const s = scrubberFixture([3, 4, 5]);
+  const fields = new Set([...readEts('views/components/TopicScrubber').matchAll(/@State private (\w+)/g)].map(m => m[1]));
+  const guarded = new Proxy(s.view, { set(obj, key, value) {
+    if (fields.has(key)) throw Error(`teardown wrote @State ${key}`);
+    return Reflect.set(obj, key, value);
+  } });
+  await s.tap(7);
+  const lateTimer = s.timers.get(s.view.jumpTimerId);
+  guarded.aboutToDisappear();
+  assert.equal(s.timers.size, 0);
+  s.view.currentPostNumber = 4; s.view.smartReachLeftHanded = true;
+  s.view.aboutToAppear();
+  assert.equal(s.render().props.blockColor, s.f.context.Color.Transparent);
+  assert.ok(s.view.trackAlignRules.left);
+  s.render().props.onChange(3, s.f.context.SliderChangeMode.Moving);
+  s.requests[0].resolve({ success: true, data: s.detail([6, 7]) });
+  lateTimer(); await new Promise(setImmediate);
+  assert.equal(s.render().args[0].value, 3);
+  assert.equal(s.view.dragging, true);
+  guarded.aboutToDisappear();
+  s.view.aboutToAppear();
+  assert.equal(s.render().args[0].value, 4);
+  assert.equal(s.render().props.width, 24);
+  s.view.getUIContext = () => ({ animateTo: (_, change) => change() });
+  s.view.smartReachLeftHanded = false;
+  s.view.onSmartReachSideChanged();
+  assert.ok(s.view.trackAlignRules.right);
 });
 
 test('floor indicator skips a floor fully covered by the title bar, preserving gaps and the pinned end', () => {
@@ -261,4 +506,27 @@ test('collapsing the first-page pins preserves pagination, unread updates and in
   assert.equal(data.getData(2).unseen, false);
   data.reset([{ id: 8, pinned: true }, { id: 9 }], true);
   assert.deepEqual(visible(), [9]);
+});
+
+for (const kind of ['home', 'drawer']) test(`${kind} feed and period chips scroll without an overscroll strip`, () => {
+  const f = uiFixture({ Axis: { Horizontal: 'horizontal' }, ScrollDirection: { Horizontal: 'horizontal' },
+    FeedKey: { TOP: 'top' }, TOP_PERIOD_OPTIONS: [{ value: 'weekly', label: 'week' }],
+    DEFAULT_TOP_PERIOD: 'weekly', FEED_CHIP_STRIP_HEIGHT: 38, filterRequiresLogin: () => false,
+    LengthMetrics: { vp: x => x }, describeTopicListQuery: () => 'top' });
+  for (const name of ['List', 'ListItem', 'ChoiceChip']) f.context[name] = f.component(name);
+  const feeds = () => [{ key: 'top', label: 'top' }];
+  if (kind === 'home') {
+    const home = pageWith(f, 'pages/HomePage', ['QuickFeedStrip']);
+    Object.assign(home, { listQuery: { filter: 'top' }, quickFeeds: feeds }); home.QuickFeedStrip();
+  } else {
+    const drawer = pageWith(f, 'components/CategoryDrawer', ['FilterSection', 'TopPeriodChips', 'ConfirmBar']);
+    Object.assign(drawer, { draft: { filter: 'top' }, allFeeds: feeds, hasActiveConditions: () => false,
+      isFilterBlocked: () => false, effectiveTopPeriod: () => 'weekly', isDirty: () => false, sysBottomInset: 10 });
+    drawer.FilterSection(); drawer.ConfirmBar();
+  }
+  const strips = f.nodes.filter(n => (n.props.listDirection ?? n.props.scrollable) === 'horizontal');
+  assert.equal(strips.length, kind === 'home' ? 2 : 3);
+  for (const strip of strips) {
+    assert.equal(strip.props.scrollBar, 'Off'); assert.equal(strip.props.edgeEffect, 'None');
+  }
 });

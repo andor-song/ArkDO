@@ -104,8 +104,12 @@ test('settings renders real choices, capability gates, disabled controls and com
   const drag = f.nodes.find(n => n.name === 'Slider').props.onChange;
   drag(32, 1); drag(35, 2);
   assert.deepEqual(changes, [32, 35, 'flush']);
+  // Old saved navigation parameters must not hide the Linux.DO address,
+  // privacy controls or notifications after upgrading from the reader UI.
   page.siteReader = true;
-  const reader = render();
-  assert.ok(reader.includes('阅读字号') && reader.includes('网络与连接'));
-  assert.ok(!reader.includes('通知') && !reader.includes('智感握姿') && !reader.includes('悬浮按钮玻璃效果'));
+  const restored = render();
+  assert.deepEqual(restored, limited);
+  const address = control('论坛地址，linux.do');
+  assert.equal(address.onClick, undefined);
+  assert.ok(restored.includes('通知') && restored.includes('智感握姿') && restored.includes('悬浮按钮玻璃效果'));
 });

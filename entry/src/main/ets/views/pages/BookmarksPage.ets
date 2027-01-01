@@ -40,6 +40,8 @@ export struct BookmarksPage {
   onOpenTopic: (topicId: number, title: string, postNumber?: number) => void = () => {};
 
   @State private bookmarks: Bookmark[] = [];
+  // 首屏替换时重绑整批书签;本地置顶和备注只换对应行的 key。
+  @State private rowGeneration: number = 0;
   @State private pinningIds: number[] = [];
   @State private categories: TopicCategory[] = [];
   @State private isInitialLoading: boolean = false;
@@ -54,6 +56,8 @@ export struct BookmarksPage {
   @State private renameSaving: boolean = false;
   // bindSheet 的 $$ 双向绑定需要纯 boolean 状态(不能用表达式),单独开一个开关。
   @State private showRenameSheet: boolean = false;
+  // 只存版本号,随 bookmarks 数组更新,不把备注放进 key。
+  private remarkRevisions: Map<number, number> = new Map<number, number>();
   private service?: BookmarkService = undefined;
   private categoryIndex: CategoryIndex = new CategoryIndex();
   private moreUrl: string = '';
@@ -134,9 +138,8 @@ export struct BookmarksPage {
               ListItem() {
                 this.BookmarkRow(item)
               }
-              // key 带上 pinned:置顶状态变化时 key 变,ForEach 才会重建该行,
-              // 否则标题图钉与菜单文案会停留在旧状态(id 不变 ForEach 视作未变)。
-            }, (item: Bookmark) => `${item.id}_${item.pinned}`)
+            }, (item: Bookmark) =>
+              `${this.rowGeneration}_${item.id}_${item.pinned}_${this.remarkRevisions.get(item.id) ?? 0}`)
 
             ListItem() {
               ListFooter({ isLoading: this.isLoadingMore, hasMore: this.hasMore })
@@ -326,7 +329,9 @@ export struct BookmarksPage {
       return;
     }
 
+    this.remarkRevisions.clear();
     this.bookmarks = this.sortPinnedFirst(result.data.bookmarks);
+    this.rowGeneration++;
     this.moreUrl = result.data.moreUrl ? result.data.moreUrl : '';
     this.hasMore = this.moreUrl.length > 0;
     this.message = '';
@@ -459,6 +464,7 @@ export struct BookmarksPage {
         next.push(this.bookmarks[index]);
       }
     }
+    this.remarkRevisions.delete(item.id);
     this.bookmarks = next;
     this.showToast('已删除');
   }
@@ -562,7 +568,12 @@ export struct BookmarksPage {
     const next: Bookmark[] = [];
     for (let index: number = 0; index < this.bookmarks.length; index++) {
       const cur: Bookmark = this.bookmarks[index];
-      next.push(cur.id === id ? this.withName(cur, name) : cur);
+      if (cur.id !== id || (cur.name ?? '') === name) {
+        next.push(cur);
+        continue;
+      }
+      this.remarkRevisions.set(id, (this.remarkRevisions.get(id) ?? 0) + 1);
+      next.push(this.withName(cur, name));
     }
     this.bookmarks = next;
     this.showRenameSheet = false;

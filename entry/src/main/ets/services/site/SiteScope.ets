@@ -3,9 +3,8 @@ import { AppConstants } from '../../common/constants/AppConstants';
 /**
  * 站点级存储的分键约定。
  *
- * ArkDO 是多论坛客户端,但历史上所有 preferences 都塞在同一个 `app_settings` 库里、
- * 只靠键名区分,且键名不带站点 —— 于是「搜索历史」「推送订阅」这类**属于某个论坛**的数据
- * 会在论坛之间互相覆盖或串味。
+ * 当前仅使用 Linux.DO。沿用旧版 app_settings 的站点后缀，避免升级后
+ * 丢失搜索历史、推送订阅，或误读旧论坛的同名数据。
  *
  * 统一走这里分键,而不是每处各写一套:
  *
@@ -13,9 +12,7 @@ import { AppConstants } from '../../common/constants/AppConstants';
  *     // → 'search_history@linux.do'
  *
  * ## 为什么按 host 而不是论坛 id
- * host 才是站点的真实身份。按 id 分的话,用户删掉再重新添加同一个论坛(id 变了)就会丢掉
- * 原有数据;按 host 分则能接回去。代价是**改论坛地址会让旧数据成为孤儿** —— 那种操作
- * 本就等于换了个站,数据不该跟过去,所以这个代价是想要的。
+ * 升级时可能修复或重建历史论坛记录，按 host 分键不依赖旧记录 id。
  *
  * ## 全局 vs 站点级
  * 只有「属于某个论坛」的数据才分键。主题深浅色、字号行高、DoH 配置、日志开关这些是

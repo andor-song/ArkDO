@@ -14,10 +14,8 @@ const LOG_TAG: string = '[ArkDO][CurrentSite]';
  * import 站点模块,否则成环。
  *
  * ## epoch(代次)
- * 切站不是瞬时的:旧站还有在途请求、宿主 webview 还挂在旧 origin 上。这些迟到的响应
- * 回来时若直接写入状态,就会把旧站的帖子/用户塞进新站的界面。故每次切站 epoch +1,
- * 发请求时记下当时的 epoch,回调里比对 —— 不等就整条丢弃。判据是「发起时的代次」而非
- * 「站点地址」,因为来回切回同一个站也必须让中间那批响应失效。
+ * 兼容旧版回调时，即使 Linux.DO 地址不变，论坛记录的 id 也可能变化。
+ * 请求发起时记下代次，回调时丢弃旧代次的响应，不能只比较地址。
  */
 export class CurrentSite {
   private static active: ForumDef | undefined = undefined;
@@ -65,7 +63,7 @@ export class CurrentSite {
 
   // ==================== 读取 ====================
 
-  /** 是否已选定论坛。未选定时不应发起任何站点请求。 */
+  /** 论坛是否已初始化。未初始化时不应发起任何站点请求。 */
   static get isConfigured(): boolean {
     return CurrentSite.active !== undefined;
   }
@@ -98,7 +96,7 @@ export class CurrentSite {
     return CurrentSite.epochValue;
   }
 
-  /** 发起时的代次是否仍然有效。false 表示期间切过站,该响应必须丢弃。 */
+  /** 发起时的代次是否仍然有效。代次已变更时必须丢弃该响应。 */
   static isCurrentEpoch(epoch: number): boolean {
     return epoch === CurrentSite.epochValue;
   }
@@ -111,7 +109,7 @@ export class CurrentSite {
   // ==================== 变更订阅 ====================
 
   /**
-   * 订阅切站事件。返回取消订阅的函数 —— 页面在 aboutToDisappear 里务必调用,
+   * 订阅站点记录变更。返回取消订阅的函数 —— 页面在 aboutToDisappear 里务必调用,
    * 否则被销毁的页面还会被回调,拿着失效的 this 写状态。
    */
   static subscribe(listener: () => void): () => void {
@@ -129,8 +127,7 @@ export class CurrentSite {
 
   // ==================== 内部 ====================
 
-  // 一处推入 AppConstants:全 app 的 BASE_URL / LOGIN_URL / HOST_BOOTSTRAP_URL 等
-  // 都由它派生,所以这里是唯一的写入口。顺带刷 AppStorage 镜像给 UI 侧监听。
+  // 向 AppConstants 注入根地址和主机名，派生登录、验证等地址，同时更新 UI 的 AppStorage 镜像。
   private static apply(forum: ForumDef | undefined): void {
     CurrentSite.active = forum;
     const baseUrl: string = forum ? forum.baseUrl : '';
@@ -140,7 +137,7 @@ export class CurrentSite {
     bumpTick(ACTIVE_FORUM_TICK);
   }
 
-  // 逐个 try:一个订阅者抛异常不能连累后面的(尤其宿主 webview 的重建回调必须跑到)。
+  // 逐个通知，避免一个订阅者抛异常影响后续订阅者。
   private static notify(): void {
     const snapshot: Array<() => void> = CurrentSite.listeners.slice();
     for (let index: number = 0; index < snapshot.length; index++) {

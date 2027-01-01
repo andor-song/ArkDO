@@ -38,6 +38,8 @@ export struct FollowingFeedPage {
     () => {};
 
   @State private items: FollowFeedItem[] = [];
+  // 同一 postId 的跳转目标也会变,首屏替换时重绑行,续页保留已有行。
+  @State private rowGeneration: number = 0;
   @State private isInitialLoading: boolean = false;
   @State private isRefreshing: boolean = false;
   @State private isLoadingMore: boolean = false;
@@ -87,6 +89,7 @@ export struct FollowingFeedPage {
       return;
     }
     this.items = result.data.items;
+    this.rowGeneration++;
     this.hasMore = result.data.hasMore;
     this.message = '';
   }
@@ -222,7 +225,7 @@ export struct FollowingFeedPage {
                 this.onOpenTopic(item.topicId, item.slug, item.title, item.postNumber);
               })
             }
-          }, (item: FollowFeedItem) => `f${item.postId}`)
+          }, (item: FollowFeedItem) => `f${this.rowGeneration}_${item.postId}`)
 
           ListItem() {
             ListFooter({

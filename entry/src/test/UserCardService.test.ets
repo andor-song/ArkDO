@@ -56,13 +56,11 @@ export default function userCardServiceTest() {
   describe('userCardServiceTest', () => {
     // 卡片数据源必须是 card.json:can_follow / is_followed 只加在 user_card 序列化器上。
     it('loadsCardWithFollowState', 0, async () => {
-      const bridge: FakeBridge = new FakeBridge(ok(JSON.stringify({
-        user: { username: 'bob', name: 'Bob', avatar_template: '/u/bob/{size}.png' },
-        bio_excerpt: '  一句简介  ',
-        post_count: 12, topic_count: 3, likes_received: 45,
-        total_followers: 7, total_following: 9,
-        can_follow: true, is_followed: false, can_send_private_message_to_user: true
-      })));
+      const payload: string = '{"user":{"username":"bob","name":"Bob","avatar_template":"/u/bob/{size}.png"},' +
+        '"bio_excerpt":"  一句简介  ","post_count":12,"topic_count":3,"likes_received":45,' +
+        '"total_followers":7,"total_following":9,' +
+        '"can_follow":true,"is_followed":false,"can_send_private_message_to_user":true}';
+      const bridge: FakeBridge = new FakeBridge(ok(payload));
       const result: NetworkResult<UserCard> = await new UserCardService(bridge).load(' bob ');
 
       expect(result.success).assertTrue();

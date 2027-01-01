@@ -2,7 +2,8 @@ import { Log } from '../logging/Log';
 import { CurrentSite } from '../site/CurrentSite';
 const LOG_TAG: string = '[ArkDO][Session]';
 
-export type SessionChangedListener = (version: number) => void;
+export type SessionChangeReason = 'refresh' | 'doh-settings';
+export type SessionChangedListener = (version: number, reason: SessionChangeReason) => void;
 
 // 与 sessionChanged 分开:拒签证据不能触发宿主重载,否则会在再次检查前被洗掉。
 export interface SessionRejectionEvidence {
@@ -37,7 +38,7 @@ export class SessionEventBus {
     };
   }
 
-  static notifySessionChanged(): number {
+  static notifySessionChanged(reason: SessionChangeReason = 'refresh'): number {
     SessionEventBus.currentVersion++;
     const version: number = SessionEventBus.currentVersion;
     const listeners: SessionChangedListener[] = [];
@@ -47,7 +48,7 @@ export class SessionEventBus {
     Log.i(`${LOG_TAG} session changed version=${version} listenerCount=${listeners.length}`);
     for (let index: number = 0; index < listeners.length; index++) {
       try {
-        listeners[index](version);
+        listeners[index](version, reason);
       } catch (error) {
         Log.i(`${LOG_TAG} listener failed version=${version} error=${JSON.stringify(error)}`);
       }

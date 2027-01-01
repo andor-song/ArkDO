@@ -13,10 +13,17 @@ interface CredentialRevision {
   size: number;
 }
 
-// 索引和内容都只存在 Asset Store。先写完整新版本，最后一次原子更新索引。
+interface UnresolvedPublication {
+  previous?: CredentialRevision;
+  candidate: CredentialRevision;
+}
+
+// 索引和内容仅由 Asset Store 持久化。先写完整新版本，最后一次原子更新索引。
 // 同进程的不同页面可能同时结束登录或注销，按调用顺序串行读写，避免回收仍在读的块。
 export class NativeCredentialVault {
   private static queue: Promise<void> = Promise.resolve();
+  // 补偿失败时只保留版本元数据；同一队列中的所有实例都不能激活已取消的候选版本。
+  private static unresolved: Map<string, UnresolvedPublication> = new Map();
   private readonly alias: string;
 
   constructor(domain: CredentialDomain, accountId: string) {
@@ -81,7 +88,8 @@ export class NativeCredentialVault {
 
   load(): Promise<string | undefined> {
     return this.enqueue(async (): Promise<string | undefined> => {
-      const info = await this.revision();
+      const pending = NativeCredentialVault.unresolved.get(this.alias);
+      const info = pending ? pending.previous : await this.revision();
       if (!info) return undefined;
       const data = new Uint8Array(info.size);
       for (let offset = 0; offset < info.size; offset += CHUNK_BYTES) {
@@ -102,40 +110,73 @@ export class NativeCredentialVault {
     }
   }
 
-  save(value: string): Promise<void> {
+  save(value: string, current?: () => boolean): Promise<void> {
     return this.enqueue(async (): Promise<void> => {
+      if (current && !current()) throw new Error('凭据所属会话已变化');
       const data = new util.TextEncoder().encodeInto(`${this.alias}\n${value}`);
       if (!value.length || data.length > MAX_BYTES) throw new Error('凭据大小无效');
-      const old = await this.revision();
+      const stored = await this.revision();
+      const pending = NativeCredentialVault.unresolved.get(this.alias);
+      const old = pending ? pending.previous : stored;
       const next: CredentialRevision = { id: util.generateRandomUUID(), size: data.length };
       let count = 0;
+      let published = false;
       try {
         for (let start = 0; start < data.length; start += CHUNK_BYTES) {
           await this.add(this.chunkAlias(next.id, count), data.slice(start, start + CHUNK_BYTES));
           count++;
         }
         const index = new util.TextEncoder().encodeInto(JSON.stringify(next));
-        if (old) {
+        if (current && !current()) throw new Error('凭据所属会话已变化');
+        if (stored) {
           const update: asset.AssetMap = new Map();
           update.set(asset.Tag.SECRET, index);
           await asset.update(this.query(this.alias), update);
         } else {
           await this.add(this.alias, index);
         }
+        published = true;
+        if (current && !current()) {
+          // 先隔离候选；即使撤回索引失败，后续读取仍使用之前提交的版本。
+          NativeCredentialVault.unresolved.set(this.alias, { previous: old, candidate: next });
+          if (old) {
+            const rollback: asset.AssetMap = new Map();
+            rollback.set(asset.Tag.SECRET, new util.TextEncoder().encodeInto(JSON.stringify(old)));
+            await asset.update(this.query(this.alias), rollback);
+          } else {
+            await asset.remove(this.query(this.alias));
+          }
+          NativeCredentialVault.unresolved.delete(this.alias);
+          throw new Error('凭据所属会话已变化');
+        }
+        NativeCredentialVault.unresolved.delete(this.alias);
       } catch (_) {
-        await this.discard(next.id, count);
+        // 未解决的索引仍可能引用 next，不能删除其分块。
+        if (NativeCredentialVault.unresolved.get(this.alias)?.candidate.id !== next.id) {
+          await this.discard(next.id, count);
+        }
         throw new Error('未能保存凭据');
+      } finally {
+        // 新索引写入成功后，先前隔离的候选才不可能再被索引引用。
+        if (published && pending) await this.discard(pending.candidate.id, Math.ceil(pending.candidate.size / CHUNK_BYTES));
       }
       if (old) await this.discard(old.id, Math.ceil(old.size / CHUNK_BYTES));
     });
   }
 
-  clear(): Promise<void> {
+  clear(current?: () => boolean): Promise<void> {
     return this.enqueue(async (): Promise<void> => {
-      const old = await this.revision();
-      if (!old) return;
-      try { await asset.remove(this.query(this.alias)); } catch (_) { throw new Error('未能注销本机凭据'); }
-      await this.discard(old.id, Math.ceil(old.size / CHUNK_BYTES));
+      if (current && !current()) return;
+      const stored = await this.revision();
+      const pending = NativeCredentialVault.unresolved.get(this.alias);
+      if ((!stored && !pending) || (current && !current())) return;
+      if (stored) {
+        try { await asset.remove(this.query(this.alias)); } catch (_) { throw new Error('未能注销本机凭据'); }
+      }
+      NativeCredentialVault.unresolved.delete(this.alias);
+      const old = pending ? pending.previous : stored;
+      if (old) await this.discard(old.id, Math.ceil(old.size / CHUNK_BYTES));
+      if (pending) await this.discard(pending.candidate.id, Math.ceil(pending.candidate.size / CHUNK_BYTES));
     });
   }
 }

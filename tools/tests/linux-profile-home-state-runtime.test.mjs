@@ -37,6 +37,16 @@ function method(source, name) {
 
 function load(name, names, globals) {
   const context = vm.createContext({ Log: { i() {}, w() {}, e() {} }, LOG_TAG: '', DIAG_TAG: '', clearTimeout() {}, ...globals });
+  if (name === 'ProfilePage') {
+    // The data-only harness does not call aboutToAppear, but it must still
+    // construct the real lifecycle field used by the production teardown.
+    for (const path of ['session/AppStateEventBus', 'credit/CreditReadLifecycle']) {
+      const source = readFileSync(new URL(`../../entry/src/main/ets/services/${path}.ets`, import.meta.url), 'utf8');
+      const className = path.split('/').at(-1);
+      const body = source.replace(/^import .*;\s*$/gm, '').replace(/^export /gm, '');
+      context[className] = vm.runInContext(stripTypeScriptTypes(`(() => {${body}\nreturn ${className};})()`, { mode: 'transform' }), context);
+    }
+  }
   const moduleState = sources[name].match(/^(?:let|const) privateComposerOwner\w*: number = \d+;/gm) || [];
   const enums = sources[name].match(/enum LdcEntryPhase \{[\s\S]*?\n\}/)?.[0] || '';
   const code = `${enums}\n${moduleState.join('\n')}\nclass Page {${names.map(n => method(sources[name], n)).join('\n')}}; Page`;
@@ -150,19 +160,25 @@ function profileFixture(name = 'UserProfilePage') {
     service[method] = username => { const task = deferred(); calls.push({ method, username, ...task }); return task.promise; };
   }
   const { Page, context } = load(name, ['loadProfileData', 'loadDetail', 'loadSummary', 'loadActivity', 'ensureLikedLoaded',
-    'resetProfileData', 'resetLdcEntry', 'aboutToDisappear', 'openPrivateMessage', 'closePrivateComposer', 'releasePrivateComposerOwner'], {
+    'aboutToAppear', 'openRelationSheet', 'closeRelationSheet', 'consumeOverlayBack',
+    'resetProfileData', 'resetLdcEntry', 'pauseLdcEntry', 'aboutToDisappear', 'openPrivateMessage', 'closePrivateComposer', 'releasePrivateComposerOwner',
+    'privateRecipientId', 'ProfileMessage'], {
     UserProfileCache: { getDetail: () => undefined, getSummary: () => undefined, getActivity: () => undefined,
       setDetail: (u, v) => cache.set(`detail:${u}`, v), setSummary: (u, v) => cache.set(`summary:${u}`, v), setActivity: (u, v) => cache.set(`activity:${u}`, v) },
     UserProfileService: class { constructor() { return service; } }, UserRelationService: class {},
     friendlyFailure: () => '加载失败，请重试', AppStorage: { setOrCreate: (k, v) => storage.set(k, v) },
-    PROFILE_PM_VISIBLE_KEY: 'pm-visible', LoginGate: { ensureLoggedIn: () => true }, Curve: { EaseOut: 1 }
+    PROFILE_PM_VISIBLE_KEY: 'pm-visible', LoginGate: { ensureLoggedIn: () => true }, Curve: { EaseOut: 1 },
+    TransitionEffect: { OPACITY: { animation() {} } }, promptToast() {},
+    PrivateMessageComposePage: props => { storage.set('pm', props); return { transition() {} }; }
   });
   function make() {
     return Object.assign(new Page(), { username: 'alice', loadedUsername: '', loadedProfileUsername: '', profileEpoch: 0,
       profileDetail: undefined, summary: undefined, summaryStats: undefined, recentActivity: [], likedActivity: [],
       detailLoading: false, detailFailed: false, summaryLoading: false, summaryFailed: false,
       activityLoading: false, activityFailed: false, activityLoaded: false, likedLoading: false, likedFailed: false, likedLoaded: false,
-      privateComposerOwnerId: 0, showPrivateComposer: false,
+      privateComposerOwnerId: 0, showPrivateComposer: false, seedUserId: 42, isRouteActive: () => true,
+      ...(name === 'ProfilePage' ? { ldcLifecycle: new context.CreditReadLifecycle(), ldcGeneration: 0,
+        ldcLoading: false, ldcStale: false, ldcActive: false } : {}),
       loadCategories() {}, syncRelationState() {}, getUIContext: () => ({ animateTo: (_o, callback) => callback() }) });
   }
   const page = make();
@@ -326,4 +342,67 @@ test('UserProfile disposal only clears the PM marker owned by that instance', ()
   assert.equal(view.storage.get('pm-visible'), true, 'older owner cannot clear a later composer');
   second.aboutToDisappear?.();
   assert.equal(view.storage.get('pm-visible'), false, 'the active owner must clear its marker');
+});
+
+test('profile Back dismisses the foreground relation panel without touching the PM under it', () => {
+  const { page, storage } = profileFixture(); let back, prompts = 0;
+  page.registerOverlayBack = handler => { back = handler; return () => { back = undefined; }; };
+  page.aboutToAppear(); page.openPrivateMessage();
+  page.ProfileMessage(page.privateComposerOwnerId, page.username, page.privateRecipientId());
+  storage.get('pm').registerBack(() => prompts++);
+  page.openRelationSheet(); assert.equal(page.showRelationSheet, true);
+  assert.equal(back?.() ?? false, true); assert.equal(page.showRelationSheet, false); assert.equal(prompts, 0);
+  assert.equal(back(), true); assert.equal(prompts, 1);
+  storage.get('pm').onBack(); assert.equal(back(), false);
+  page.aboutToDisappear(); assert.equal(back, undefined);
+});
+
+test('a covered private editor cannot close but resumes after a second editor leaves', () => {
+  const v = profileFixture(), first = v.page, second = v.make(); let top = first;
+  const open = page => {
+    page.isRouteActive = () => top === page;
+    page.openPrivateMessage(); page.ProfileMessage(page.privateComposerOwnerId, page.username, page.privateRecipientId());
+    return v.storage.get('pm');
+  };
+  const a = open(first); top = second;
+  a.onBack(); assert.equal(first.showPrivateComposer, true);
+  const b = open(second); assert.equal(a.isRouteActive(), false); assert.ok(b.isRouteActive());
+  b.onBack(); top = first;
+  assert.ok(a.isRouteActive()); assert.equal(v.storage.get('pm-visible'), true);
+  second.aboutToDisappear(); b.onBack(); assert.ok(a.isRouteActive());
+  a.onBack(); assert.equal(v.storage.get('pm-visible'), false);
+});
+
+test('closing the newest private overlay first preserves the older draft marker', () => {
+  const v = profileFixture(), second = v.make();
+  v.page.openPrivateMessage(); second.openPrivateMessage(); second.aboutToDisappear();
+  assert.equal(v.storage.get('pm-visible'), true);
+  v.page.aboutToDisappear(); assert.equal(v.storage.get('pm-visible'), false);
+});
+
+test('UserProfile never opens an unbound message for an unknown or changed identity', () => {
+  const { page } = profileFixture(); page.seedUserId = 0; page.openPrivateMessage();
+  assert.equal(page.showPrivateComposer, false);
+  page.profileDetail = { id: 42, username: 'carol' }; page.openPrivateMessage();
+  assert.equal(page.showPrivateComposer, false);
+  page.seedUserId = 7; page.profileDetail = { id: 42, username: 'alice' }; page.openPrivateMessage();
+  assert.equal(page.showPrivateComposer, false);
+});
+
+test('UserProfile delegates back and identity to the current private draft only', () => {
+  const { page, storage } = profileFixture(); let backs = 0;
+  const open = () => {
+    page.openPrivateMessage(); assert.ok(page.showPrivateComposer);
+    assert.ok(page.ProfileMessage, 'the profile must host the protected editor');
+    page.ProfileMessage(page.privateComposerOwnerId, page.username, page.privateRecipientId());
+    return storage.get('pm');
+  };
+  const first = open(); assert.equal(first.fixedRecipientId, 42); assert.equal(first.initialRecipient, 'alice');
+  assert.ok(page.consumeOverlayBack()); assert.ok(page.showPrivateComposer, 'mounting editor cannot be discarded');
+  first.registerBack(() => backs++); page.consumeOverlayBack();
+  assert.equal(backs, 1); assert.ok(page.showPrivateComposer); first.onBack();
+  const second = open(); first.onBack(); assert.equal(first.isRouteActive(), false);
+  assert.ok(second.isRouteActive()); assert.ok(second.matchesRecipient());
+  page.profileDetail = { id: 43, username: 'alice' }; assert.equal(second.matchesRecipient(), false);
+  second.onBack(); assert.equal(page.showPrivateComposer, false);
 });

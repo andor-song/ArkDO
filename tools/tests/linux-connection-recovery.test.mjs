@@ -1,326 +1,290 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
-import { stripTypeScriptTypes } from 'node:module';
 import test from 'node:test';
-import vm from 'node:vm';
-import { lower, uiFixture } from './helpers/arkui-vm.mjs';
+import { rootSheetDisappear, lower, method, readEts, uiFixture } from './helpers/arkui-vm.mjs';
+import { nativeRootRuntime, plain } from './helpers/native-root-runtime.mjs';
 
-const rootUrl = new URL('../../entry/src/main/ets/', import.meta.url);
-const read = path => readFileSync(new URL(path, rootUrl), 'utf8');
-const homeSource = read('views/pages/HomePage.ets');
-const rootSource = read('views/pages/RootTabPage.ets');
-const loadStateSource = read('views/components/LoadStateView.ets');
+const rootSource = readEts('views/pages/RootTabPage');
+const homeSource = readEts('views/pages/HomePage');
 const settle = () => new Promise(resolve => setImmediate(resolve));
 
-function closing(source, start, open = '{', close = '}') {
-  let depth = 0, quote = '', comment = '';
-  for (let i = start; i < source.length; i++) {
-    const char = source[i], next = source[i + 1];
-    if (comment === '//') { if (char === '\n') comment = ''; continue; }
-    if (comment === '/*') { if (char === '*' && next === '/') { comment = ''; i++; } continue; }
-    if (quote) { if (char === '\\') i++; else if (char === quote) quote = ''; continue; }
-    if (char === '/' && (next === '/' || next === '*')) { comment = char + next; i++; }
-    else if (['"', "'", '`'].includes(char)) quote = char;
-    else if (char === open) depth++;
-    else if (char === close && --depth === 0) return i;
-  }
-  throw new Error(`Unbalanced source at ${start}`);
-}
-function method(source, name) {
-  const match = new RegExp(`^  (?:private |public )?(?:async )?${name}\\(`, 'm').exec(source);
-  if (!match) return '';
-  const brace = source.indexOf('{', match.index);
-  return source.slice(match.index, closing(source, brace) + 1);
-}
-function lowerBuilders(source) {
-  const edits = [];
-  for (const match of source.matchAll(/\b(?:Column|Row|NavDestination)\(/g)) {
-    const open = match.index + match[0].length - 1, end = closing(source, open, '(', ')');
-    const block = end + 1 + source.slice(end + 1).match(/^\s*/)[0].length;
-    if (source[block] !== '{') continue;
-    const last = closing(source, block);
-    edits.push([end, block + 1, `${source.slice(open + 1, end).trim() ? ', ' : ''}() => {`], [last, last + 1, '})']);
-  }
-  for (const [start, end, replacement] of edits.sort((a, b) => b[0] - a[0])) source = source.slice(0, start) + replacement + source.slice(end);
-  return source;
+function load(f, path, names, source = readEts(path)) {
+  source = source.replace(/^import\s+[\s\S]*?\s+from\s+['"][^'"]+['"];\s*$/gm, '')
+    .replace(/^export /gm, '').replace(/^@Observed\s*$/gm, '');
+  Object.assign(f.context, f.run(`(() => { ${source}; return { ${names.join(', ')} }; })()`));
 }
 
-// Execute the real Root/Home Builders, lifecycle methods and SessionEventBus.
-// Only native UI primitives, Web transport and unrelated metadata/session I/O are
-// replaced. Tests target reload dispatch, rendered controls, routes and list data.
-function fixture({ holdRestore = false } = {}) {
-  const visible = [], controls = [], routes = [], requests = [], observed = new Set(), responses = [];
-  let canFetch = false, hostReloads = 0, manualChallenges = 0;
-  const restores = [], sessionChecks = [], jar = { session: 'cold' };
-  const chain = target => new Proxy({}, { get: (_o, key) => (...args) => {
-    if (target && key === 'onClick') target.click = args[0];
-    return chain(target);
-  } });
-  const component = (...args) => { if (typeof args.at(-1) === 'function') args.at(-1)(); return chain(); };
-  const site = { get isLinuxDo() { return this.isConfigured && this.baseUrl === 'https://linux.do'; }, isConfigured: true, baseUrl: 'https://linux.do', epoch: 1, isCurrentEpoch: epoch => epoch === site.epoch };
-  const context = vm.createContext({
-    NetworkErrorCode: { CHALLENGE_REQUIRED: 'challenge_required' },
-    Log: { i() {}, w() {}, e() {} }, LOG_TAG: '', DIAG_TAG: '', CurrentSite: site, RootSheet: { CHALLENGE: 'verify' },
-    EmojiCatalogService: { ensureLoaded() {} },
-    LoginGate: { ensureLoggedIn() { routes.push({ name: 'login' }); } },
-    AuthTokenStore: { restoreIntoCookieJar() {
-      const epoch = site.epoch;
-      let resolve;
-      const gate = new Promise(done => { resolve = done; });
-      restores.push({ epoch, resolve });
-      if (!holdRestore) resolve();
-      return gate.then(() => { if (site.isCurrentEpoch(epoch)) jar.session = `backup:${epoch}`; });
-    } },
-    $r: value => value, Column: component, Row: component, NavDestination: component, Image: component,
-    SafeAreaType: { SYSTEM: 1 }, SafeAreaEdge: { BOTTOM: 1 }, FlexAlign: { Center: 1 }, TextAlign: { Center: 1 },
-    FontWeight: { Medium: 1 }, Color: { Transparent: 0 }, HitTestMode: { Transparent: 1 },
-    Text: value => { visible.push(value); return chain(); }, LoadingProgress: () => { visible.push('spinner'); return chain(); },
-    Button: label => { const button = { label }; controls.push(button); return chain(button); },
-    ChallengeRecoveryState: { IDLE: 0, RESOLVING: 1, COOLDOWN: 2 },
-    ChallengeRecoveryEventBus: { requestManual: () => manualChallenges++ },
-    NavPathInfo: class { constructor(name, param) { this.name = name; this.param = param; } },
-    partitionPinnedFirst: rows => rows, cloneTopicListQuery: query => ({ ...query }),
-    emptyStateForFeed: () => ({ title: 'empty', subtitle: '' }), friendlyFailure: () => '加载失败，请重试', rawFailure: () => 'offline',
-    TopicService: class { getQueryPage(query, page) {
-      requests.push({ query: { ...query }, page });
-      if (responses.length) return Promise.resolve(responses.shift());
-      return Promise.resolve({ success: true, statusCode: 200, data: { topics: [{ id: 42 }], hasMore: false } });
-    } }
-  });
-  const run = code => vm.runInContext(stripTypeScriptTypes(code, { mode: 'transform' }), context);
-  run(read('navigation/AppRoutes.ets').replace(/^import .*;\s*$/gm, '').replace(/^export /gm, ''));
-  const bus = run(read('services/session/SessionEventBus.ets').replace(/^import .*;\s*$/gm, '').replace(/^export /gm, '') + '\nSessionEventBus');
-  const LoadState = run(`class LoadState { ${['build', 'ManualVerifyButton', 'EmptyContent', 'onManualVerify'].map(name => lowerBuilders(method(loadStateSource, name))).join('\n')} }; LoadState`);
-  context.LoadStateView = props => {
-    const state = Object.assign(new LoadState(), { accent: { color: '#1264C5' }, recoveryState: 0, isLoading: false, showRetry: false,
-      requiresChallenge: false, showManualVerify: false, emptyTitle: '', emptySubtitle: '', message: '', loadingText: '' }, props);
-    state.build(); return chain();
+function networkPage(f, root) {
+  const start = rootSource.indexOf('} else if (name === AppRouteName.NETWORK_SETTINGS) {');
+  const end = rootSource.indexOf('} else if (name === AppRouteName.TOPIC_LIST_STYLE_SETTINGS)', start);
+  assert.ok(start >= 0 && end > start, 'the registered native network destination exists');
+  const body = rootSource.slice(rootSource.indexOf('{', start) + 1, end);
+  let props;
+  f.context.NetworkSettingsPage = value => { props = value; return f.component('NetworkSettingsPage')(); };
+  f.run(`(function() { ${lower(body)} })`).call(root);
+  assert.ok(props);
+  return props;
+}
+
+// The JsonNetworkClient port is controlled here: real TopicService parses its
+// JSON and real Home consumes it. These are UI/query/retry tests, not proof of
+// DNS, native credentials, or RCP. Guest transport is covered separately in
+// native-guest-challenge-ui; native identity races in native-root-*. No hidden
+// host, Cookie restore, or business-method no-op is required by this fixture.
+function fixture(t) {
+  const routes = [], requests = [], pending = [], logins = [], manual = [];
+  const storage = new Map();
+  const settings = new Map([['doh_enabled', false], ['doh_active_id', 'builtin-edge']]);
+  const hostContext = { filesDir: '/test-sandbox' };
+  const store = {
+    getSync: (key, fallback) => settings.has(key) ? settings.get(key) : fallback,
+    hasSync: key => settings.has(key),
+    putSync: (key, value) => settings.set(key, value),
+    deleteSync: key => settings.delete(key),
+    flushSync() {}
   };
-  const Root = run(`class Root { ${['HomeRoot', 'handleArkWebReady', 'handleArkWebLoadFailed', 'reloadHostForDoh', 'retryHostConnection', 'popNavigation', 'restoreAuthCookies', 'openChallengeSheet', 'handleChallengeRequired', 'onLocalSettingsPage'].map(name => lowerBuilders(method(rootSource, name))).join('\n')} }; Root`);
-  const bridge = { canFetch: () => canFetch, markHostReloading: () => { canFetch = false; }, setDownloadContext() {} };
-  const state = Object.assign(new Root(), {
-    bridge, activeRoot: true, isArkWebReady: true, hostLoadFailed: true, isHostConnecting: false, hostReadyEpoch: 0,
-    hostReadySequence: 0, authRestoreSiteEpoch: -1, authRestoreTask: undefined,
-    currentUser: undefined, sidebarTags: [], sidebarCategoryIds: [], profileSwipeActive: false,
-    getAnonymousUser: () => ({ id: 0, username: '' }), getUIContext: () => ({ getHostContext: () => undefined }),
-    hostContext: () => undefined, checkCurrentUser: () => sessionChecks.push(site.epoch), recheckSessionIfNeeded() {},
-    navPathStack: { pushPath: route => routes.push(route), pop: () => routes.pop(), getAllPathName: () => routes.map(r => r.name) }
+  const f = uiFixture({ LOG_TAG: '', DIAG_TAG: '', Log: { i() {}, e() {} },
+    preferences: { getPreferencesSync(context, options) {
+      assert.equal(context, hostContext); assert.equal(options.name, 'app_settings'); return store;
+    } },
+    AppStorage: { get: key => storage.get(key), setOrCreate: (key, value) => storage.set(key, value) },
+    AppConstants: { APP_NAME: '邻度', BASE_URL: 'https://linux.do' },
+    TextAlign: { Center: 1 }, HitTestMode: { Transparent: 1 },
+    CurrentSite: { isLinuxDo: true },
+    NavPathInfo: class { constructor(name, param) { Object.assign(this, { name, param }); } }
   });
-  const reactive = new Set([...rootSource.matchAll(/@State[^\n]*?\b(?:private )?(\w+)(?:\??):/g)].map(match => match[1]));
-  const root = new Proxy(state, { get(target, key) { if (reactive.has(key)) observed.add(key); return target[key]; } });
+  for (const [path, names] of [
+    ['navigation/AppRoutes', ['AppRouteName', 'buildNetworkSettingsRouteParam', 'buildDohSettingsRouteParam']],
+    ['services/network/PublicDnsPolicy', ['validDohEndpoint']],
+    ['services/network/DohProfiles', ['DohProfiles', 'DohResolveMode', 'PREF_KEY_SERVERS', 'PREF_KEY_ENABLED',
+      'PREF_KEY_ACTIVE_ID', 'PREF_KEY_MODE', 'DOH_EDGE_ID', 'DOH_EDGE_URL', 'DOH_BUILTIN_ID',
+      'DOH_BUILTIN_URL', 'DOH_ALI_ID', 'DOH_360_ID', 'DOH_DNSPOD_ID', 'DOH_FRESH_DEFAULT_ID']],
+    ['services/network/DohResolver', ['DohResolver']],
+    ['services/network/DohManager', ['DohManager']],
+    ['services/network/NetworkTypes', ['ChallengeState', 'NetworkErrorCode', 'NetworkFailureKind']],
+    ['services/network/NetworkResults', ['unexpectedResponse', 'forwardFailure']],
+    ['services/network/UserFacingError', ['friendlyFailure', 'rawFailure']],
+    ['services/session/LoginGate', ['LoginGate']],
+    ['services/site/FeedPrefs', ['FeedKey', 'FeedPrefs']],
+    ['services/topic/TopicListQuery', ['buildTopicListPath', 'topicListPrimaryTitle', 'emptyStateForFeed']],
+    ['services/topic/TopicOrdering', ['partitionPinnedFirst']],
+    ['services/topic/TopicDataSource', ['TopicDataSource']],
+    ['services/site/CategoryIndex', ['CategoryIndex']],
+    ['services/topic/TopicService', ['TopicService']],
+    ['models/Topic', ['Topic']],
+    ['services/challenge/ChallengeRecoveryEventBus', ['ChallengeRecoveryEventBus', 'ChallengeRecoveryState']]
+  ]) load(f, path, names);
+  const bridge = {
+    canFetch: () => true,
+    getJson(path) {
+      requests.push(path);
+      return new Promise(resolve => pending.push(resolve));
+    }
+  };
+  f.context.LoginGate.subscribe(() => logins.push('login'));
+  f.context.ChallengeRecoveryEventBus.subscribeManual(() => manual.push('manual'));
+  const Root = f.run(`class Root {
+    ${['HomeRoot', 'getAnonymousUser', 'onLocalSettingsPage', 'popNavigation', 'recheckSessionIfNeeded',
+      'checkCurrentUser', 'checkNativeCurrentUser'].map(name => method(rootSource, name)).join('\n')}
+  }; Root`);
+  const root = Object.assign(new Root(), {
+    hostContext: () => hostContext, bridge, activeRoot: true, nativeSessionMode: true, nativeGuest: true, currentUser: undefined,
+    lastSessionCheckFailed: false, isCheckingSession: false, hasCheckedSession: true,
+    isArkWebReady: true, hostReadyEpoch: 1, hostLoadFailed: false, isHostConnecting: false,
+    navPathStack: { pushPath: path => routes.push(path), pop: () => routes.pop(),
+      getAllPathName: () => routes.map(route => route.name) }
+  });
+  const LoadState = f.run(`class LoadState {
+    ${['build', 'ManualVerifyButton', 'EmptyContent', 'onManualVerify']
+      .map(name => lower(method(readEts('views/components/LoadStateView'), name))).join('\n')}
+  }; LoadState`);
+  f.context.LoadStateView = props => {
+    Object.assign(new LoadState(), { accent: { color: '#1264c5' },
+      recoveryState: f.context.ChallengeRecoveryState.IDLE, emptyTitle: '', emptySubtitle: '', loadingText: '' }, props).build();
+    return f.component('LoadStateView')();
+  };
+  // This is the real empty-list branch, not a parallel copy of its UI policy.
   const emptyStart = homeSource.indexOf('      if (this.topics.length === 0) {', homeSource.indexOf('private HomeMainContent'));
-  const empty = homeSource.slice(emptyStart, closing(homeSource, homeSource.indexOf('{', emptyStart)) + 1);
-  const Home = run(`class Home { RenderEmpty() { ${lowerBuilders(empty)} }
-    ${['HostConnectionState', 'emptySubtitleForFeed', 'refreshLatestTopics', 'fetchTopicPage', 'handleSessionChanged',
-      'handleHostReadyEpoch', 'runPendingSessionRefresh'].map(name => lowerBuilders(method(homeSource, name))).join('\n')} }; Home`);
+  const emptyEnd = homeSource.indexOf('\n\n      // 悬浮按钮:', emptyStart);
+  assert.ok(emptyStart >= 0 && emptyEnd > emptyStart);
+  const Home = f.run(`class Home { RenderEmpty() { ${lower(homeSource.slice(emptyStart, emptyEnd))} }
+    ${['HostConnectionState', 'emptySubtitleForFeed', 'currentFeedTitle', 'refreshLatestTopics', 'fetchTopicPage',
+      'loadSiteMetadataIfNeeded', 'runPendingSessionRefresh', 'runPendingIncomingRefresh', 'challengeActionGuard']
+      .map(name => lower(method(homeSource, name))).join('\n')}
+  }; Home`);
   const home = Object.assign(new Home(), {
-    accent: { color: '#1264C5', fill: '#1264C5' },
-    bridge, pageActive: true, topics: [], listQuery: { filter: 'unread', categoryId: 8, tag: 'harmony' },
-    draftQuery: { filter: 'unread', categoryId: 8, tag: 'harmony' }, listQueryEpoch: 0, listRequestEpoch: 0,
-    loadFailed: true, isInitialLoading: false, isRefreshing: false, isLoadingMore: false, isLoadingIncoming: false,
-    requiresChallenge: false, listMessage: '连接服务器失败，请重试', pendingSessionRefresh: false, pendingListRefresh: false,
-    handledSessionVersion: 0, topicListVersion: 0, hostReadyEpoch: 0, hostLoadFailed: false, isHostConnecting: false,
-    loadSiteMetadataIfNeeded() {}, onSessionRecheck() {}, checkVersionAnnouncement() {}, runPendingIncomingRefresh() {},
-    clearIncomingTopicsState() {}, currentFeedTitle: () => '未读', topicDataSource: { reset() {} }
+    bridge, pageActive: true, topics: [], listQuery: { filter: 'unread',
+      category: { id: 8, slug: 'harmony', name: '鸿蒙' }, tag: { name: 'arkui' } },
+    categoryState: 'ready', categoryIndex: new f.context.CategoryIndex(), categoryEpoch: 0,
+    listQueryEpoch: 0, listRequestEpoch: 0, topicListVersion: 0,
+    isInitialLoading: false, isRefreshing: false, isLoadingMore: false, isLoadingIncoming: false,
+    pendingSessionRefresh: false, pendingListRefresh: false, pendingIncomingRefresh: false,
+    loadFailed: true, requiresChallenge: false, offerNetworkSettings: false, offerLogin: false, offerGuestWebPage: false,
+    listMessage: '连接服务器失败，请重试', accent: { color: '#1264c5', fill: '#1264c5' },
+    topicDataSource: new f.context.TopicDataSource(), pinnedCollapsed: false
   });
-  context.HomePage = props => { Object.assign(home, props); return chain(); };
-  function render() { root.HomeRoot(); visible.length = 0; controls.length = 0; home.RenderEmpty(); return { visible, controls }; }
-  bus.subscribe(() => hostReloads++); // Transport subscription boundary: each event starts one actual host load.
-  bus.subscribe(version => home.handleSessionChanged(version));
-  const homeReactive = new Set([...homeSource.matchAll(/@Prop[^\n]*?\b(\w+)(?:\??):/g)].map(match => match[1]));
-  function reactiveRender() { for (const key of ['hostLoadFailed', 'isHostConnecting', 'hostReadyEpoch']) if (observed.has(key) && homeReactive.has(key)) home[key] = root[key]; visible.length = 0; controls.length = 0; home.RenderEmpty(); }
-  function networkPage() {
-    const start = rootSource.indexOf('} else if (name === AppRouteName.NETWORK_SETTINGS) {');
-    const brace = rootSource.indexOf('{', start);
-    const body = rootSource.slice(brace + 1, closing(rootSource, brace));
-    let props; context.NetworkSettingsPage = value => { props = value; return chain(); };
-    run(`(function() { ${lowerBuilders(body)} })`).call(root);
-    return props;
+  f.context.HomePage = props => {
+    const { nativeGuest, ...otherProps } = props;
+    Object.assign(home, otherProps);
+    Object.defineProperty(home, 'nativeGuest', { configurable: true, get: () => root.nativeGuest });
+    return f.component('HomePage')();
+  };
+  function render() {
+    f.nodes.length = 0; root.HomeRoot(); home.RenderEmpty();
+    return f.nodes.filter(node => node.name === 'Button');
   }
-  render();
-  return { root, home, site, jar, restores, sessionChecks, render, reactiveRender, networkPage, controls, visible, requests, routes, responses,
-    ready: async () => { canFetch = true; await root.handleArkWebReady(); root.HomeRoot(); home.handleHostReadyEpoch(); await settle(); },
-    setCanFetch: value => { canFetch = value; }, hostReloads: () => hostReloads, manualChallenges: () => manualChallenges };
+  function answer(response) { assert.ok(pending.length, 'a list request is pending'); pending.shift()(response); }
+  async function reply(response) {
+    const task = home.refreshLatestTopics(); answer(response); await task; await settle(); return render();
+  }
+  const buttons = render();
+  t.after(() => assert.equal(pending.length, 0, 'no hidden extra list request or automatic retry'));
+  return { ...f, root, home, settings, routes, requests, pending, logins, manual, buttons, render, reply, answer,
+    networkPage: () => networkPage(f, root) };
 }
 
-test('background verification cannot cover local settings; explicit verification and foreground topics still work', () => {
-  const { root, routes, networkPage } = fixture();
-  const calls = [];
-  root.challengeRecovery = { handleChallengeSignal: () => calls.push('start'), notifySheetDismissed: () => calls.push('defer') };
-  root.handledChallengeVersion = 0;
-  root.isSheetVisible = false;
-  root.handleChallengeRequired({ version: 1 });
-  routes.push({ name: 'settings' });
-  root.openChallengeSheet(); // Home started the request before we opened Settings.
-  assert.equal(root.isSheetVisible, false);
-  root.handleChallengeRequired({ version: 2 });
-  assert.deepEqual(calls, ['start', 'defer']);
-  routes.push({ name: 'networkSettings' });
-  networkPage().onActiveChallenge();
-  assert.equal(root.isSheetVisible, true);
-  root.isSheetVisible = false;
-  routes.push({ name: 'topicDetail' });
-  root.handleChallengeRequired({ version: 3 });
-  root.openChallengeSheet();
-  assert.equal(root.isSheetVisible, true);
-  assert.deepEqual(calls, ['start', 'defer', 'start']);
+const success = () => ({ success: true, statusCode: 200, challengeState: 'none',
+  data: JSON.stringify({ users: [], topic_list: { topics: [{ id: 42, title: 'Native topic', posts_count: 1 }], more_topics_url: null } }) });
+const failure = (statusCode, error = {}) => ({ success: false, statusCode, challengeState: 'none',
+  error: { code: 'network_error', message: 'failed', requiresChallenge: false, ...error } });
+const labels = buttons => buttons.map(button => button.args[0]);
+const click = (buttons, label) => {
+  const button = buttons.find(node => node.args[0] === label); assert.ok(button, `${label} is rendered`); button.props.onClick();
+};
+
+// Break caught: a background native challenge must not start recovery I/O or
+// cover local settings; only the user's explicit action opens verification.
+test('background challenge shields local settings while explicit verification and foreground topics remain reachable', async t => {
+  const f = await nativeRootRuntime(t);
+  const routes = [];
+  f.page.navPathStack = { getAllPathName: () => routes, pop: () => routes.pop() };
+  f.page.handleChallengeRequired({ version: 1, source: 'native-read', statusCode: 403, challengeState: 'required' });
+  assert.equal(f.page.isSheetVisible, false);
+  assert.equal(f.context.ChallengeRecoveryEventBus.getCurrentState(), f.context.ChallengeRecoveryState.DISMISSED);
+  routes.push('settings'); f.page.openChallengeSheet();
+  assert.equal(f.page.isSheetVisible, false);
+  f.page.handleChallengeRequired({ version: 2, source: 'native-read', statusCode: 403, challengeState: 'required' });
+  assert.equal(f.page.isSheetVisible, false);
+  routes.push('networkSettings'); networkPage(f, f.page).onActiveChallenge();
+  assert.equal(f.page.isSheetVisible, true); assert.equal(f.page.activeSheet, f.context.RootSheet.CHALLENGE);
+  f.page.isSheetVisible = false; rootSheetDisappear(f)(); routes.push('topicDetail');
+  f.page.handleChallengeRequired({ version: 3, source: 'native-read', statusCode: 403, challengeState: 'required' });
+  f.page.openChallengeSheet();
+  assert.equal(f.page.isSheetVisible, true);
+  assert.equal(f.recovery.reloads, 0); assert.equal(f.recovery.windows, 0);
+  assert.equal(f.timers.size, 0); assert.deepEqual(f.wire, []); assert.deepEqual(f.web, []);
 });
 
-// A return to Home.refreshLatestTopics-only would leave the reload count at zero.
-test('failed-host retry dispatches a reload, renders waiting and coalesces repeated taps', async () => {
-  const s = fixture();
-  const retry = s.controls.find(button => /重试|重新连接/.test(button.label));
-  assert.ok(retry, 'failed connection offers a retry');
-  retry.click(); retry.click(); await settle();
-  assert.equal(s.hostReloads(), 1, 'retry must reach the host reload event, even without an executor');
-  s.reactiveRender();
-  assert.ok(s.visible.includes('spinner'), 'waiting must be visible through reactive Root props');
-  assert.ok(s.visible.some(value => typeof value === 'string' && /连接/.test(value)));
-  assert.ok(!s.controls.some(button => /重试|重新连接/.test(button.label)), 'waiting removes duplicate retry control');
-  assert.equal(s.requests.length, 0);
+// Break caught: dropping the in-flight guard sends twice; resetting scope on
+// retry requests the wrong list; an error-only spinner leaves no feedback.
+test('native list retry preserves the filtered query, renders waiting and coalesces repeated taps', async t => {
+  const f = fixture(t); const retry = f.buttons.find(button => button.args[0] === '重试');
+  retry.props.onClick(); retry.props.onClick();
+  assert.deepEqual(f.requests, ['/tags/c/harmony/8/arkui/l/unread.json']);
+  assert.equal(f.home.isInitialLoading, true);
+  assert.ok(f.render().every(button => button.args[0] !== '重试'));
+  assert.ok(f.nodes.some(node => node.name === 'LoadingProgress'));
+  f.answer(success()); await settle();
+  assert.equal(f.home.loadFailed, false); assert.equal(f.home.topics[0]?.id, 42);
+  assert.equal(f.home.topicDataSource.getData(0).id, 42);
+  assert.deepEqual(f.requests, ['/tags/c/harmony/8/arkui/l/unread.json']);
+  assert.deepEqual(f.routes, []);
 });
 
-// The former isArkWebReady early return swallows the second failure forever.
-test('a repeated attempt failure becomes retryable after the UI was already unlocked', async () => {
-  const s = fixture(); s.controls.find(button => /重试|重新连接/.test(button.label)).click();
-  s.root.handleArkWebLoadFailed(); s.reactiveRender();
-  assert.equal(s.root.hostLoadFailed, true); assert.equal(s.root.isHostConnecting, false);
-  s.controls.find(button => /重试|重新连接/.test(button.label)).click(); await settle();
-  assert.equal(s.hostReloads(), 2, 'second attempt must be dispatched after the first failed');
+test('a failed native retry becomes retryable again and the next explicit retry succeeds', async t => {
+  const f = fixture(t);
+  click(f.buttons, '重试'); f.answer(failure(503)); await settle();
+  assert.equal(f.home.isInitialLoading, false); assert.equal(f.home.loadFailed, true);
+  click(f.render(), '重试'); f.answer(success()); await settle();
+  assert.equal(f.home.topics[0]?.id, 42); assert.equal(f.home.loadFailed, false);
+  assert.deepEqual(f.requests, Array(2).fill('/tags/c/harmony/8/arkui/l/unread.json'));
 });
 
-test('host success clears connection failure and loads the current filtered list', async () => {
-  const s = fixture(); s.controls.find(button => /重试|重新连接/.test(button.label)).click();
-  await s.ready();
-  assert.equal(s.root.hostLoadFailed, false); assert.equal(s.root.isHostConnecting, false);
-  assert.equal(s.home.loadFailed, false); assert.equal(s.home.topics[0]?.id, 42);
-  assert.deepEqual(s.requests, [{ query: { filter: 'unread', categoryId: 8, tag: 'harmony' }, page: 0 }]);
-  s.render(); assert.ok(!s.controls.some(button => button.label === '网络设置'));
+test('a later empty-list failure after native success still renders a retry control', async t => {
+  const f = fixture(t); await f.reply(success()); f.home.topics = [];
+  const buttons = await f.reply(failure(503));
+  assert.equal(f.home.loadFailed, true); assert.deepEqual(labels(buttons), ['重试']);
+  assert.equal(f.requests.length, 2); assert.deepEqual(f.routes, []);
 });
 
-// Root must observe failure after a successful attempt, not just during cold start.
-test('a new failure after readiness is rendered through reactive props', async () => {
-  const s = fixture(); await s.ready(); s.home.topics = []; s.render();
-  s.setCanFetch(false); s.root.handleArkWebLoadFailed(); s.reactiveRender();
-  assert.equal(s.root.hostLoadFailed, true);
-  assert.ok(s.controls.some(button => button.label === '网络设置'));
+test('connection settings uses the native route and Back retains the current query without network I/O', t => {
+  const f = fixture(t); f.root.hostLoadFailed = true;
+  const before = plain(f.home.listQuery);
+  click(f.render(), '网络设置'); assert.equal(f.routes.at(-1)?.name, 'networkSettings');
+  f.networkPage().onBack(); assert.equal(f.routes.length, 0);
+  assert.deepEqual(plain(f.home.listQuery), before); assert.deepEqual(f.requests, []); assert.deepEqual(f.logins, []);
 });
 
-test('connection settings uses the native route and Back retains the current query', () => {
-  const s = fixture(); const before = { ...s.home.listQuery };
-  const button = s.controls.find(button => button.label === '网络设置');
-  assert.ok(button, 'connection failure has a native network settings action'); button.click();
-  assert.equal(s.routes[0]?.name, 'networkSettings');
-  const settings = s.networkPage(); settings.onBack();
-  assert.equal(s.routes.length, 0); assert.deepEqual(s.home.listQuery, before);
-  assert.equal(s.hostReloads(), 0, 'opening and closing settings alone must not reload');
-});
-
-test('ordinary server failure retries list data without reloading the host', async () => {
-  const s = fixture(); s.root.hostLoadFailed = false; s.setCanFetch(true); s.render();
-  s.controls.find(button => /重试/.test(button.label)).click(); await settle();
-  assert.equal(s.hostReloads(), 0); assert.equal(s.home.topics[0]?.id, 42);
-  assert.ok(!s.controls.some(button => button.label === '网络设置'));
-});
-
-test('native guest gets network recovery only for network errors, and login on explicit access denial', async () => {
-  const s = fixture(); s.root.hostLoadFailed = false; s.root.nativeGuest = true; s.setCanFetch(true); s.render();
-  for (const [statusCode, suggestNetworkSettings, label] of [[0, true, '网络设置'], [403, false, '去登录'],
-    [401, false, '去登录'], [0, false, ''], [503, false, ''], [429, false, '']]) {
-    s.responses.push({ success: false, statusCode, error: { suggestNetworkSettings } });
-    await s.home.refreshLatestTopics(); s.render();
-    assert.deepEqual(s.controls.map(c => c.label), label ? ['重试', label] : ['重试']);
-    assert.equal(s.routes.length, 0);
+for (const [status, settings, label] of [[0, true, '网络设置'], [401, false, '去登录'],
+  [403, false, '去登录'], [0, false, ''], [429, false, ''], [503, false, '']]) {
+  test(`native guest recovery renders the correct explicit ${label || 'retry-only'} action for ${status}/${settings}`, async t => {
+    const f = fixture(t);
+    const buttons = await f.reply(failure(status, { suggestNetworkSettings: settings }));
+    assert.deepEqual(labels(buttons), label ? ['重试', label] : ['重试']);
+    assert.deepEqual(f.routes, []); assert.deepEqual(f.logins, []);
     if (label) {
-      s.controls.at(-1).click(); assert.equal(s.routes.at(-1)?.name, statusCode ? 'login' : 'networkSettings');
-      s.routes.pop();
+      click(buttons, label);
+      if (settings) {
+        assert.equal(f.routes.at(-1)?.name, 'dohSettings');
+        assert.equal(f.settings.get('doh_active_id'), 'builtin-default');
+        assert.equal(f.settings.get('doh_enabled'), false);
+      }
+      else assert.deepEqual(f.logins, ['login']);
     }
+    assert.equal(f.requests.length, 1, 'no automatic retry from an error or action');
+  });
+}
+
+test('public connection guidance preserves an enabled DoH strategy and current query', t => {
+  const f = fixture(t);
+  f.settings.set('doh_enabled', true);
+  f.settings.set('doh_active_id', 'builtin-edge');
+  const before = plain(f.home.listQuery);
+  f.home.onOpenNetworkSettings(true);
+  assert.equal(f.routes.at(-1)?.name, 'dohSettings');
+  assert.equal(f.settings.get('doh_active_id'), 'builtin-edge');
+  assert.equal(f.settings.get('doh_enabled'), true);
+  assert.deepEqual(plain(f.home.listQuery), before);
+  assert.deepEqual(f.requests, []);
+});
+
+test('manual validation retains its user-triggered challenge action without a list retry', t => {
+  const f = fixture(t); f.root.nativeGuest = false; f.home.requiresChallenge = true;
+  click(f.render(), '手动验证');
+  assert.deepEqual(f.manual, ['manual']); assert.deepEqual(f.requests, []); assert.deepEqual(f.routes, []);
+});
+
+test('offline connection copy identifies Linux.DO without assuming DNS is at fault', t => {
+  const f = fixture(t); f.root.hostLoadFailed = true; const buttons = f.render();
+  const text = f.nodes.filter(node => node.name === 'Text').map(node => node.args[0]);
+  assert.ok(text.some(value => typeof value === 'string' && value.includes('Linux.DO')));
+  assert.ok(!text.some(value => typeof value === 'string' && value.includes('DNS')));
+  assert.ok(labels(buttons).includes('网络设置')); assert.deepEqual(f.requests, []);
+});
+
+test('public reader remains reachable from recovery and settings without automatic login', t => {
+  const f = fixture(t); f.root.hostLoadFailed = true;
+  click(f.render(), '阅读公开话题'); assert.equal(f.routes.at(-1).name, 'publicTopics');
+  assert.equal(f.root.onLocalSettingsPage(), true);
+  f.routes.push({ name: 'publicTopic' }); assert.equal(f.root.onLocalSettingsPage(), true);
+  f.routes.length = 0; f.networkPage().onOpenPublicReader(); assert.equal(f.routes.at(-1).name, 'publicTopics');
+  assert.deepEqual(f.requests, []); assert.deepEqual(f.logins, []);
+});
+
+test('guest network settings only offer working native options while account sessions retain verification controls', t => {
+  const f = fixture(t);
+  const source = readEts('views/pages/NetworkSettingsPage');
+  f.context.immersiveTitleBarContentTopSpacer = () => 0; f.context.PAGE_MARGIN = 0;
+  const page = f.run(`new class Network { ${method(source, 'aboutToAppear')} ${lower(method(source, 'ScrollableContent'))} }()`);
+  const shown = [];
+  let loads = 0;
+  Object.assign(page, { DohCell: () => shown.push('DNS'), HairlineInset() {}, SettingCell: (_, label) => shown.push(label),
+    ChallengeShortcutCell: () => shown.push('shortcut'), refreshDohSummary() {}, loadChallengeShortcutEnabled() { loads++; } });
+  for (const siteReader of [false, true]) for (const guest of [true, false]) {
+    shown.length = 0; loads = 0; f.root.nativeGuest = guest;
+    Object.assign(page, f.networkPage(), { siteReader });
+    page.aboutToAppear(); page.ScrollableContent();
+    assert.deepEqual(shown, guest ? ['DNS', '公开阅读'] : ['DNS', '公开阅读', '刷新 Cloudflare 通行证', 'shortcut']);
+    assert.equal(loads, guest ? 0 : 1);
   }
-  s.responses.push({ success: false, statusCode: 403, error: {
-    code: 'challenge_required', requiresChallenge: false, userReason: 'Linux.DO 要求 Cloudflare 访问验证'
-  } });
-  await s.home.refreshLatestTopics(); s.render();
-  assert.deepEqual(s.controls.map(c => c.label), ['重试']);
-  assert.equal(s.routes.length, 0);
-  s.controls[0].click(); await settle(); assert.equal(s.home.topics[0]?.id, 42); assert.equal(s.hostReloads(), 0);
-});
-
-test('Cloudflare manual validation keeps its existing challenge action', () => {
-  const s = fixture(); s.root.hostLoadFailed = false; s.setCanFetch(true); s.home.requiresChallenge = true; s.render();
-  const verify = s.controls.find(button => button.label === '手动验证'); assert.ok(verify); verify.click();
-  assert.equal(s.manualChallenges(), 1); assert.equal(s.hostReloads(), 0);
-  assert.ok(!s.controls.some(button => button.label === '网络设置'));
-});
-
-test('disposed or switched-away Root ignores late host failure', () => {
-  const s = fixture(); s.root.activeRoot = false; s.root.hostLoadFailed = false; s.root.isArkWebReady = false;
-  s.root.handleArkWebLoadFailed();
-  assert.equal(s.root.hostLoadFailed, false); assert.equal(s.root.isArkWebReady, false);
-});
-
-// Repeated readiness must not restore a stale session backup over a newer jar.
-test('host reload readiness preserves the current session after first restore', async () => {
-  const s = fixture(); await s.ready(); s.jar.session = 'newer-live-session';
-  await s.root.handleArkWebReady();
-  assert.equal(s.jar.session, 'newer-live-session');
-  assert.equal(s.restores.length, 1);
-});
-
-test('overlapping ready callbacks share initial restore and only the newest checks session', async () => {
-  const s = fixture({ holdRestore: true }); s.setCanFetch(true);
-  const first = s.root.handleArkWebReady(), second = s.root.handleArkWebReady();
-  assert.equal(s.sessionChecks.length, 0, 'neither callback may bypass the in-flight cookie restore');
-  for (const restore of s.restores) restore.resolve();
-  await Promise.all([first, second]);
-  assert.equal(s.restores.length, 1, 'only one restore may write this site cookie jar');
-  assert.deepEqual(s.sessionChecks, [1], 'the superseded ready callback must not probe session');
-});
-
-test('site change during restore only permits the new site readiness to check session', async () => {
-  const s = fixture({ holdRestore: true }); s.setCanFetch(true);
-  const first = s.root.handleArkWebReady(); s.site.epoch = 2;
-  const second = s.root.handleArkWebReady();
-  s.restores[0].resolve(); await first;
-  assert.deepEqual(s.sessionChecks, [], 'old site completion cannot start a new-site probe');
-  s.restores[1].resolve(); await second;
-  assert.equal(s.jar.session, 'backup:2'); assert.deepEqual(s.sessionChecks, [2]);
-});
-
-test('host failure during initial restore prevents a stale ready callback from probing session', async () => {
-  const s = fixture({ holdRestore: true }); s.setCanFetch(true);
-  const pending = s.root.handleArkWebReady();
-  s.setCanFetch(false); s.root.handleArkWebLoadFailed();
-  s.restores[0].resolve(); await pending;
-  assert.deepEqual(s.sessionChecks, [1], 'only failure handling may check session; stale ready must stop');
-});
-
-test('offline home identifies Linux.DO without assuming DNS is at fault', () => {
-  const s = fixture();
-  assert.ok(s.visible.some(v => typeof v === 'string' && v.includes('Linux.DO')));
-  assert.ok(!s.visible.some(v => typeof v === 'string' && v.includes('DNS')));
-  assert.ok(s.controls.some(c => c.label === '网络设置'));
-});
-
-test('public reader is reachable from recovery and settings and stays clear of automatic login prompts', () => {
-  const s = fixture();
-  s.controls.find(c => c.label === '阅读公开话题').click();
-  assert.equal(s.routes.at(-1).name, 'publicTopics'); assert.equal(s.root.onLocalSettingsPage(), true);
-  s.routes.push({ name: 'publicTopic' }); assert.equal(s.root.onLocalSettingsPage(), true);
-  s.routes.length = 0; s.networkPage().onOpenPublicReader(); assert.equal(s.routes.at(-1).name, 'publicTopics');
-});
-
-test('guest network settings only offer working native options, account sessions retain verification controls', () => {
-  const s = fixture();
-  const f = uiFixture({ immersiveTitleBarContentTopSpacer: () => 0, PAGE_MARGIN: 0 });
-  const source = read('views/pages/NetworkSettingsPage.ets');
-  const page = f.run(`new class Network { ${lower(method(source, 'ScrollableContent'))} }()`);
-  const labels = [];
-  Object.assign(page, { DohCell: () => labels.push('DNS'), HairlineInset() {}, SettingCell: (_, label) => labels.push(label),
-    ChallengeShortcutCell: () => labels.push('shortcut') });
-  for (const guest of [true, false]) {
-    labels.length = 0;
-    s.root.nativeGuest = guest;
-    Object.assign(page, s.networkPage()); page.ScrollableContent();
-    assert.deepEqual(labels, guest ? ['DNS','公开阅读'] : ['DNS','公开阅读','刷新 Cloudflare 通行证','shortcut']);
-  }
+  assert.deepEqual(f.requests, []); assert.deepEqual(f.logins, []);
 });

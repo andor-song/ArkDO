@@ -16,7 +16,7 @@ function fixture(forums = [], active = '', persisted) {
     AppStorage: { setOrCreate: (key, value) => storage.set(key, value) },
     AppConstants: { APP_NAME: 'ArkDO', setActiveSite(url, host){ this.BASE_URL = url; this.HOST = host; } },
     preferences: { getPreferencesSync: () => ({ getSync: (key, fallback) => persisted.get(key) ?? fallback,
-      putSync: (key, value) => persisted.set(key, value), flush(){} }) }
+      putSync: (key, value) => persisted.set(key, value), async flush(){} }) }
   });
   for (const [file, names] of [ ['services/site/SiteUrl.ets', 'SiteUrl'],
     ['services/site/ForumPrefs.ets', 'ForumPrefs'],
@@ -97,4 +97,19 @@ test('old entries keep their order, unknown fields and original URL when migrati
   assert.deepEqual(migrated.slice(0, old.length), old);
   assert.equal(migrated.at(-1).baseUrl, linux.baseUrl);
   assert.equal(f.persisted.get('active_forum_id'), migrated.at(-1).id);
+});
+
+// A rejected async flush is outside the synchronous storage try/catch. It must
+// not surface as an unhandled rejection, expose SDK details or block startup.
+test('an asynchronous migration flush failure is handled without losing the usable Linux root', async () => {
+  const f = fixture([other], other.id);
+  const log = [], store = f.ctx.preferences.getPreferencesSync();
+  f.ctx.Log.e = text => log.push(text);
+  f.ctx.preferences.getPreferencesSync = () => ({ ...store, flush: async () => { throw new Error('sensitive SDK detail'); } });
+  f.CurrentSite.init(f.device);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(f.CurrentSite.baseUrl, linux.baseUrl);
+  assert.deepEqual(JSON.parse(f.persisted.get('native_forums'))[0], other);
+  assert.equal(log.length, 1);
+  assert.doesNotMatch(log[0], /sensitive SDK detail/);
 });

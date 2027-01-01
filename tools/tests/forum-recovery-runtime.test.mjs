@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { chatAccount } from './helpers/native-root-account.mjs';
 import { method, readEts, uiFixture } from './helpers/arkui-vm.mjs';
 import { deferredMessages, flushMessages, messageFailure, messageOk, messagePageFixture } from './helpers/message-page-vm.mjs';
 
@@ -30,10 +31,15 @@ for (const kind of ['votes', 'reactions', 'boosts']) {
   });
 }
 
+const chatHelpers = ['ownsChat', 'samePage', 'isCurrent', 'canInteract', 'forPage', 'endPosition', 'atEnd', 'displayMessage', 'mergeHistory', 'isMine', 'rememberPeer', 'invalidateRow'];
+
 test('chat can retry a failed history request at the same boundary without duplicate messages', async () => {
-  const { page } = component('ChatPage', ['loadMorePast'], { setTimeout: fn => fn(), ScrollAlign: { START: 0 } });
+  const chat = component('ChatPage', [...chatHelpers, 'loadMorePast'], { setTimeout: fn => fn(), ScrollAlign: { START: 0 } });
   const requests = [];
-  Object.assign(page, { pageActive: true, pageEpoch: 1, channelId: 8, messages: [{ id: 30 }], hasMorePast: true,
+  const { page } = chat;
+  Object.assign(page, chatAccount(chat, { id: 2, username: 'guest' }), {
+    isRouteActive: () => true, pageActive: true, pageEpoch: 1, channelId: 8, mountedChannel: 8, messages: [{ id: 30 }],
+    rowSources: new Map(), rowRevisions: new Map(), peerMessageIds: new Set(), restoreSequence: 0, historyBoundary: 30, hasMorePast: true,
     scroller: { scrollToIndex() {} },
     service: { async fetchMessages(channel, before) {
       requests.push([channel, before]);
@@ -128,28 +134,40 @@ test('realtime topic exposes a refresh after bounded attempts or a window change
 function realtimeChat(atEnd) {
   const timers = fakeTimers();
   const source = readEts('views/pages/ChatPage');
-  const names = ['handleMessageBusEvent', 'loadInitial', 'cloneMessage', 'markReadTo'];
+  const names = [...chatHelpers, 'handleMessageBusEvent', 'putConfirmed', 'loadInitial', 'cloneMessage', 'markReadTo',
+    'latestConfirmedIndex', 'rowKey', 'rowBinding', 'shouldShowTime', 'setRowMounted', 'setRowVisible'];
   for (const name of ['scrollToBottomIfAtEnd', 'scheduleBottomScroll', 'cancelBottomScroll', 'markLatestAtEnd']) {
     if (source.includes(`private ${name}(`)) names.push(name);
   }
-  const { page } = component('ChatPage', names, { ...timers.globals, Edge: { Bottom: 'bottom' }, parseChatMessage: raw => raw });
+  const chat = component('ChatPage', names, { ...timers.globals, Edge: { Bottom: 'bottom' }, parseChatMessage: raw => raw });
   const reads = [], scrolls = [];
   const viewport = { atEnd };
-  Object.assign(page, { pageActive: true, pageEpoch: 1, channelId: 8, messages: [{ id: 30 }],
-    pendingStagedIds: new Set(), bottomScrollTimer: -1, lastReadMessageId: 30,
+  const { page } = chat;
+  Object.assign(page, chatAccount(chat, { id: 2, username: 'guest' }), {
+    isRouteActive: () => true, pageActive: true, pageEpoch: 1, channelId: 8, mountedChannel: 8, messages: [{ id: 30 }],
+    rowRevisions: new Map(), rowSources: new Map(), restoreSequence: 0, bottomScrollTimer: -1, lastReadMessageId: 30,
+    peerMessageIds: new Set(), pendingReadId: 0,
     service: { async markRead(_, id) { reads.push(id); return true; } },
     scroller: { isAtEnd: () => viewport.atEnd, scrollEdge: edge => scrolls.push(edge) } });
   return { ...timers, page, reads, scrolls, viewport,
-    receive: id => page.handleMessageBusEvent({ type: 'message', channel: '/chat/8', data: { chat_message: { id } } }) };
+    expose(id) {
+      const index = page.messages.findIndex(m => m.id === id);
+      const row = page.rowBinding(page.messages[index], index);
+      page.setRowMounted(row, true);
+      page.setRowVisible(row, true);
+    },
+    receive: id => page.handleMessageBusEvent({ type: 'message', channel: '/chat/8',
+      data: { type: 'sent', chat_message: { id, message: `message ${id}` } } }) };
 }
 
 test('chat appends new messages without scrolling or marking read until the reader reaches the bottom', async () => {
-  const { page, reads, scrolls, viewport, tasks, receive } = realtimeChat(false);
+  const { page, reads, scrolls, viewport, tasks, receive, expose } = realtimeChat(false);
   receive(31); receive(32); receive(31);
   assert.deepEqual(Array.from(page.messages, m => m.id), [30, 31, 32]);
   assert.deepEqual(reads, []);
   assert.deepEqual(scrolls, []);
   assert.equal(tasks.size, 0);
+  expose(32);
   viewport.atEnd = true;
   page.markLatestAtEnd();
   await flushMessages();
@@ -158,12 +176,13 @@ test('chat appends new messages without scrolling or marking read until the read
 });
 
 test('chat follows from the bottom, but beginning to scroll cancels a queued follow', async () => {
-  const { page, reads, scrolls, viewport, tasks, tick, receive } = realtimeChat(true);
+  const { page, reads, scrolls, viewport, tasks, tick, receive, expose } = realtimeChat(true);
   receive(31);
   assert.deepEqual(reads, []);
   viewport.atEnd = false; // append enlarged the list before the deferred scroll
   await tick();
   assert.deepEqual(scrolls, ['bottom']);
+  expose(31);
   viewport.atEnd = true;
   page.markLatestAtEnd();
   await flushMessages();
@@ -338,4 +357,51 @@ test('reminders: two different pending rows both decrement the badge when confir
   assert.deepEqual(counts(), [1, 1]);
   pending[0].resolve(true); await flushMessages();
   assert.deepEqual(counts(), [0, 0]);
+});
+
+for (const same of [true, false]) {
+  test(`reminders: concurrent system push for ${same ? 'the same' : 'another'} item and a list action`, async () => {
+    const { page, counts, bus } = await reminders();
+    const pending = deferredMessages(); page.api.markRead = () => pending.promise;
+    const mark = page.markOneRead(page.items[0]);
+    bus.decrementUnread(same, same ? 1 : 2);
+    pending.resolve(true); await mark;
+    assert.deepEqual(counts(), same ? [1, 0] : [0, 0]);
+  });
+}
+
+test('reminders: a new action after a realtime update keeps its own snapshot while an older action waits', async () => {
+  const { page, bus, counts } = await reminders();
+  const first = deferredMessages(); page.api.markRead = id => id === 1 ? first.promise : Promise.resolve(true);
+  const prior = page.markOneRead(page.items[0]);
+  bus.publish({ unread: 9, highPriority: 2 });
+  await page.markOneRead(page.items[1]);
+  first.resolve(true); await prior;
+  assert.deepEqual(counts(), [8, 2]);
+});
+
+test('reminders: a completed bulk read supersedes an independent local decrement', async () => {
+  const { page, bus, counts } = await reminders();
+  const held = deferredMessages(); page.api.markAllRead = () => held.promise;
+  const all = page.markAllRead(); bus.decrementUnread(false, 2);
+  held.resolve(true); await all;
+  assert.deepEqual(counts(), [0, 0]);
+});
+
+test('reminders: nested logout during a badge change cannot replay the old count to subsequent listeners', async () => {
+  const { bus, counts } = await reminders(); const received = [];
+  bus.subscribe(snapshot => { if (snapshot.unread > 0) bus.publish({ unread: 0, highPriority: 0 }); });
+  bus.subscribe(snapshot => received.push(snapshot.unread));
+  bus.decrementUnread(false, 2);
+  assert.deepEqual(received, [0]); assert.deepEqual(counts(), [0, 0]);
+});
+
+test('reminders: queued taps cannot open or mark a row after its panel loses the account', async () => {
+  const { page, opened, counts, notices } = await reminders();
+  let writes = 0;
+  page.api.audienceCurrent = () => false;
+  page.api.markRead = page.api.markAllRead = async () => { writes++; return true; };
+  page.handleItemClick(page.items[0]); await flushMessages(); await page.markAllRead();
+  assert.equal(writes, 0); assert.deepEqual(opened, []); assert.deepEqual(notices, []);
+  assert.deepEqual(counts(), [2, 1]);
 });

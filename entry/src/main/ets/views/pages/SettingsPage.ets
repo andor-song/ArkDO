@@ -56,7 +56,6 @@ interface SettingRowParams {
 
 @Component
 export struct SettingsPage {
-  siteReader: boolean = false;
   // 窗口常驻全屏布局:内容层自行避让状态栏(背景层已天然铺满整屏,含状态栏条)。
   @StorageProp(SYS_TOP_INSET_KEY) private sysTopInset: number = 0;
   @StorageProp(SYS_BOTTOM_INSET_KEY) private sysBottomInset: number = 0;
@@ -236,21 +235,19 @@ export struct SettingsPage {
       this.GroupLabel('外观与显示')
       Column() {
         this.AppearanceCell()
-        if (!this.siteReader) {
-          this.HairlineInset()
-          this.SwitchRow({
-            icon: $r('sys.symbol.background_blurred'), label: '悬浮按钮玻璃效果', checked: this.fabGlassEnabled,
-            onChange: (on: boolean) => FabGlassPrefs.setEnabled(this.hostContext(), on)
-          })
-          if (this.fabGlassEnabled) {
-            this.FabGlassRadiusRow()
-          }
-          this.HairlineInset()
-          this.SwitchRow({
-            icon: $r('sys.symbol.person'), label: '动态头像', checked: this.animatedAvatarEnabled,
-            onChange: (on: boolean) => AnimatedAvatarPrefs.setEnabled(this.hostContext(), on)
-          })
+        this.HairlineInset()
+        this.SwitchRow({
+          icon: $r('sys.symbol.background_blurred'), label: '悬浮按钮玻璃效果', checked: this.fabGlassEnabled,
+          onChange: (on: boolean) => FabGlassPrefs.setEnabled(this.hostContext(), on)
+        })
+        if (this.fabGlassEnabled) {
+          this.FabGlassRadiusRow()
         }
+        this.HairlineInset()
+        this.SwitchRow({
+          icon: $r('sys.symbol.person'), label: '动态头像', checked: this.animatedAvatarEnabled,
+          onChange: (on: boolean) => AnimatedAvatarPrefs.setEnabled(this.hostContext(), on)
+        })
       }
       .cardStyle()
 
@@ -261,91 +258,83 @@ export struct SettingsPage {
         this.HairlineInset()
         this.SettingCell({ icon: $r('sys.symbol.textformat'), label: '阅读字号', value: `正文 ${this.bodySize}`,
           open: () => this.onOpenReadingFontSize() })
-        if (!this.siteReader) {
+        this.HairlineInset()
+        this.SwitchRow({
+          icon: $r('sys.symbol.funnel'), label: '快速筛选', hint: '点首页的分类或标签筛选帖子',
+          checked: this.badgeFilterEnabled,
+          onChange: (on: boolean) => BadgeFilterPrefs.setEnabled(this.hostContext(), on)
+        })
+      }
+      .cardStyle()
+
+      this.GroupLabel('消息与通知')
+      Column() {
+        this.SettingCell({ icon: $r('sys.symbol.bell'), label: '通知', open: () => this.onOpenPush() })
+        this.HairlineInset()
+        this.SettingCell({ icon: $r('sys.symbol.eye_slash'), label: '静音的版块与标签', open: () => this.onOpenMutes() })
+        this.HairlineInset()
+        this.SwitchRow({
+          icon: $r('sys.symbol.dot_radiowaves_left_and_right'), label: '首页新话题提醒', hint: '点顶部提示加载新话题',
+          checked: this.realtimeTopicsEnabled,
+          onChange: (on: boolean) => RealtimeTopicsPrefs.setEnabled(this.hostContext(), on)
+        })
+        this.HairlineInset()
+        this.SwitchRow({
+          icon: $r('sys.symbol.message'), label: '帖子内新回复提醒', hint: '阅读时自动接收新回复',
+          checked: this.realtimePostsEnabled,
+          onChange: (on: boolean) => RealtimePostsPrefs.setEnabled(this.hostContext(), on)
+        })
+        if (SiteCapabilities.lotteryTopics) {
           this.HairlineInset()
           this.SwitchRow({
-            icon: $r('sys.symbol.funnel'), label: '快速筛选', hint: '点首页的分类或标签筛选帖子',
-            checked: this.badgeFilterEnabled,
-            onChange: (on: boolean) => BadgeFilterPrefs.setEnabled(this.hostContext(), on)
+            icon: $r('sys.symbol.exclamationmark_circle'), label: '抽奖帖提醒', hint: '进入抽奖帖时提示回复规则',
+            checked: this.lotteryTipEnabled,
+            onChange: (on: boolean) => LotteryTipPrefs.setEnabled(this.hostContext(), on)
           })
         }
       }
       .cardStyle()
 
-      if (!this.siteReader) {
-        this.GroupLabel('消息与通知')
-        Column() {
-          this.SettingCell({ icon: $r('sys.symbol.bell'), label: '通知', open: () => this.onOpenPush() })
-          this.HairlineInset()
-          this.SettingCell({ icon: $r('sys.symbol.eye_slash'), label: '静音的版块与标签', open: () => this.onOpenMutes() })
-          this.HairlineInset()
-          this.SwitchRow({
-            icon: $r('sys.symbol.dot_radiowaves_left_and_right'), label: '首页新话题提醒', hint: '点顶部提示加载新话题',
-            checked: this.realtimeTopicsEnabled,
-            onChange: (on: boolean) => RealtimeTopicsPrefs.setEnabled(this.hostContext(), on)
-          })
-          this.HairlineInset()
-          this.SwitchRow({
-            icon: $r('sys.symbol.message'), label: '帖子内新回复提醒', hint: '阅读时自动接收新回复',
-            checked: this.realtimePostsEnabled,
-            onChange: (on: boolean) => RealtimePostsPrefs.setEnabled(this.hostContext(), on)
-          })
-          if (SiteCapabilities.lotteryTopics) {
-            this.HairlineInset()
-            this.SwitchRow({
-              icon: $r('sys.symbol.exclamationmark_circle'), label: '抽奖帖提醒', hint: '进入抽奖帖时提示回复规则',
-              checked: this.lotteryTipEnabled,
-              onChange: (on: boolean) => LotteryTipPrefs.setEnabled(this.hostContext(), on)
-            })
-          }
-        }
-        .cardStyle()
-      }
-
       this.GroupLabel('网络与存储')
       Column() {
-        if (!this.siteReader) {
-          Row() {
-            SymbolGlyph($r('sys.symbol.house')).fontSize(20).fontColor([this.accent.color])
-            Text('论坛地址')
-              .fontSize(15).fontColor($r('app.color.text_primary'))
-              .layoutWeight(1).margin({ left: 12 })
-            Text(LINUX_DO_HOST).fontSize(13).fontColor($r('app.color.text_secondary'))
-          }
-          .width('100%')
-          .constraintSize({ minHeight: 52 })
-          .padding({ left: CARD_PADDING, right: CARD_PADDING, top: 12, bottom: 12 })
-          .accessibilityGroup(true)
-          .accessibilityText(`论坛地址，${LINUX_DO_HOST}`)
-          this.HairlineInset()
+        Row() {
+          SymbolGlyph($r('sys.symbol.house')).fontSize(20).fontColor([this.accent.color])
+          Text('论坛地址')
+            .fontSize(15).fontColor($r('app.color.text_primary'))
+            .layoutWeight(1).margin({ left: 12 })
+          Text(LINUX_DO_HOST).fontSize(13).fontColor($r('app.color.text_secondary'))
         }
+        .width('100%')
+        .constraintSize({ minHeight: 52 })
+        .padding({ left: CARD_PADDING, right: CARD_PADDING, top: 12, bottom: 12 })
+        .accessibilityGroup(true)
+        .accessibilityText(`论坛地址，${LINUX_DO_HOST}`)
+        this.HairlineInset()
         this.SettingCell({ icon: $r('sys.symbol.wifi'), label: '网络与连接', open: () => this.onOpenNetwork() })
         this.HairlineInset()
         this.SettingCell({ icon: $r('sys.symbol.doc_text'), label: '存储与缓存', open: () => this.onOpenStorage() })
       }
       .cardStyle()
 
-      if (!this.siteReader) {
-        this.GroupLabel('隐私与权限')
-        Column() {
-          this.SettingCell({ icon: $r('sys.symbol.info_circle'), label: '权限与数据说明',
-            open: (): void => { this.openInfo(false); } })
-          this.HairlineInset()
-          this.SwitchRow({
-            icon: $r('sys.symbol.arrow_up_left_and_arrow_down_right'), label: '智感握姿',
-            hint: this.smartReachStatus === 'unsupported' ? '当前设备不支持单手识别' : '悬浮按钮跟随握持方向移动',
-            disabled: this.smartReachStatus === 'unsupported', checked: this.smartReachEnabled,
-            onChange: (on: boolean) => {
-              this.smartReachEnabled = on;
-              HoldingHandManager.setEnabled(this.hostContext(), on);
-            }
-          })
-          this.HairlineInset()
-          this.SettingCell({ icon: $r('sys.symbol.stethoscope'), label: '诊断日志', open: () => this.onOpenDiagnostics() })
-        }
-        .cardStyle()
-        this.AboutGroup()
+      this.GroupLabel('隐私与权限')
+      Column() {
+        this.SettingCell({ icon: $r('sys.symbol.info_circle'), label: '权限与数据说明',
+          open: (): void => { this.openInfo(false); } })
+        this.HairlineInset()
+        this.SwitchRow({
+          icon: $r('sys.symbol.arrow_up_left_and_arrow_down_right'), label: '智感握姿',
+          hint: this.smartReachStatus === 'unsupported' ? '当前设备不支持单手识别' : '悬浮按钮跟随握持方向移动',
+          disabled: this.smartReachStatus === 'unsupported', checked: this.smartReachEnabled,
+          onChange: (on: boolean) => {
+            this.smartReachEnabled = on;
+            HoldingHandManager.setEnabled(this.hostContext(), on);
+          }
+        })
+        this.HairlineInset()
+        this.SettingCell({ icon: $r('sys.symbol.stethoscope'), label: '诊断日志', open: () => this.onOpenDiagnostics() })
       }
+      .cardStyle()
+      this.AboutGroup()
     }
     .width('100%')
     .padding({ bottom: this.sysBottomInset + 24 })

@@ -47,6 +47,8 @@ export struct UserHistoryListPage {
   onOpenTopic: (topicId: number, title: string, postNumber?: number) => void = () => {};
 
   @State private items: UserHistoryItem[] = [];
+  // 首屏替换时重绑行和跳转目标,续页保留已有行。
+  @State private rowGeneration: number = 0;
   @State private categories: TopicCategory[] = [];
   @State private isInitialLoading: boolean = false;
   @State private isRefreshing: boolean = false;
@@ -128,7 +130,8 @@ export struct UserHistoryListPage {
               ListItem() {
                 this.HistoryRow(item)
               }
-            }, (item: UserHistoryItem, index: number) => `${item.topicId ?? 0}_${index}`)
+            }, (item: UserHistoryItem, index: number) =>
+              `${this.rowGeneration}_${item.topicId ?? 0}_${index}`)
 
             ListItem() {
               ListFooter({ isLoading: this.isLoadingMore, hasMore: this.hasMore })
@@ -262,6 +265,7 @@ export struct UserHistoryListPage {
     }
 
     this.items = result.data.items;
+    this.rowGeneration++;
     this.hasMore = result.data.hasMore;
     this.nextCursor = 0;
     this.updateCursor(result.data);

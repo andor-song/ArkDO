@@ -1,16 +1,7 @@
 import { DEFAULT_ACCENT, THEME_ACCENT_KEY, ThemeAccent } from '../../common/theme/ThemeAccent';
 import { ChallengeRecoveryEventBus, ChallengeRecoveryState } from '../../services/challenge/ChallengeRecoveryEventBus';
 
-// 静默过验中"手动验证"按钮的延迟出现时间:保护快乐路径(通常几秒就静默过了),
-// 别让用户第一时间就把自己拽进全屏验证页。与首页空态保持一致。
-const MANUAL_VERIFY_DELAY_MS: number = 6000;
-
-// 页面级加载/失败/无数据/CF 挑战统一占位:居中渲染,四态互斥。全项目二级页的列表空态都走这一个组件,
-// 不再各写一套。四态优先级:requiresChallenge(CF 挑战)> isLoading(加载中)> showRetry(失败可重试)> 无数据。
-// - requiresChallenge:接管全局 CF 恢复状态,后台静默过验中转圈+提示,静默数秒才放出"手动验证";终态直接给手动入口。
-//   恢复成功由页面各自订阅 SessionEventBus 自动重载,组件不介入数据加载。
-// - 无数据态:可选圆环图标 emptyIcon + 主标题 emptyTitle + 可选副标题 emptySubtitle;三者皆空时回退显示 message。
-// 配色统一 ld_accent(#0088CC 站点青蓝)+ fill_subtle 浅底。
+// 验证页仅由用户主动打开。可见页面结束后，等待原生接口确认再恢复操作。
 @Component
 export struct LoadStateView {
   @StorageProp(THEME_ACCENT_KEY) private accent: ThemeAccent = DEFAULT_ACCENT;
@@ -20,6 +11,10 @@ export struct LoadStateView {
   // 加载中文案(可选)。列表页"加载中…"与失败文案不同,用它区分;缺省回退 message。
   @Prop loadingText: string = '';
   @Prop requiresChallenge: boolean = false;
+  // 访客可以单独选择验证、重试或查看网页，不改变其他失败页的选项。
+  @Prop offerManualVerification: boolean = false;
+  @Prop manualVerificationLabel: string = '手动验证';
+  canVerify?: () => boolean;
   // 是否显示重试按钮(由父页面判定,如加载失败且网络环境就绪)。仅非挑战态生效;挑战态由恢复状态自行决定按钮。
   @Prop showRetry: boolean = false;
   // 无数据态:可选圆环图标(sys.symbol 资源)+ 主标题 + 可选副标题。
@@ -30,21 +25,16 @@ export struct LoadStateView {
   @Prop secondaryLabel: string = '';
   onSecondary: () => void = () => {};
 
-  // 挑战恢复状态:驱动挑战占位在"后台静默过验中 / 终态未完成"两态间切换。
   @State private recoveryState: ChallengeRecoveryState = ChallengeRecoveryEventBus.getCurrentState();
-  // 静默期"手动验证"按钮是否已延迟出现。
-  @State private showManualVerify: boolean = false;
-  private manualVerifyTimer: number = -1;
   private unsubscribeRecoveryState?: () => void = undefined;
 
   aboutToAppear(): void {
     if (!this.unsubscribeRecoveryState) {
       this.unsubscribeRecoveryState = ChallengeRecoveryEventBus.subscribeState((state: ChallengeRecoveryState) => {
-        this.handleRecoveryStateChanged(state);
+        this.recoveryState = state;
       });
     }
-    // 挂载即处于静默过验态(挑战早于本页出现)时也要起延迟计时:订阅只回调后续迁移,初值需手动同步一次。
-    this.handleRecoveryStateChanged(this.recoveryState);
+    this.recoveryState = ChallengeRecoveryEventBus.getCurrentState();
   }
 
   aboutToDisappear(): void {
@@ -52,47 +42,20 @@ export struct LoadStateView {
       this.unsubscribeRecoveryState();
       this.unsubscribeRecoveryState = undefined;
     }
-    this.clearManualVerifyTimer();
   }
 
-  // 挑战恢复状态迁移:进入静默态时延迟放出"手动验证"按钮;离开则清掉计时器并收起。
-  private handleRecoveryStateChanged(state: ChallengeRecoveryState): void {
-    this.recoveryState = state;
-    if (state === ChallengeRecoveryState.RESOLVING) {
-      this.showManualVerify = false;
-      this.clearManualVerifyTimer();
-      this.manualVerifyTimer = setTimeout(() => {
-        this.manualVerifyTimer = -1;
-        this.showManualVerify = true;
-      }, MANUAL_VERIFY_DELAY_MS);
-    } else {
-      this.clearManualVerifyTimer();
-      this.showManualVerify = false;
-    }
-  }
-
-  // "手动验证"按钮:静默/空闲态请求协调器接管弹页;冷却态无活跃挑战,退化为普通重试(重载本页)。
   private onManualVerify(): void {
-    if (this.recoveryState === ChallengeRecoveryState.COOLDOWN) {
-      this.onRetry();
-      return;
-    }
+    if (this.recoveryState === ChallengeRecoveryState.AWAITING_SHEET ||
+      this.recoveryState === ChallengeRecoveryState.CONFIRMING || (this.canVerify && !this.canVerify())) return;
     ChallengeRecoveryEventBus.requestManual();
-  }
-
-  private clearManualVerifyTimer(): void {
-    if (this.manualVerifyTimer >= 0) {
-      clearTimeout(this.manualVerifyTimer);
-      this.manualVerifyTimer = -1;
-    }
   }
 
   @Builder
   ManualVerifyButton() {
-    Button('手动验证')
+    Button(this.manualVerificationLabel)
       .fontSize(15)
-      .fontColor(this.accent.color)
-      .backgroundColor($r('app.color.fill_subtle'))
+      .fontColor(Color.White)
+      .backgroundColor(this.accent.fill)
       .height(44)
       .padding({ left: 18, right: 18 })
       .borderRadius(22)
@@ -145,31 +108,42 @@ export struct LoadStateView {
 
   build() {
     Column() {
-      if (this.requiresChallenge) {
-        // 挑战态:后台静默过验中 / 终态未完成(升级弹窗被关掉未通过)。
-        if (this.recoveryState === ChallengeRecoveryState.RESOLVING) {
-          LoadingProgress()
-            .width(30)
-            .height(30)
-            .color(this.accent.color)
-            .margin({ bottom: 12 })
+      if ((this.requiresChallenge || this.offerManualVerification) &&
+        this.recoveryState === ChallengeRecoveryState.AWAITING_SHEET) {
+        Text('等待手动验证')
+          .fontSize(15)
+          .fontColor($r('app.color.text_secondary'))
+          .textAlign(TextAlign.Center)
+      } else if ((this.requiresChallenge || this.offerManualVerification) &&
+        this.recoveryState === ChallengeRecoveryState.CONFIRMING) {
+        LoadingProgress()
+          .width(30)
+          .height(30)
+          .color(this.accent.color)
+          .margin({ bottom: 12 })
 
-          Text('正在自动验证访问，请稍候…')
+        Text('正在确认原生访问…')
+          .fontSize(15)
+          .fontColor($r('app.color.text_secondary'))
+          .textAlign(TextAlign.Center)
+      } else if (this.requiresChallenge) {
+        Text('访问验证未完成')
+          .fontSize(15)
+          .fontColor($r('app.color.warning'))
+          .textAlign(TextAlign.Center)
+
+        this.ManualVerifyButton()
+
+        if (this.secondaryLabel) {
+          Button(this.secondaryLabel)
             .fontSize(15)
-            .fontColor($r('app.color.warning'))
-            .textAlign(TextAlign.Center)
-
-          // 静默几秒仍未过才放出手动入口,避免把快乐路径提前拽进全屏验证页。
-          if (this.showManualVerify) {
-            this.ManualVerifyButton()
-          }
-        } else {
-          Text('访问验证未完成')
-            .fontSize(15)
-            .fontColor($r('app.color.warning'))
-            .textAlign(TextAlign.Center)
-
-          this.ManualVerifyButton()
+            .fontColor(this.accent.color)
+            .backgroundColor(Color.Transparent)
+            .height(44)
+            .padding({ left: 12, right: 12 })
+            .onClick(() => {
+              this.onSecondary();
+            })
         }
       } else if (this.isLoading) {
         LoadingProgress()
@@ -187,6 +161,10 @@ export struct LoadStateView {
           .fontSize(15)
           .fontColor($r('app.color.text_secondary'))
           .textAlign(TextAlign.Center)
+
+        if (this.offerManualVerification) {
+          this.ManualVerifyButton()
+        }
 
         Row({ space: 12 }) {
           Button('重试')
@@ -211,7 +189,7 @@ export struct LoadStateView {
               })
           }
         }
-        .margin({ top: 16 })
+        .margin({ top: this.offerManualVerification ? 6 : 16 })
       } else {
         this.EmptyContent()
       }

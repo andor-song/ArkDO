@@ -7,6 +7,7 @@ export struct GuestLoginCard {
   icon: Resource = $r('sys.symbol.person');
   @Prop title: string = '';
   @Prop subtitle: string = '';
+  @Prop actionLabel: string = '';
   @Prop checking: boolean = false;
   showBenefits: boolean = false;
   onLogin: () => void = () => {};
@@ -50,7 +51,7 @@ export struct GuestLoginCard {
         .padding({ left: CARD_PADDING, right: CARD_PADDING })
 
       if (!this.checking) {
-        Button('立即登录')
+        Button(this.actionLabel || '立即登录')
           .fontSize(15)
           .fontWeight(FontWeight.Medium)
           .fontColor(Color.White)

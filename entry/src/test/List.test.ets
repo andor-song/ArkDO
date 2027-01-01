@@ -2,7 +2,6 @@ import architectureSkeletonTest from './ArchitectureSkeleton.test';
 import challengeDetectorTest from './ChallengeDetector.test';
 import cookieProbeTest from './CookieProbe.test';
 import sessionVerdictTest from './SessionVerdict.test';
-import authTokenStoreTest from './AuthTokenStore.test';
 import topicNotificationLevelsTest from './TopicNotificationLevels.test';
 import quickActionTest from './QuickAction.test';
 import identitySnapshotTest from './IdentitySnapshot.test';
@@ -56,7 +55,6 @@ import commentInputPresentationTest from './CommentInputPresentation.test';
 import topicDataSourceTest from './TopicDataSource.test';
 import homeIncomingTopicsPromptTest from './HomeIncomingTopicsPrompt.test';
 import homeIncomingTopicsControllerTest from './HomeIncomingTopicsController.test';
-import messageBusScriptTemplateTest from './MessageBusScriptTemplate.test';
 import messageBusEventBusTest from './MessageBusEventBus.test';
 import draftServiceTest from './DraftService.test';
 import topicListQueryTest from './TopicListQuery.test';
@@ -71,7 +69,6 @@ import htmlContentUtilsTest from './HtmlContentUtils.test';
 import linkRouterTest from './LinkRouter.test';
 import notificationTitleTest from './NotificationTitle.test';
 import csrfFailurePolicyTest from './CsrfFailurePolicy.test';
-import csrfScriptTemplateTest from './CsrfScriptTemplate.test';
 import redEnvelopeTest from './RedEnvelope.test';
 import webResourceDiagnosticsTest from './WebResourceDiagnostics.test';
 
@@ -114,7 +111,6 @@ export default function testsuite() {
   topicDataSourceTest();
   homeIncomingTopicsPromptTest();
   homeIncomingTopicsControllerTest();
-  messageBusScriptTemplateTest();
   messageBusEventBusTest();
   draftServiceTest();
   topicListQueryTest();
@@ -129,7 +125,6 @@ export default function testsuite() {
   linkRouterTest();
   cookieProbeTest();
   sessionVerdictTest();
-  authTokenStoreTest();
   topicNotificationLevelsTest();
   quickActionTest();
   identitySnapshotTest();
@@ -158,5 +153,4 @@ export default function testsuite() {
   notificationTitleTest();
   // CSRF 取不到时的分类与重试:会话过期必须只在有正面证据时成立(真机 13 条 source=none)。
   csrfFailurePolicyTest();
-  csrfScriptTemplateTest();
 }

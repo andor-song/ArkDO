@@ -51,18 +51,13 @@ export default function followFeedServiceTest() {
     // 关注动态是**楼层流**:同一主题的多条回复各算一条,必须带 post_number 才能定位。
     // 缺楼号/主题的条目直接丢,不让它变成点了没反应的死行。
     it('mapsPostLevelItemsAndDropsBrokenOnes', 0, async () => {
-      const bridge: FakeBridge = new FakeBridge(ok(JSON.stringify({
-        posts: [
-          {
-            id: 11, topic_id: 5, post_number: 3, created_at: '2026-10-28T10:00:00.000Z',
-            excerpt: '一句话摘要', user: { username: 'bob', name: 'Bob' },
-            topic: { id: 5, title: '主题标题', slug: 'topic-slug' }
-          },
-          { id: 12, topic_id: 5, post_number: 0, user: { username: 'bob' } },
-          { id: 13, topic_id: 0, post_number: 2 }
-        ],
-        has_more: true
-      })));
+      const payload: string = '{"posts":[' +
+        '{"id":11,"topic_id":5,"post_number":3,"created_at":"2026-10-28T10:00:00.000Z",' +
+        '"excerpt":"一句话摘要","user":{"username":"bob","name":"Bob"},' +
+        '"topic":{"id":5,"title":"主题标题","slug":"topic-slug"}},' +
+        '{"id":12,"topic_id":5,"post_number":0,"user":{"username":"bob"}},' +
+        '{"id":13,"topic_id":0,"post_number":2}],"has_more":true}';
+      const bridge: FakeBridge = new FakeBridge(ok(payload));
       const result: NetworkResult<FollowFeedPage> = await new FollowFeedService(bridge).load('alice');
 
       expect(result.success).assertTrue();

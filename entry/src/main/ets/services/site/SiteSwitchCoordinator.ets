@@ -8,29 +8,13 @@ import { common } from '@kit.AbilityKit';
 const LOG_TAG: string = '[ArkDO][SiteSwitch]';
 
 /**
- * 切站善后。CurrentSite 只负责「换掉地址」,真正要跟着动的东西都收在这里。
- *
- * 顺序是有讲究的,别随手调换:
- *
- * 1. **先清进程内缓存**。宿主 webview 一重载,新站的请求可能立刻发出并回来;这时若旧站
- *    的版块缓存还在,新站的数据会跟旧站的版块树混在一起。
- * 2. **再重置登录态**。先置未登录,而不是等新站的会话检查回来 —— 否则中间那段时间里
- *    界面会用上一个论坛的登录身份(能点赞、能发帖),点下去必然 403。
- *    注意:这只是 App 侧的判断位,**不动任何 cookie**。各论坛的 cookie 由系统按域名分仓
- *    存放,原论坛的登录不受影响,切回来仍然是登录态。
- * 3. **然后按新站重下发 DoH**。L 站专用解析器只用于 L 站;其他站点按其适用范围
- *    撤销专用配置,公共/自定义解析器继续采用用户设置。必须早于新站首个请求。
- * 4. **最后重载宿主 webview**。它必须是最后一步:reloadHost 会加载新站的
- *    HOST_BOOTSTRAP_URL(该 getter 此刻已指向新站)拿到一个新 origin 的同源文档,而排队中
- *    的注入式 fetch 会在重载后的 onPageEnd 一起放行 —— 前面几步没做完就放行,请求会带着
- *    旧状态出去。
- *
- * epoch 的事不在这里做:CurrentSite.switchTo 已经自增过代次,各请求方自己用
- * isCurrentEpoch 丢弃过期响应。
+ * 兼容旧版站点变更回调。先清版块缓存和用户权限，重置应用登录标记（不动 Cookie），
+ * 再应用 DoH 设置。仅当 Linux.DO 已就绪时才调用传输重载回调，避免请求沿用旧状态。
+ * 代次由 CurrentSite 管理，请求方用 isCurrentEpoch 丢弃过期响应。
  */
 export class SiteSwitchCoordinator {
   /**
-   * 执行切站善后。调用方需在 CurrentSite 已切换之后调用(即在其订阅回调里)。
+   * 在 CurrentSite 更新站点记录后调用。
    * 重载回调可在传输未就绪时直接返回 false。
    */
   static afterSwitch(context: common.Context, reloadTransport: () => boolean): void {
@@ -40,7 +24,7 @@ export class SiteSwitchCoordinator {
     CategoryIndex.clearCache();
     LoginGate.clearUserPrivileges();
 
-    // 只在「原本判定为已登录」时才需要翻回未登录:未登录切未登录不必惊动订阅者。
+    // 仅在原本已登录时重置标记，避免重复通知订阅者。
     if (LoginGate.isLoggedIn()) {
       LoginGate.setLoggedIn(false);
       Log.i(`${LOG_TAG} login flag reset (cookies untouched)`);
@@ -56,7 +40,6 @@ export class SiteSwitchCoordinator {
       Log.i(`${LOG_TAG} Linux.DO not ready, skip host reload`);
       return;
     }
-    // reloadHost 内部已 markHostLoadIssued(关门闩 + 记一笔在途重载),不必在外面再关一次。
     const ok: boolean = reloadTransport();
     Log.i(`${LOG_TAG} host reload issued ok=${ok}`);
   }

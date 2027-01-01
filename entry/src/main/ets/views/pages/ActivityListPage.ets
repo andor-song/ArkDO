@@ -40,6 +40,8 @@ export struct ActivityListPage {
   onOpenTopic: (topicId: number, title: string, postNumber?: number) => void = () => {};
 
   @State private items: UserActivityItem[] = [];
+  // 同一楼层的标题和摘要也会变,只在首屏替换时更新 ForEach 捕获的行。
+  @State private rowGeneration: number = 0;
   @State private categories: TopicCategory[] = [];
   @State private isInitialLoading: boolean = false;
   @State private isRefreshing: boolean = false;
@@ -118,7 +120,8 @@ export struct ActivityListPage {
               ListItem() {
                 this.ActivityRow(item)
               }
-            }, (item: UserActivityItem, index: number) => `${item.topicId}_${item.postNumber ?? 0}_${index}`)
+            }, (item: UserActivityItem, index: number) =>
+              `${this.rowGeneration}_${item.topicId}_${item.postNumber ?? 0}_${index}`)
 
             ListItem() {
               ListFooter({ isLoading: this.isLoadingMore, hasMore: this.hasMore })
@@ -250,6 +253,7 @@ export struct ActivityListPage {
     }
 
     this.items = result.data.items;
+    this.rowGeneration++;
     this.hasMore = result.data.hasMore;
     this.message = '';
     Log.i(`${LOG_TAG} initial loaded filter=${this.filter} count=${this.items.length} hasMore=${this.hasMore}`);

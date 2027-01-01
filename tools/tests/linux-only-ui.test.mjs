@@ -9,13 +9,17 @@ function rootFixture() {
   f.load('services/content/WebAddress');
   f.load('services/site/SiteUrl'); f.load('navigation/AppRoutes');
   f.load('services/credit/RedEnvelopeLink'); f.load('services/content/LinkRouter');
+  f.load('services/session/NativeAccountContext'); f.load('services/session/AppStateEventBus');
+  f.run('NativeAccountContext.publish(42, "fixture", () => true)');
   const pushSource = readEts('services/push/PushNotificationNavigation').replace(/^import .*$/gm, '').replace(/^export /gm, '');
   Object.assign(f.context, f.run(`(() => {${pushSource}\nreturn {parsePushNotificationRouteFromParameters, parseArkDoUriToRoute, describePushNotificationRoute, extractRouteFromDiscoursePayload, buildPushClickData};})()`));
   const source = readEts('views/pages/RootTabPage');
+  f.run(source.match(/^enum RootSheet \{[\s\S]*?^\}/m)[0]);
   const Page = f.run(`class Root { ${lower(method(source, 'NavDestinationBuilder'))}
-    ${['redirectPushRouteToItsForum', 'handlePushNotificationRoute', 'openWebPage'].map(x => method(source, x)).join('\n')}
+    ${['redirectPushRouteToItsForum', 'handlePushNotificationRoute', 'openWebPage', 'selectTopicFromMaster',
+      'openTopicDetailById', 'flushTopicRead', 'canPresentRoute', 'topicVisibilityChanged', 'topicOnTop'].map(x => method(source, x)).join('\n')}
   }; Root`);
-  for (const name of ['CategoriesPage', 'SettingsPage', 'ForumsPage', 'SitesPage', 'NexusSitePage', 'WebViewPage']) f.context[name] = f.component(name);
+  for (const name of ['CategoriesPage', 'SettingsPage', 'ForumsPage', 'SitesPage', 'NexusSitePage', 'WebViewPage', 'TopicAudiencePage']) f.context[name] = f.component(name);
   const routes = [], cleared = [], switches = [], external = [], notices = [], dialogs = [];
   f.context.NavPathInfo = class { constructor(name, param) { Object.assign(this, { name, param }); } };
   f.context.PushNotificationNavigationEventBus = { clearPending: id => cleared.push(id) };
@@ -24,11 +28,22 @@ function rootFixture() {
   f.context.NexusSitePolicy = { useNative: () => true };
   const opened = [], markedRead = [], users = [];
   const context = { openLink: async (url, options) => external.push([url, options.appLinkingOnly]) };
-  const page = Object.assign(new Page(), { navPathStack: { pushPath: x => routes.push(x) }, hostContext: () => context,
+  const page = Object.assign(new Page(), { navPathStack: { pushPath: x => routes.push(x), size: () => routes.length,
+    getParamByIndex: index => routes[index]?.param }, hostContext: () => context, activeRoot: true, activeSheet: f.run('RootSheet.NONE'), currentUser: { id: 42 },
     getUIContext: () => ({ showAlertDialog: dialog => dialogs.push(dialog) }),
-    popNavigation() {}, showToast: text => notices.push(text), selectTopicFromMaster: (...args) => opened.push(args),
+    popNavigation() {}, showToast: text => notices.push(text),
+    selectTopicFromMaster(...args) { opened.push(args); return Page.prototype.selectTopicFromMaster.apply(this, args); },
     markPushNotificationRead: (...args) => markedRead.push(args), openUserProfile: (...args) => users.push(args) });
-  return { ...f, page, routes, opened, cleared, switches, markedRead, users, ability: context, external, notices, dialogs,
+  function showTopic(route) {
+    const count = markedRead.length;
+    page.handlePushNotificationRoute(route);
+    assert.equal(markedRead.length, count, 'a push is not a display event');
+    const { name, param } = routes.at(-1);
+    f.nodes.length = 0; page.NavDestinationBuilder(name, param);
+    const onShown = f.nodes.find(n => n.name === 'NavDestination').props.onShown;
+    onShown(); onShown(); assert.equal(markedRead.length, count + 1);
+  }
+  return { ...f, page, showTopic, routes, opened, cleared, switches, markedRead, users, ability: context, external, notices, dialogs,
     parsePush: f.context.parsePushNotificationRouteFromParameters, parseUri: f.context.parseArkDoUriToRoute,
     parseDiscourse: f.context.extractRouteFromDiscoursePayload, buildClick: f.context.buildPushClickData };
 }
@@ -192,9 +207,9 @@ test('Linux HTTPS legacy wrappers, raw URL data and native deep links still reac
       inputs.push({ [wrapper]: encoded ? JSON.stringify(data) : data });
     }
   }
-  for (const input of inputs) { const route = f.parsePush(input); assert.ok(route); f.page.handlePushNotificationRoute(route); }
+  for (const input of inputs) { const route = f.parsePush(input); assert.ok(route); f.showTopic(route); }
   for (const uri of ['arkdo://t/42/3', 'arkdo://linux.do/t/42', 'arkdo://browse?url=https%3A%2F%2Flinux.do%2Ft%2F42']) {
-    const route = f.parseUri(uri); assert.ok(route); f.page.handlePushNotificationRoute(route);
+    const route = f.parseUri(uri); assert.ok(route); f.showTopic(route);
   }
   assert.equal(f.opened.length, inputs.length + 3); assert.equal(f.markedRead.length, f.opened.length); assert.deepEqual(f.switches, []);
   assert.equal(f.cleared.length, f.opened.length); assert.equal(f.opened.at(-3)[3], 3);
@@ -202,12 +217,12 @@ test('Linux HTTPS legacy wrappers, raw URL data and native deep links still reac
 
 test('Discourse payload retains title and floor and unsupported Linux deep links require a tap to open inside the app', () => {
   const f = rootFixture(), route = f.parseDiscourse({ url: '/t/42/7', title: '原始标题', base_url: 'https://linux.do' });
-  assert.ok(route); f.page.handlePushNotificationRoute(route);
+  assert.ok(route); f.showTopic(route);
   assert.deepEqual(f.opened, [[42, undefined, '原始标题', 7, true]]); assert.deepEqual(f.markedRead, [[42, 7]]);
   f.page.handlePushNotificationRoute(f.parseUri('arkdo://u/alice'));
   assert.deepEqual(f.users, [['alice', '', '', 0]]);
   f.page.handlePushNotificationRoute(f.parseUri(`arkdo://browse?url=${encodeURIComponent('https://linux.do/latest')}`));
-  assert.deepEqual(f.routes, []); assert.deepEqual(f.external, []); assert.equal(f.cleared.length, 3);
+  assert.deepEqual(f.routes.map(row => row.name), ['topicDetail']); assert.deepEqual(f.external, []); assert.equal(f.cleared.length, 3);
   assert.equal(f.dialogs.length, 1);
   f.dialogs[0].secondaryButton.action();
   assert.deepEqual(f.external, []);

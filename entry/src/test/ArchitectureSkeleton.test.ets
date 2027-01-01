@@ -18,17 +18,19 @@ export default function architectureSkeletonTest() {
     });
 
     it('derivesSiteAddressesFromInjectedSite', 0, () => {
-      // 站点派生地址应由注入值推导（这是另外 20 余处 BASE_URL 调用的行为契约）。
-      // 测试会污染全局单例，用完后清零，避免影响其它用例。
-      AppConstants.setActiveSite('https://example.com', 'example.com');
-      expect(AppConstants.BASE_URL).assertEqual('https://example.com');
-      expect(AppConstants.HOST).assertEqual('example.com');
-      expect(AppConstants.HAS_ACTIVE_SITE).assertTrue();
-      expect(AppConstants.HOST_BOOTSTRAP_URL).assertEqual('https://example.com/session/csrf.json');
-      expect(AppConstants.LOGIN_URL).assertEqual('https://example.com/login');
-      expect(AppConstants.CHALLENGE_URL).assertEqual('https://example.com/challenge');
-      // 还原，避免单例污染
-      AppConstants.setActiveSite('', '');
+      const previousBaseUrl: string = AppConstants.BASE_URL;
+      const previousHost: string = AppConstants.HOST;
+      try {
+        AppConstants.setActiveSite('https://linux.do', 'linux.do');
+        expect(AppConstants.BASE_URL).assertEqual('https://linux.do');
+        expect(AppConstants.HOST).assertEqual('linux.do');
+        expect(AppConstants.HAS_ACTIVE_SITE).assertTrue();
+        expect(AppConstants.LOGIN_URL).assertEqual('https://linux.do/login');
+        expect(AppConstants.CHALLENGE_URL).assertEqual('https://linux.do/challenge');
+        expect(AppConstants.STATIC_CDN_BASE).assertEqual('https://cdn.ldstatic.com');
+      } finally {
+        AppConstants.setActiveSite(previousBaseUrl, previousHost);
+      }
     });
 
     it('allowsMinimalTopicAndUserShape', 0, () => {

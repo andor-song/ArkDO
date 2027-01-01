@@ -4,23 +4,101 @@ import { readEts, uiFixture } from './helpers/arkui-vm.mjs';
 
 // System APIs are stubbed; the resource lifecycle and error contracts run production methods.
 function videoFixture({ closeFails = false, metadataFails = false } = {}) {
-  const closed = [], released = [];
+  const closed = [], released = [], logs = [], discarded = [];
   const failure = new Error('metadata failed');
   const f = uiFixture({
+    canIUse: () => true,
     fs: { OpenMode: { READ_ONLY: 0, READ_WRITE: 1, CREATE: 2 },
       openSync: path => ({ fd: path === 'source' ? 1 : 2 }),
       closeSync: file => { closed.push(file.fd); if (closeFails) throw new Error('close failed'); },
-      statSync: () => ({ size: 123 }) },
+      statSync: () => ({ size: 123 }), unlinkSync: path => discarded.push(path) },
     media: { createAVTranscoder: async () => ({ release: async () => released.push('transcoder') }),
       createAVMetadataExtractor: async () => ({
         fetchMetadata: async () => { if (metadataFails) throw failure; return { duration: '2000', videoWidth: '640', videoHeight: '480' }; },
-        release: async () => released.push('extractor') }) }, Log: { i() {} }
+        release: async () => released.push('extractor') }), ContainerFormatType: {}, CodecMimeType: {} }, Log: { i: value => logs.push(value) }
   });
   f.load('services/upload/VideoTranscoder');
   const V = f.run('VideoTranscoder');
   const instance = new V({ cacheDir: '/cache' });
-  return { V, instance, closed, released, failure };
+  return { V, instance, closed, released, failure, context: f.context, logs, discarded };
 }
+const known = { durationSeconds: 2, width: 640, height: 480, rotation: 0 };
+const fit = f => f.instance.fit('source', 1024 * 1024, undefined, known);
+const tick = () => new Promise(resolve => setImmediate(resolve));
+
+for (const missing of ['AVMetadataExtractor', 'AVTranscoder', 'Core']) {
+  test(`no unnecessary file or SDK access without ${missing}`, async () => {
+    const f = videoFixture(); f.context.canIUse = key => key !== `SystemCapability.Multimedia.Media.${missing}`;
+    const outcome = await f.instance.fit('source', 1024 * 1024);
+    assert.match(outcome.error, /设备不支持/); assert.deepEqual(f.closed, []); assert.deepEqual(f.released, []);
+    assert.equal(f.discarded.length, 0);
+  });
+}
+
+test('transcode and metadata failures cannot expose an SDK path in diagnostics', async () => {
+  const f = videoFixture({ metadataFails: true });
+  f.failure.message = 'file:///private-folder/source'; f.failure.code = 'sensitive';
+  assert.ok((await f.instance.fit('source', 1024 * 1024)).error);
+  f.instance.runPass = async () => { throw f.failure; };
+  assert.ok((await fit(f)).error); assert.doesNotMatch(f.logs.join(' '), /private-folder|sensitive/);
+});
+
+for (const phase of ['create', 'prepare', 'release']) {
+  test(`cancel during ${phase} never publishes an output or starts later work`, async () => {
+    const f = videoFixture(), gate = Promise.withResolvers(), calls = [], events = {};
+    const transcoder = {
+      on(name, cb) { events[name] = cb; },
+      async prepare() { calls.push('prepare'); if (phase === 'prepare') await gate.promise; },
+      async start() { calls.push('start'); events.complete(); },
+      async release() { calls.push('release'); if (phase === 'release') await gate.promise; },
+      async cancel() { calls.push('cancel'); }
+    };
+    f.context.media.createAVTranscoder = async () => {
+      calls.push('create'); if (phase === 'create') await gate.promise; return transcoder;
+    };
+    const work = fit(f); await tick(); assert.equal(calls.at(-1), phase);
+    const stop = f.instance.cancel(); gate.resolve(); await stop;
+    const outcome = await work;
+    assert.equal(outcome.error, ''); assert.equal(outcome.path, undefined);
+    assert.equal(calls.includes('start'), phase === 'release');
+    assert.equal(calls.includes('prepare'), phase !== 'create');
+    assert.equal(calls.filter(c => c === 'release').length, 1); assert.deepEqual(f.closed, [2, 1]);
+    assert.equal(f.discarded.length, 1);
+  });
+}
+
+test('a cancelled transcode waits for engine shutdown, including when completion races with cancel', async () => {
+  const f = videoFixture(), stop = Promise.withResolvers(), events = {}, calls = [];
+  f.context.media.createAVTranscoder = async () => ({
+    on(name, cb) { events[name] = cb; }, async prepare() {}, async start() {},
+    async release() { calls.push('release'); }, async cancel() { calls.push('cancel'); await stop.promise; }
+  });
+  const work = fit(f); await tick();
+  const finish = f.instance.cancel(), duplicate = f.instance.cancel(); events.complete(); await tick();
+  const duringCancel = [calls.slice(), f.closed.slice()]; stop.resolve(); await Promise.all([finish, duplicate]);
+  const outcome = await work; assert.deepEqual(duringCancel, [['cancel'], []]);
+  assert.equal(outcome.error, ''); assert.equal(outcome.path, undefined);
+  assert.deepEqual(calls, ['cancel', 'release']); assert.deepEqual(f.closed, [2, 1]);
+});
+
+test('early native transcode errors never turn into successful output or a late start', async () => {
+  const f = videoFixture(), events = {}; let starts = 0;
+  f.context.media.createAVTranscoder = async () => ({
+    on(name, cb) { events[name] = cb; }, async prepare() { events.error({ code: 401, message: 'private' }); },
+    async start() { starts++; }, async release() {}
+  });
+  const outcome = await fit(f); assert.ok(outcome.error); assert.equal(starts, 0);
+  assert.doesNotMatch(f.logs.join(' '), /private/); assert.deepEqual(f.closed, [2, 1]);
+});
+
+test('valid video compression still produces a nonempty local output and closes both files', async () => {
+  const f = videoFixture(), events = {};
+  f.context.media.createAVTranscoder = async () => ({ on(name, cb) { events[name] = cb; }, async prepare() {},
+    async start() { events.complete(); }, async release() {} });
+  assert.match((await fit(f)).path, /^\/cache\/arkdo_transcode_.+\.mp4$/); assert.deepEqual(f.closed, [2, 1]);
+  f.context.fs.statSync = () => ({ size: 0 });
+  const bad = await fit(f); assert.ok(bad.error); assert.equal(bad.path, undefined); assert.equal(f.discarded.length, 1);
+});
 test('transcode close failure cannot skip source cleanup or replace the original failure', async () => {
   const f = videoFixture({ closeFails: true });
   const failure = new Error('prepare failed');
@@ -150,11 +228,14 @@ test('image upload reports file errors without reaching the network', async () =
   assert.equal((await upload.uploadImageUri('source')).error, '图片读取失败');
   assert.equal(posts, 0);
 });
-test('public image directory failure falls back to no image and returns its queue slot', async () => {
-  const f = uiFixture({ fs: { mkdirSync() { throw new Error('no permission'); }, accessSync: () => false }, Log: { w() {} } });
-  f.load('services/site/reader/PublicSiteImageCache');
-  const cache = f.run('PublicSiteImageCache');
-  assert.equal(await cache.load({ cacheDir: '/cache' }, 'https://attach.52pojie.cn/forum/202612/23/example.png'), '');
-  assert.equal(cache.active, 0);
-  assert.equal(cache.pending.size, 0);
+test('a failed native image read releases its queue slot and the same URL can be requested again', async () => {
+  const f = uiFixture({ Log: { i() {} } });
+  f.load('services/network/BridgeImageLoader');
+  const loader = f.run('new BridgeImageLoader("test", 1, 4, 512, 1048576)');
+  const requests = [], first = 'https://linux.do/uploads/one.png', next = 'https://linux.do/uploads/two.png';
+  loader.attachBridge({ mediaScope: () => 'user', publicImages: () => undefined,
+    async getImageBase64(url) { requests.push(url); throw new Error('read failed'); } });
+  assert.deepEqual(await Promise.all([loader.load(first), loader.load(next)]), [undefined, undefined]);
+  assert.equal(await loader.load(first), undefined);
+  assert.deepEqual(requests, [first, next, first]);
 });

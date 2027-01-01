@@ -40,6 +40,8 @@ export struct SolvedPostsPage {
   onOpenTopic: (topicId: number, title: string, postNumber?: number) => void = () => {};
 
   @State private items: SolvedPostItem[] = [];
+  // 同一解答的标题和摘要也会变,只在首屏替换时更新 ForEach 捕获的行。
+  @State private rowGeneration: number = 0;
   @State private categories: TopicCategory[] = [];
   @State private isInitialLoading: boolean = false;
   @State private isRefreshing: boolean = false;
@@ -118,7 +120,8 @@ export struct SolvedPostsPage {
               ListItem() {
                 this.SolvedRow(item)
               }
-            }, (item: SolvedPostItem, index: number) => `${item.topicId}_${item.postNumber}_${index}`)
+            }, (item: SolvedPostItem, index: number) =>
+              `${this.rowGeneration}_${item.topicId}_${item.postNumber}_${index}`)
 
             ListItem() {
               ListFooter({ isLoading: this.isLoadingMore, hasMore: this.hasMore })
@@ -249,6 +252,7 @@ export struct SolvedPostsPage {
     }
 
     this.items = result.data.items;
+    this.rowGeneration++;
     this.hasMore = result.data.hasMore;
     this.message = '';
     Log.i(`${LOG_TAG} initial loaded user=${this.username} count=${this.items.length} hasMore=${this.hasMore}`);

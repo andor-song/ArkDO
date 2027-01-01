@@ -410,9 +410,8 @@ export struct CategoryDrawer {
       }
       .listDirection(Axis.Horizontal)
       .fadingEdge(true, { fadingEdgeLength: LengthMetrics.vp(18) })
-      // Fade 而不是 Spring:横向列表的弹簧回弹会在边界露出一段空白,
-      // 而这里两边贴着的就是面板边缘,淡出更干净。
-      .edgeEffect(EdgeEffect.Fade)
+      // 保留内容渐隐提示，不显示越界高亮或弹性留白。
+      .edgeEffect(EdgeEffect.None)
       .scrollBar(BarState.Off)
       .width('100%')
       .height(FEED_CHIP_STRIP_HEIGHT)
@@ -449,7 +448,7 @@ export struct CategoryDrawer {
       }, (option: TopPeriodOption) => `tp${option.value}`)
     }
     .listDirection(Axis.Horizontal)
-    .edgeEffect(EdgeEffect.Fade)
+    .edgeEffect(EdgeEffect.None)
     .scrollBar(BarState.Off)
     .width('100%')
     // 与上面那排同高:紧凑胶囊 30 + 下外边距 8。横向 List 在 Column 里量不出自身高度,不给就塌成 0。
@@ -1205,7 +1204,7 @@ export struct CategoryDrawer {
       }
       .scrollable(ScrollDirection.Horizontal)
       .scrollBar(BarState.Off)
-      .edgeEffect(EdgeEffect.Fade)
+      .edgeEffect(EdgeEffect.None)
       // 必须给高度:横向 Scroll 在 Row 里不给高度会按内容撑,而内容在切换时有/无胶囊,
       // 高度一变按钮就跟着上下动。钉死 26 = 胶囊高度。
       .height(26)

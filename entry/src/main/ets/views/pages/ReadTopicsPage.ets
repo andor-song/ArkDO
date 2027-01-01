@@ -38,6 +38,8 @@ export struct ReadTopicsPage {
   onOpenTopicAtPost: (topic: Topic, postNumber: number) => void = () => {};
 
   @State private topics: Topic[] = [];
+  // 首屏替换时让 TopicListItem 绑定新的 Topic 实例,续页保留已有行。
+  @State private rowGeneration: number = 0;
   @State private categories: TopicCategory[] = [];
   @State private isInitialLoading: boolean = false;
   @State private isRefreshing: boolean = false;
@@ -220,7 +222,7 @@ export struct ReadTopicsPage {
               }
             })
             // key 纳入 bookmarked:与首页同理,收藏态变化时强制重建该行绑新实例。
-          }, (topic: Topic) => `${topic.id}_${topic.bookmarked === true ? 1 : 0}`)
+          }, (topic: Topic) => `${this.rowGeneration}_${topic.id}_${topic.bookmarked === true ? 1 : 0}`)
 
           ListItem() {
             ListFooter({ isLoading: this.isLoadingMore, hasMore: this.hasMore })
@@ -283,6 +285,7 @@ export struct ReadTopicsPage {
     }
 
     this.topics = result.data.topics;
+    this.rowGeneration++;
     this.currentPage = 0;
     this.hasMore = result.data.hasMore;
     this.message = '';

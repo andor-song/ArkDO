@@ -4,11 +4,12 @@ import webview from '@ohos.web.webview';
 import { common, OpenLinkOptions } from '@kit.AbilityKit';
 import { BusinessError, pasteboard } from '@kit.BasicServicesKit';
 import { HdsNavigation, HdsNavigationTitleMode } from '@kit.UIDesignKit';
-import { WebRouteParam } from '../../navigation/AppRoutes';
+import { WebFlowVisibility, WebRouteParam } from '../../navigation/AppRoutes';
 import { WebAddress } from '../../services/content/WebAddress';
+import { VisibleWebDns } from '../../platform/web/VisibleWebDns';
 import { DohManager, WebEngineResult } from '../../services/network/DohManager';
 import { DohResolveMode } from '../../services/network/DohProfiles';
-import { WebSessionManager } from '../../services/web/WebSessionManager';
+import { WebSessionManager } from '../../platform/web/WebSessionManager';
 import { WebResourceDiagnostics } from '../../services/web/WebResourceDiagnostics';
 import { friendlyWebLoadFailure } from '../../services/network/UserFacingError';
 import { SYS_TOP_INSET_KEY } from '../../common/utils/ImmersiveWindow';
@@ -29,15 +30,21 @@ export struct WebViewPage {
   @StorageProp(THEME_ACCENT_KEY) private accent: ThemeAccent = DEFAULT_ACCENT;
   @StorageProp(SYS_TOP_INSET_KEY) private sysTopInset: number = 0;
   url: string = '';
+  waitForShown: boolean = false;
   pageTitle: string = '';
   onBackReady: (handler: () => boolean) => void = () => {};
   onHiddenReady: (handler: () => void) => void = () => {};
+  onShownReady: (handler: () => void) => void = () => {};
   onBack: () => void = () => {};
   onOpenDoh: () => void = () => {};
   private controller: webview.WebviewController = new webview.WebviewController();
   private resourceDiagnostics: WebResourceDiagnostics = new WebResourceDiagnostics('WebViewPage');
   private readonly dnsOwner: Object = new Object();
   private temporaryDns: boolean = false;
+  private alive: boolean = false;
+  @State private webMountSequence: number = 0;
+  private appeared: boolean = false;
+  private rendererInterrupted: boolean = false;
   private cookiesRestricted: boolean = false;
   private privateSession: boolean = false;
   private initialAddress: string = '';
@@ -54,20 +61,42 @@ export struct WebViewPage {
   @State private canTryAutomaticDns: boolean = false;
 
   aboutToAppear(): void {
+    this.appeared = true;
     this.onBackReady(() => this.consumeBack());
-    this.onHiddenReady(() => this.restoreDns());
-    this.prepareWeb();
+    this.onHiddenReady(() => this.hideWeb());
+    this.onShownReady(() => this.resumeWeb());
+    if (!this.waitForShown) this.resumeWeb();
   }
 
   aboutToDisappear(): void {
+    this.appeared = false;
+    this.hideWeb();
+  }
+
+  private hideWeb(): void {
+    this.alive = false;
+    this.releaseWeb();
+  }
+
+  private resumeWeb(): void {
+    if (!this.appeared || this.alive) return;
+    this.alive = true;
+    // 进程异常退出后，往返设置页不能自动重开刚才的网页。
+    if (!this.rendererInterrupted) this.prepareWeb();
+  }
+
+  private releaseWeb(): void {
+    this.webMountSequence++;
+    const wasReady: boolean = this.webReady;
+    const stoppedForDns: boolean = this.temporaryDns;
+    this.webReady = false;
+    this.isLoading = false;
     this.restoreDns();
+    if (wasReady && !stoppedForDns) {
+      try { this.controller.stop(); } catch (_) { /* The controller may already be detached. */ }
+    }
     if (this.privateSession) {
       this.privateSession = false;
-      try {
-        this.controller.stop();
-      } catch (_) {
-        // The controller may already be detached.
-      }
       WebSessionManager.endPrivateSession();
     }
     if (this.cookiesRestricted) {
@@ -76,47 +105,71 @@ export struct WebViewPage {
     }
   }
 
+  private ownsWeb(mount: number): boolean {
+    return this.alive && this.webReady && mount === this.webMountSequence;
+  }
+
+  // 菜单可能晚于页面隐藏、重新挂载或重定向才收到点击。只操作用户当时看到的地址。
+  // 初始化失败时也需要能重试和返回，不能以 webReady 作为工具栏的前提。
+  private pageAction(action: () => void): () => void {
+    const mount = this.webMountSequence;
+    const address = this.currentAddress;
+    return (): void => {
+      if (this.alive && mount === this.webMountSequence && address === this.currentAddress) action();
+    };
+  }
+
   private context(): common.Context {
     return this.getUIContext().getHostContext() as common.Context;
   }
 
   private prepareWeb(): boolean {
+    if (!this.alive) return false;
     const address: string | undefined = WebAddress.absolute(this.url);
     if (!address) {
-      this.showLoadError('仅支持有效的 HTTP 或 HTTPS 链接。');
+      this.failWeb('仅支持有效的 HTTP 或 HTTPS 链接。');
       return false;
     }
     if (!this.webReady) {
-      this.initialAddress = address;
-      this.updateAddress(address);
+      // A failed re-entry must retain the validated target, not the last main-frame error.
+      // The original route, never a redirect, chooses the storage partition.
+      this.initialAddress = WebAddress.absolute(this.currentAddress) ?? address;
+      this.updateAddress(this.initialAddress);
       this.displayTitle = this.pageTitle || this.addressHost;
-      this.incognito = !WebAddress.isTrustedEcosystemHost(this.addressHost);
+      this.incognito = !WebAddress.isTrustedEcosystemHost(WebAddress.host(address));
+      this.failedAddress = '';
     }
-    const result: WebEngineResult = DohManager.ensureWebEngine(this.context());
+    const result: WebEngineResult = DohManager.ensureWebEngine(this.context(), new VisibleWebDns());
     if (result !== 'ok') {
-      this.showLoadError(result === 'engineError' ? '网页引擎启动失败，请重试。' :
+      this.failWeb(result === 'engineError' ? '网页引擎启动失败，请重试。' :
         '网络解析配置未能应用。请检查 DoH 设置后重试。');
       return false;
     }
     if (!this.cookiesRestricted) {
       this.cookiesRestricted = WebSessionManager.restrictThirdPartyCookies();
       if (!this.cookiesRestricted) {
-        this.showLoadError('网页隐私设置未能应用，请重试。');
+        this.failWeb('网页隐私设置未能应用，请重试。');
         return false;
       }
+    }
+    if (!this.incognito && !this.webReady && !WebSessionManager.prepareVisibleSharedSession()) {
+      this.failWeb('网页会话准备失败，请重试。');
+      return false;
     }
     if (this.incognito && !this.privateSession) {
       this.privateSession = WebSessionManager.beginPrivateSession();
       if (!this.privateSession) {
-        this.showLoadError('网页临时会话未能准备，请重试。');
+        this.failWeb('网页临时会话未能准备，请重试。');
         return false;
       }
     }
     this.hasError = false;
+    this.rendererInterrupted = false;
     this.canTryAutomaticDns = false;
     this.errorDetail = '';
     this.progress = 0;
     this.isLoading = true;
+    if (!this.webReady) this.webMountSequence++;
     this.webReady = true;
     return true;
   }
@@ -136,7 +189,7 @@ export struct WebViewPage {
 
         Stack() {
           if (this.webReady) {
-            this.WebContent()
+            this.WebContent(this.webMountSequence)
           }
 
           if (this.hasError) {
@@ -160,7 +213,7 @@ export struct WebViewPage {
   }
 
   @Builder
-  private WebContent() {
+  private WebContent(mount: number) {
     Web({ src: this.initialAddress, controller: this.controller, incognitoMode: this.incognito })
       .javaScriptAccess(true)
       .domStorageAccess(true)
@@ -170,29 +223,34 @@ export struct WebViewPage {
       .fileAccess(false)
       .mixedMode(MixedMode.Compatible)
       .multiWindowAccess(true)
-      .onOverrideUrlLoading((request: WebResourceRequest) => !this.allowNavigation(request.getRequestUrl()))
+      .onOverrideUrlLoading((request: WebResourceRequest) =>
+        !this.ownsWeb(mount) || !this.allowNavigation(request.getRequestUrl()))
       .onLoadIntercept((event: OnLoadInterceptEvent) =>
-        event.data.isMainFrame() && !this.allowNavigation(event.data.getRequestUrl()))
-      .onWindowNew((event: OnWindowNewEvent) => this.openNewWindow(event))
+        !this.ownsWeb(mount) || (event.data.isMainFrame() && !this.allowNavigation(event.data.getRequestUrl())))
+      .onWindowNew((event: OnWindowNewEvent) => {
+        if (!this.ownsWeb(mount)) return;
+        this.openNewWindow(event, mount);
+      })
       .onNavigationEntryCommitted((event: LoadCommittedDetails) => {
+        if (!this.ownsWeb(mount)) return;
         if (event.isMainFrame) this.updateAddress(event.url);
       })
       .cacheMode(CacheMode.Default)
       .width('100%')
       .height('100%')
-      .onControllerAttached(() => {
-        WebSessionManager.applyUserAgent(this.controller, 'WebViewPage');
-      })
       .onTitleReceive((event: OnTitleReceiveEvent) => {
+        if (!this.ownsWeb(mount)) return;
         if (event.title.length > 0) {
           this.displayTitle = event.title;
         }
       })
       .onProgressChange((event: OnProgressChangeEvent) => {
+        if (!this.ownsWeb(mount)) return;
         this.progress = event.newProgress;
       })
       // 新一轮导航开始:清掉上一次的错误页(重试成功时靠它把错误页揭掉)。
       .onPageBegin((event: OnPageBeginEvent) => {
+        if (!this.ownsWeb(mount)) return;
         this.updateAddress(event.url);
         this.canTryAutomaticDns = false;
         this.resourceDiagnostics.beginNavigation();
@@ -202,10 +260,18 @@ export struct WebViewPage {
         this.progress = 0;
       })
       .onPageEnd(() => {
+        if (!this.ownsWeb(mount)) return;
         this.isLoading = false;
         if (!this.incognito) WebSessionManager.saveCookies('WebViewPage');
       })
+      .onRenderExited(() => {
+        if (!this.ownsWeb(mount)) return;
+        this.rendererInterrupted = true;
+        this.displayTitle = this.addressHost;
+        this.failWeb('网页已停止运行，请重试。');
+      })
       .onErrorReceive((event: OnErrorReceiveEvent) => {
+        if (!this.ownsWeb(mount)) return;
         try {
           const diagnostic: string = this.resourceDiagnostics.failure(
             event.request.getRequestUrl(), event.request.isMainFrame(), event.error.getErrorCode());
@@ -216,6 +282,7 @@ export struct WebViewPage {
         this.handleErrorReceive(event);
       })
       .onResourceLoad((event: OnResourceLoadEvent) => {
+        if (!this.ownsWeb(mount)) return;
         const diagnostic: string = this.resourceDiagnostics.resource(event.url);
         if (diagnostic.length > 0) Log.i(diagnostic);
       })
@@ -241,7 +308,8 @@ export struct WebViewPage {
           icon: $r('sys.symbol.chevron_left'),
           label: '返回',
           action: () => {
-            this.handleBack();
+            // 返回属于整个目的地，即使连续两次未能挂载网页也要能退出。
+            if (this.alive) this.handleBack();
           }
         },
         stackBuilder: () => {
@@ -265,31 +333,38 @@ export struct WebViewPage {
     Row({ space: 4 }) {
       Blank().width(40).height(44)
       Column({ space: 2 }) {
-        Text(this.displayTitle)
-          .fontSize(16).fontWeight(FontWeight.Medium)
-          .fontColor($r('app.color.text_primary'))
-          .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).width('100%')
-        Text(this.addressHost)
-          .fontSize(12).fontColor($r('app.color.text_secondary'))
-          .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).width('100%')
+        if (this.displayTitle.trim().length > 0 && this.displayTitle.trim().toLowerCase() !== this.addressHost) {
+          Text(this.displayTitle)
+            .fontSize(16).fontWeight(FontWeight.Medium)
+            .fontColor($r('app.color.text_primary'))
+            .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).width('100%')
+          Text(this.addressHost)
+            .fontSize(12).fontColor($r('app.color.text_secondary'))
+            .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).width('100%')
+        } else {
+          Text(this.addressHost)
+            .fontSize(16).fontWeight(FontWeight.Medium)
+            .fontColor($r('app.color.text_primary'))
+            .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).width('100%')
+        }
       }
-      .layoutWeight(1).alignItems(HorizontalAlign.Start)
+      .layoutWeight(1).alignItems(HorizontalAlign.Start).justifyContent(FlexAlign.Center)
       Button({ type: ButtonType.Circle }) {
         SymbolGlyph($r('sys.symbol.arrow_clockwise'))
           .fontSize(20).fontColor([$r('app.color.text_primary')])
       }
       .width(44).height(44).backgroundColor(Color.Transparent)
       .accessibilityText('刷新网页')
-      .onClick(() => this.reload())
+      .onClick(this.pageAction(() => this.reload()))
       Button({ type: ButtonType.Circle }) {
         FaIconView({ icon: getFaIcon('ellipsis-vertical'), color: $r('app.color.text_primary'), iconSize: 20 })
       }
       .width(44).height(44).backgroundColor(Color.Transparent)
       .accessibilityText('网页更多操作')
       .bindMenu([
-        { value: '复制链接', action: () => { this.copyLink(); } },
-        { value: '关闭网页', action: () => { this.restoreDns(); this.onBack(); } },
-        { value: '用系统浏览器打开', action: () => { this.openInBrowser(); } }
+        { value: '复制链接', action: this.pageAction(() => { this.copyLink(); }) },
+        { value: '关闭网页', action: this.pageAction(() => { this.restoreDns(); this.onBack(); }) },
+        { value: '用系统浏览器打开', action: this.pageAction(() => { this.openInBrowser(); }) }
       ])
     }
     .width('100%').height(56).padding({ left: 16, right: 12 })
@@ -324,9 +399,9 @@ export struct WebViewPage {
           .height(40)
           .padding({ left: 28, right: 28 })
           .borderRadius(20)
-          .onClick(() => {
+          .onClick(this.pageAction(() => {
             this.reload();
-          })
+          }))
 
         Button('DoH 设置')
           .fontSize(15)
@@ -335,10 +410,10 @@ export struct WebViewPage {
           .height(40)
           .padding({ left: 20, right: 20 })
           .borderRadius(20)
-          .onClick(() => {
+          .onClick(this.pageAction(() => {
             this.restoreDns();
             this.onOpenDoh();
-          })
+          }))
       }
       .margin({ top: 22 })
 
@@ -349,7 +424,7 @@ export struct WebViewPage {
           .backgroundColor($r('app.color.surface_muted'))
           .height(40)
           .margin({ top: 12 })
-          .onClick(() => this.tryAutomaticDns())
+          .onClick(this.pageAction(() => this.tryAutomaticDns()))
       }
     }
     .width('100%')
@@ -370,9 +445,15 @@ export struct WebViewPage {
     return typeof address === 'string' && WebAddress.absolute(address) !== undefined;
   }
 
-  private openNewWindow(event: OnWindowNewEvent): void {
-    event.handler.setWebController(null);
-    if (this.allowNavigation(event.targetUrl)) this.loadAddress(event.targetUrl);
+  private openNewWindow(event: OnWindowNewEvent, mount: number): void {
+    const target = event.targetUrl;
+    try {
+      event.handler.setWebController(null);
+    } catch (_) {
+      Log.i(`${LOG_TAG} popup handler unavailable`);
+      return;
+    }
+    if (this.ownsWeb(mount)) this.loadAddress(target);
   }
 
   private handleErrorReceive(event: OnErrorReceiveEvent): void {
@@ -404,10 +485,12 @@ export struct WebViewPage {
   }
 
   private reload(): void {
+    if (!this.alive) return;
     const alreadyMounted: boolean = this.webReady;
     const failed: string = this.hasError ? this.failedAddress : '';
     this.restoreDns();
-    if (!this.prepareWeb() || !alreadyMounted) return;
+    if (!this.prepareWeb()) return;
+    if (!alreadyMounted) return;
     if (failed.length > 0) {
       this.loadAddress(failed);
       return;
@@ -420,7 +503,8 @@ export struct WebViewPage {
   }
 
   private tryAutomaticDns(): void {
-    if (!this.canTryAutomaticDns || !DohManager.canUseAutomaticForExternalPage(this.context())) return;
+    if (!this.alive || !this.webReady || !this.canTryAutomaticDns ||
+      !DohManager.canUseAutomaticForExternalPage(this.context())) return;
     if (!DohManager.applyTransientMode(this.context(), DohResolveMode.AUTO, this.dnsOwner)) {
       this.showLoadError('临时解析设置未能应用，请检查 DoH 设置。');
       return;
@@ -442,10 +526,15 @@ export struct WebViewPage {
   }
 
   private loadAddress(address: string): void {
-    if (!this.allowNavigation(address)) return;
+    if (!this.alive || !this.webReady || !this.allowNavigation(address)) return;
+    const mount = this.webMountSequence;
     try {
       this.controller.loadUrl(address);
     } catch (_) {
+      if (!this.ownsWeb(mount)) return;
+      // 同步失败没有 onPageBegin。重试应打开目标链接，不能刷新上一份文档。
+      this.updateAddress(address);
+      this.failedAddress = address;
       this.showLoadError('网页未能开始加载，请重试。');
     }
   }
@@ -457,22 +546,27 @@ export struct WebViewPage {
     this.errorDetail = detail;
   }
 
+  private failWeb(detail: string): void {
+    this.releaseWeb();
+    this.showLoadError(detail);
+  }
+
   private copyLink(): void {
     if (this.currentAddress.length > 0) this.copyToClipboard(this.currentAddress, '链接已复制');
   }
 
   private copyToClipboard(link: string, okMessage: string): void {
+    const success = this.pageAction(() => this.showToast(okMessage));
+    const failure = this.pageAction(() => this.showToast('复制失败'));
     try {
       const data: pasteboard.PasteData = pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, link);
-      pasteboard.getSystemPasteboard().setData(data).then(() => {
-        this.showToast(okMessage);
-      }).catch((err: BusinessError) => {
+      pasteboard.getSystemPasteboard().setData(data).then(success).catch((err: BusinessError) => {
         Log.i(`${LOG_TAG} copy link failed code=${err.code}`);
-        this.showToast('复制失败');
+        failure();
       });
-    } catch (error) {
-      Log.i(`${LOG_TAG} copy link threw: ${JSON.stringify(error)}`);
-      this.showToast('复制失败');
+    } catch (_) {
+      Log.i(`${LOG_TAG} copy link unavailable`);
+      failure();
     }
   }
 
@@ -482,17 +576,18 @@ export struct WebViewPage {
       this.showToast('当前页面地址无法用浏览器打开');
       return;
     }
+    const fallback = this.pageAction(() => this.fallbackToCopy(link));
     this.restoreDns();
     try {
       const options: OpenLinkOptions = { appLinkingOnly: false };
       (this.getUIContext().getHostContext() as common.UIAbilityContext).openLink(link, options)
         .catch((err: BusinessError) => {
-          Log.i(`${LOG_TAG} open link failed code=${err.code} msg=${err.message}`);
-          this.fallbackToCopy(link);
+          Log.i(`${LOG_TAG} open link failed code=${err.code}`);
+          fallback();
         });
-    } catch (error) {
-      Log.i(`${LOG_TAG} open link threw: ${JSON.stringify(error)}`);
-      this.fallbackToCopy(link);
+    } catch (_) {
+      Log.i(`${LOG_TAG} open link unavailable`);
+      fallback();
     }
   }
 
@@ -514,7 +609,7 @@ export struct WebViewPage {
   }
 
   private consumeBack(): boolean {
-    if (!this.webReady) return false;
+    if (!this.alive || !this.webReady) return false;
     try {
       if (this.controller.accessBackward()) {
         this.controller.backward();
@@ -534,26 +629,52 @@ export struct WebDestination {
   onClose: () => void = () => {};
   onBackReady: (handler: () => boolean) => void = () => {};
   onOpenDoh: () => void = () => {};
+  flow: WebFlowVisibility = new WebFlowVisibility();
+  onConsumeOverlayBack: () => boolean = () => false;
+  isTop: () => boolean = () => true;
+  private visible: boolean = false;
   private webBack: () => boolean = () => false;
   private webHidden: () => void = () => {};
+  private webShown: () => void = () => {};
+
+  aboutToDisappear(): void {
+    this.flow.hidden(this);
+  }
 
   build() {
     NavDestination() {
       WebViewPage({
+        waitForShown: true,
         url: this.param.url,
         pageTitle: this.param.title,
         onBackReady: (handler: () => boolean) => {
           this.webBack = handler;
-          this.onBackReady(handler);
+          if (this.visible) this.onBackReady(handler);
         },
         onHiddenReady: (handler: () => void) => { this.webHidden = handler; },
+        onShownReady: (handler: () => void) => {
+          this.webShown = handler;
+          if (this.visible && this.isTop()) handler();
+        },
         onBack: () => { this.onClose(); },
         onOpenDoh: () => { this.onOpenDoh(); }
       })
     }
     .hideTitleBar(true)
     .backgroundColor($r('app.color.page_bg'))
-    .onBackPressed(() => this.webBack())
-    .onHidden(() => { this.webHidden(); })
+    .onBackPressed(() => this.onConsumeOverlayBack() || this.webBack())
+    .onHidden(() => { this.flow.hidden(this); })
+    .onShown(() => {
+      if (!this.isTop()) return;
+      this.flow.shown(this, (active: boolean): void => {
+        this.visible = active && this.isTop();
+        if (this.visible) {
+          this.onBackReady(this.webBack);
+          this.webShown();
+        } else {
+          this.webHidden();
+        }
+      });
+    })
   }
 }

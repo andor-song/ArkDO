@@ -54,6 +54,64 @@ export enum AppRouteName {
   RED_ENVELOPE = 'redEnvelope'
 }
 
+// 每个 Navigation 独立持有。相同用户/话题也会重复入栈，按原始路由参数对象区分，
+// 不在路由上保存组件引用。换账号重建子页时，旧页的延迟卸载不能注销新页。
+export class RouteOverlayBack {
+  private handlers: WeakMap<Object, () => boolean> = new WeakMap();
+
+  bind(param: Object, handler: () => boolean): () => void {
+    this.handlers.set(param, handler);
+    return () => {
+      if (this.handlers.get(param) === handler) this.handlers.delete(param);
+    };
+  }
+
+  consume(param: Object | undefined): boolean {
+    return param !== undefined && (this.handlers.get(param)?.() ?? false);
+  }
+}
+
+// Sibling Navigations do not send each other onHidden. Only the shown destination
+// in the active stack may mount Web, even if the old stack remains in the tree.
+export class WebFlowVisibility {
+  private canPresent: () => boolean;
+  private owner?: Object;
+  private visible?: boolean;
+  private update?: (visible: boolean) => void;
+
+  constructor(canPresent: () => boolean = () => true) {
+    this.canPresent = canPresent;
+  }
+
+  refresh(): void {
+    if (!this.update) return;
+    const visible = this.canPresent();
+    if (visible === this.visible) return;
+    this.visible = visible;
+    this.update(visible);
+  }
+
+  shown(owner: Object, update: (visible: boolean) => void): void {
+    if (this.owner !== owner) this.update?.(false);
+    this.owner = owner;
+    this.update = update;
+    this.visible = undefined;
+    this.refresh();
+  }
+
+  hidden(owner: Object): void {
+    if (this.owner !== owner) return;
+    this.clear();
+  }
+
+  clear(): void {
+    this.update?.(false);
+    this.update = undefined;
+    this.owner = undefined;
+    this.visible = undefined;
+  }
+}
+
 export interface WebRouteParam {
   url: string;
   title: string;
@@ -72,6 +130,7 @@ export function isWebRouteParam(param: Object | undefined): boolean {
 }
 
 export interface TopicDetailRouteParam {
+  privateMessage?: boolean;
   topicId: number;
   slug?: string;
   title: string;
@@ -325,37 +384,19 @@ export function isDraftsRouteParam(param: Object | undefined): boolean {
   return typeof candidate.username === 'string';
 }
 
-// 原生聊天页参数:直聊频道 id + 标题 + 当前登录者。channelId 是打开目的地的唯一 key;
-// currentUser 用于渲染时区分「自己/对方」气泡(不完全依赖每条消息的 user.id,乐观气泡需要)。
+// 导航参数只描述频道；打开时的会话归属由 Root 在内存中按参数对象绑定。
 export interface ChatRouteParam {
   channelId: number;
-  title: string;
-  currentUserId?: number;
-  currentUsername?: string;
-  currentAvatarTemplate?: string;
-  currentDisplayName?: string;
 }
 
-export function buildChatRouteParam(channelId: number, title: string,
-  currentUserId?: number, currentUsername?: string, currentAvatarTemplate?: string,
-  currentDisplayName?: string): ChatRouteParam {
-  return {
-    channelId: channelId,
-    title: title,
-    currentUserId: currentUserId,
-    currentUsername: currentUsername,
-    currentAvatarTemplate: currentAvatarTemplate,
-    currentDisplayName: currentDisplayName
-  };
+export function buildChatRouteParam(channelId: number): ChatRouteParam {
+  return { channelId: channelId };
 }
 
 export function isChatRouteParam(param: Object | undefined): boolean {
-  if (!param) {
-    return false;
-  }
+  if (!param) return false;
   const candidate: ChatRouteParam = param as ChatRouteParam;
-  return typeof candidate.channelId === 'number' &&
-    (candidate.title === undefined || typeof candidate.title === 'string');
+  return Number.isSafeInteger(candidate.channelId) && candidate.channelId > 0;
 }
 
 // 全部徽章页参数:目标用户名 + 徽章总数(用于标题「徽章 · N」,0 表示未知)。

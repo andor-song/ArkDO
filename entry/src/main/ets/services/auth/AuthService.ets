@@ -1,16 +1,12 @@
 import { SidebarTag, User } from '../../models/User';
 import { NameCollator } from '../../common/utils/NameCollator';
-import { AppConstants } from '../../common/constants/AppConstants';
-import { ChallengeState, JsonNetworkClient, NetworkResult } from '../network/NetworkTypes';
-import { AUTH_COOKIE_NAME, WebSessionManager } from '../web/WebSessionManager';
+import { ChallengeState, JsonNetworkClient, JsonRequestOptions, NetworkResult } from '../network/NetworkTypes';
 import { forwardFailure, unexpectedResponse } from '../network/NetworkResults';
 import { CookiePresence } from '../web/CookieProbe';
 import { SessionVerdict, isTokenDeclaredDead, judgeSession } from './SessionVerdict';
 
 const CURRENT_SESSION_PATH: string = '/session/current.json';
-// 未登录时 /session/current.json 的状态码。Discourse 对匿名请求回 404 + 空 body,
-// 而非 200 + current_user:null——它是登出/会话过期的判据,不是错误。
-const CURRENT_SESSION_ANONYMOUS_STATUS: number = 404;
+const AUTH_COOKIE_NAME: string = '_t';
 
 interface DiscourseCurrentSessionResponse {
   current_user?: DiscourseCurrentUser | null;
@@ -62,6 +58,15 @@ export interface SessionProbe {
 }
 
 export class AuthService {
+  // Compare the payload with the verified partition before publishing any identity or counts.
+  static confirmedLoss(result: NetworkResult<SessionProbe>, expectedId?: number): boolean {
+    if (result.challengeState !== ChallengeState.NONE || result.error?.requiresChallenge) return false;
+    if (result.loggedOutByServer) return result.statusCode === 401 || result.statusCode === 404;
+    const probe = result.success ? result.data : undefined;
+    return result.statusCode === 401 || result.notLoggedIn === true || probe?.verdict === 'anonymous-confirmed' ||
+      (expectedId !== undefined && probe?.verdict === 'logged-in' && probe.user?.id !== expectedId);
+  }
+
   private bridge: JsonNetworkClient;
   private cookiePresence: (name: string) => CookiePresence;
   // 在途的会话探测。真机日志里出现过同一毫秒发出两次 GET /session/current.json
@@ -74,7 +79,7 @@ export class AuthService {
     this.bridge = bridge;
     this.cookiePresence = cookiePresence !== undefined
       ? cookiePresence
-      : (name: string): CookiePresence => WebSessionManager.getCookiePresenceForUrl(AppConstants.BASE_URL, name);
+      : (_name: string): CookiePresence => CookiePresence.UNKNOWN;
   }
 
   // 会话探测：把 /session/current.json 的一次响应翻译成四态，本身不做迟滞决策
@@ -83,11 +88,11 @@ export class AuthService {
   // 旧实现在这里内联判断「404 且 hasCookie('_t') 为假 → 确认登出」，而 hasCookie 在
   // fetchCookieSync 抛异常时返回 false：一次 Cookie API 抖动就能把用户掀下线。
   // 现在探测异常 = UNKNOWN = 不下任何结论。
-  async probeSession(): Promise<NetworkResult<SessionProbe>> {
+  async probeSession(options?: JsonRequestOptions): Promise<NetworkResult<SessionProbe>> {
     if (this.inFlightProbe !== undefined) {
       return this.inFlightProbe;
     }
-    const probe: Promise<NetworkResult<SessionProbe>> = this.probeSessionOnce();
+    const probe: Promise<NetworkResult<SessionProbe>> = this.probeSessionOnce(options);
     this.inFlightProbe = probe;
     try {
       return await probe;
@@ -99,8 +104,8 @@ export class AuthService {
     }
   }
 
-  private async probeSessionOnce(): Promise<NetworkResult<SessionProbe>> {
-    const response: NetworkResult<string> = await this.bridge.getJson(CURRENT_SESSION_PATH);
+  private async probeSessionOnce(options?: JsonRequestOptions): Promise<NetworkResult<SessionProbe>> {
+    const response: NetworkResult<string> = await this.bridge.getJson(CURRENT_SESSION_PATH, options);
     const cookiePresence: CookiePresence = this.cookiePresence(AUTH_COOKIE_NAME);
     const declaredDead: boolean = isTokenDeclaredDead(response.statusCode, response.loggedOutByServer);
     if (!response.success) {
@@ -139,7 +144,8 @@ export class AuthService {
           data: { verdict: 'anonymous-confirmed', tokenDeclaredDead: declaredDead }
         };
       }
-      if (typeof sourceUser.id !== 'number' || typeof sourceUser.username !== 'string') {
+      if (!Number.isSafeInteger(sourceUser.id) || (sourceUser.id as number) <= 0 ||
+        typeof sourceUser.username !== 'string' || sourceUser.username.trim().length === 0) {
         return this.unexpectedProbe(response, '站点当前用户响应字段无效。');
       }
       if (response.loggedOutByServer === true) {
@@ -189,17 +195,23 @@ export class AuthService {
     return result;
   }
 
+  private validCount(value?: number): number | undefined {
+    return value !== undefined && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+  }
+
   private mapCurrentUser(sourceUser: DiscourseCurrentUser): User {
+    // 新版总数包含高优先级。旧版只有普通未读与私信两个分开的计数。
+    const high = this.validCount(sourceUser.unread_high_priority_notifications) ?? 0;
+    const normal = this.validCount(sourceUser.unread_notifications) ?? 0;
+    const total = this.validCount(sourceUser.all_unread_notifications_count) ?? this.validCount(normal + high) ?? high;
     return {
       id: sourceUser.id as number,
       username: sourceUser.username as string,
       displayName: sourceUser.name,
       avatarTemplate: sourceUser.avatar_template,
       animatedAvatar: sourceUser.animated_avatar ? sourceUser.animated_avatar : undefined,
-      unreadNotifications: typeof sourceUser.all_unread_notifications_count === 'number'
-        ? sourceUser.all_unread_notifications_count
-        : (typeof sourceUser.unread_notifications === 'number' ? sourceUser.unread_notifications : 0),
-      unreadHighPriorityNotifications: typeof sourceUser.unread_high_priority_notifications === 'number' ? sourceUser.unread_high_priority_notifications : 0,
+      unreadNotifications: total,
+      unreadHighPriorityNotifications: Math.min(high, total),
       draftCount: typeof sourceUser.draft_count === 'number' ? sourceUser.draft_count : 0,
       sidebarTags: this.mapSidebarTags(sourceUser.sidebar_tags),
       sidebarCategoryIds: this.mapSidebarCategoryIds(sourceUser.sidebar_category_ids),

@@ -167,6 +167,7 @@ class NextFrameTask extends FrameCallback {
 @Component({ freezeWhenInactive: true })
 export struct HomePage {
   @Prop @Watch('onHomeReselect') homeTopRequest: number = 0;
+  @Prop capsuleLeftVp: number = 0;
   @StorageProp(THEME_ACCENT_KEY) private accent: ThemeAccent = DEFAULT_ACCENT;
   @StorageProp(APP_IS_DARK_STORAGE_KEY) private appIsDark: boolean = false;
   @State private topics: Topic[] = [];
@@ -188,6 +189,7 @@ export struct HomePage {
   @State private loadFailed: boolean = false;
   @State private offerNetworkSettings: boolean = false;
   @State private offerLogin: boolean = false;
+  @State private offerGuestWebPage: boolean = false;
   @State private categories: TopicCategory[] = [];
   @State private categoryState: string = 'waiting';
   private categoryEpoch: number = 0;
@@ -278,7 +280,7 @@ export struct HomePage {
   onRetryConnection: () => void = () => {};
   onOpenLink: (url: string) => void = () => {};
   onOpenPublicReader: () => void = () => {};
-  onOpenNetworkSettings: () => void = () => {};
+  onOpenNetworkSettings: (preferForumDoh?: boolean) => void = () => {};
   @Prop accountUser: User = { id: 0, username: '' };
   @Prop isLoggedIn: boolean = false;
   // 侧栏自选的标签/版块,透传给筛选面板置顶。宿主(RootTabPage)持有:会话检查与通知轮询都会刷新它。
@@ -344,8 +346,50 @@ export struct HomePage {
   // 本次页面挂载是否已发起过公告检查(每次冷启动只查一次,不随下拉刷新/切源重复)。
   private announceChecked: boolean = false;
 
+  private unsubscribeAudience?: () => void;
+  private audienceRefreshQueued: boolean = false;
+
+  private handleAudienceChanged(): void {
+    // Invalidate synchronously. A setter may unbind and immediately install a guest or
+    // account; read only after that turn, not on the intermediate empty bridge.
+    if (!this.pageActive) return;
+    this.listQueryEpoch++;
+    this.listRequestEpoch++;
+    this.isInitialLoading = false;
+    this.isRefreshing = false;
+    this.isLoadingMore = false;
+    this.pendingListRefresh = false;
+    this.pendingSessionRefresh = false;
+    this.clearIncomingTopicsState();
+    this.topics = [];
+    this.topicDataSource.reset([]);
+    this.topicListVersion++;
+    this.pinnedCount = 0;
+    this.currentPage = 0;
+    this.hasMore = true;
+    this.drawerMounted = false;
+    this.categories = [];
+    this.categoryEpoch++;
+    this.categoryState = 'waiting';
+    this.drawerExpandedIds = [];
+    this.listQuery = createDefaultTopicListQuery();
+    this.draftQuery = createDefaultTopicListQuery();
+    this.syncActiveFilterIndicator();
+    this.showComposer = false;
+    AppStorage.setOrCreate(HOME_COMPOSER_VISIBLE_KEY, false);
+    this.loadFailed = false;
+    this.listMessage = '';
+    if (this.audienceRefreshQueued) return;
+    this.audienceRefreshQueued = true;
+    Promise.resolve().then((): void => {
+      this.audienceRefreshQueued = false;
+      if (this.pageActive && this.bridge.canFetch()) this.refreshLatestTopics(true);
+    });
+  }
+
   aboutToAppear(): void {
     this.pageActive = true;
+    this.unsubscribeAudience = this.bridge.watchAudience?.(() => this.handleAudienceChanged());
     this.syncActiveFilterIndicator();
     this.onPendingScopeChanged();
     // 冷启动快捷入口:根页在本页挂载前就已把请求置真,这里补消费一次。
@@ -392,6 +436,8 @@ export struct HomePage {
   }
 
   aboutToDisappear(): void {
+    this.unsubscribeAudience?.();
+    this.unsubscribeAudience = undefined;
     this.pageActive = false;
     this.listQueryEpoch++;
     this.listRequestEpoch++;
@@ -567,12 +613,16 @@ export struct HomePage {
   }
 
   // 发新主题:POST /posts。成功后跳进新帖详情;进审核队列则只提示。返回 true 令浮层关闭。
-  private async submitNewTopic(title: string, categoryId: number, raw: string, tags: string[], typingMs: number, composerMs: number): Promise<boolean> {
+  private async submitNewTopic(client: ArkWebNetworkBridge, title: string, categoryId: number, raw: string,
+    tags: string[], typingMs: number, composerMs: number): Promise<boolean> {
+    if (!this.pageActive || !client.audienceCurrent()) return false;
     return submitNewTopic(
-      this.bridge,
-      (message: string, duration: number) => promptToast(this.getUIContext(), message, duration),
+      client,
+      (message: string, duration: number) => {
+        if (this.pageActive && client.audienceCurrent()) promptToast(this.getUIContext(), message, duration);
+      },
       title, categoryId, raw, tags, typingMs, composerMs,
-      (topicId: number) => this.onOpenTopicById(topicId));
+      (topicId: number) => { if (this.pageActive && client.audienceCurrent()) this.onOpenTopicById(topicId); });
   }
 
   // 手指位移(向左为负)换算成 0~1 进度,夹在区间内。
@@ -581,6 +631,14 @@ export struct HomePage {
       return 0;
     }
     return clampUnit(-offsetX / this.swipeAreaWidth);
+  }
+
+  private challengeActionGuard(): () => boolean {
+    const guest: boolean = this.nativeGuest;
+    const requestEpoch: number = this.listRequestEpoch;
+    return (): boolean => this.pageActive && guest === this.nativeGuest &&
+      requestEpoch === this.listRequestEpoch && (this.requiresChallenge ||
+        (this.nativeGuest && this.offerGuestWebPage && this.loadFailed));
   }
 
   build() {
@@ -708,28 +766,7 @@ export struct HomePage {
       // 发帖浮层:挂在根 Stack 最顶层,盖住顶栏/列表/面板。不进 Navigation 栈,返回键由 Index 拦截。
       // 淡入淡出(无一镜到底源可配对——首页没有内联输入条,不像详情页从回复条生长)。
       if (this.showComposer) {
-        ComposerPage({
-          bridge: this.bridge,
-          draftOwnerUserId: this.accountUser.id,
-          isArkWebReady: this.isArkWebReady,
-          // 预览里的音视频要经下载委托过盾才拿得到字节(同详情页楼层)。
-          onResolveMedia: (url: string): Promise<string> => {
-            return this.bridge.downloadMedia(url);
-          },
-          headerTitle: '发帖',
-          placeholder: '正文（支持 Markdown）',
-          minChars: 1,
-          composeTopic: true,
-          initialCategoryId: this.composerInitialCategoryId,
-          categories: this.categories,
-          onBack: () => {
-            this.closeComposer();
-          },
-          onSubmitTopic: (title: string, categoryId: number, raw: string, tags: string[], typingMs: number, composerMs: number): Promise<boolean> => {
-            return this.submitNewTopic(title, categoryId, raw, tags, typingMs, composerMs);
-          }
-        })
-          .transition(TransitionEffect.OPACITY.animation({ duration: 220, curve: Curve.EaseOut }))
+        this.HomeComposer(this.bridge.bindAudience())
       }
     }
     .width('100%')
@@ -742,6 +779,83 @@ export struct HomePage {
       showClose: true,
       onDisappear: () => {
         this.announceVisible = false;
+      }
+    })
+  }
+
+  @Builder
+  private HomeComposer(client: ArkWebNetworkBridge) {
+    ComposerPage({
+      bridge: client,
+      draftOwnerUserId: this.accountUser.id,
+      isArkWebReady: this.isArkWebReady,
+      // 预览里的音视频要经下载委托过盾才拿得到字节(同详情页楼层)。
+      onResolveMedia: (url: string): Promise<string> => {
+        return client.downloadMedia(url);
+      },
+      headerTitle: '发帖',
+      placeholder: '正文（支持 Markdown）',
+      minChars: 1,
+      composeTopic: true,
+      initialCategoryId: this.composerInitialCategoryId,
+      categories: this.categories,
+      onBack: () => {
+        if (client.audienceCurrent()) this.closeComposer();
+      },
+      onSubmitTopic: (title: string, categoryId: number, raw: string, tags: string[], typingMs: number, composerMs: number): Promise<boolean> => {
+        return this.submitNewTopic(client, title, categoryId, raw, tags, typingMs, composerMs);
+      }
+    })
+      .transition(TransitionEffect.OPACITY.animation({ duration: 220, curve: Curve.EaseOut }))
+  }
+
+  @Builder
+  private FeedRow(topic: Topic, generation: number) {
+    TopicListItem({
+      topic: topic,
+      category: CategoryIndex.find(this.categories, topic.categoryId),
+      parentCategory: CategoryIndex.findParent(this.categories, topic.categoryId),
+      contentHorizontalPadding: 12,
+      cardMode: true,
+      incomingHighlightUntil: this.incomingTopicHighlightDeadline(topic.id),
+      incomingInsertProgress: this.incomingInsertProgress,
+      incomingInsertDistance: this.incomingInsertActive &&
+        this.incomingInsertingTopicIds.indexOf(topic.id) < 0 ? this.incomingInsertRevealDistance : 0,
+      incomingInsertFadeIn: this.incomingInsertActive &&
+        this.incomingInsertingTopicIds.indexOf(topic.id) >= 0,
+      onIncomingInsertMeasured: (topicId: number, height: number) => {
+        this.handleIncomingInsertMeasured(topicId, height);
+      },
+      badgesTappable: this.badgeFilterEnabled,
+      onTagClick: (tag: TopicTag) => {
+        if (!this.pageActive || generation !== this.listQueryEpoch) return;
+        this.handleTagClick(tag);
+      },
+      onCategoryClick: (category: TopicCategory) => {
+        if (!this.pageActive || generation !== this.listQueryEpoch) return;
+        this.handleCategoryClick(category);
+      },
+      onTopicClick: () => {
+        if (!this.pageActive || generation !== this.listQueryEpoch) return;
+        // 点击即清除蓝点(乐观已读);未读徽标待返回时由详情页结算的真实未读数同步。
+        topic.unseen = false;
+        this.onTopicClick(topic);
+      },
+      onUnreadBadgeClick: () => {
+        if (!this.pageActive || generation !== this.listQueryEpoch) return;
+        this.handleUnreadBadgeClick(topic);
+      },
+      onCopyLink: () => {
+        if (!this.pageActive || generation !== this.listQueryEpoch) return;
+        this.rowActions.copyLink(topic);
+      },
+      onShareTopic: () => {
+        if (!this.pageActive || generation !== this.listQueryEpoch) return;
+        this.rowActions.share(topic);
+      },
+      onMarkRead: () => {
+        if (!this.pageActive || generation !== this.listQueryEpoch) return;
+        this.rowActions.markRead(topic);
       }
     })
   }
@@ -812,46 +926,7 @@ export struct HomePage {
           }
 
           LazyForEach(this.topicDataSource, (topic: Topic) => {
-            TopicListItem({
-              topic: topic,
-              category: CategoryIndex.find(this.categories, topic.categoryId),
-              parentCategory: CategoryIndex.findParent(this.categories, topic.categoryId),
-              contentHorizontalPadding: 12,
-              cardMode: true,
-              incomingHighlightUntil: this.incomingTopicHighlightDeadline(topic.id),
-              incomingInsertProgress: this.incomingInsertProgress,
-              incomingInsertDistance: this.incomingInsertActive &&
-                this.incomingInsertingTopicIds.indexOf(topic.id) < 0 ? this.incomingInsertRevealDistance : 0,
-              incomingInsertFadeIn: this.incomingInsertActive &&
-                this.incomingInsertingTopicIds.indexOf(topic.id) >= 0,
-              onIncomingInsertMeasured: (topicId: number, height: number) => {
-                this.handleIncomingInsertMeasured(topicId, height);
-              },
-              badgesTappable: this.badgeFilterEnabled,
-              onTagClick: (tag: TopicTag) => {
-                this.handleTagClick(tag);
-              },
-              onCategoryClick: (category: TopicCategory) => {
-                this.handleCategoryClick(category);
-              },
-              onTopicClick: (selectedTopic: Topic) => {
-                // 点击即清除蓝点(乐观已读);未读徽标待返回时由详情页结算的真实未读数同步。
-                selectedTopic.unseen = false;
-                this.onTopicClick(selectedTopic);
-              },
-              onUnreadBadgeClick: (selectedTopic: Topic) => {
-                this.handleUnreadBadgeClick(selectedTopic);
-              },
-              onCopyLink: (selectedTopic: Topic) => {
-                this.rowActions.copyLink(selectedTopic);
-              },
-              onShareTopic: (selectedTopic: Topic) => {
-                this.rowActions.share(selectedTopic);
-              },
-              onMarkRead: (selectedTopic: Topic) => {
-                this.rowActions.markRead(selectedTopic);
-              }
-            })
+            this.FeedRow(topic, this.listQueryEpoch)
             // 完整刷新会 new 一批 Topic，版本入 key 后强制重绑 @ObjectLink；同实例上的收藏变化仍靠
             // bookmarked 重建，已读状态则继续走 @Observed 精准更新，不必重建整行。
           }, (topic: Topic) =>
@@ -924,16 +999,20 @@ export struct HomePage {
               .fontColor($r('app.color.text_secondary'))
               .textAlign(TextAlign.Center)
           } else {
-            // 加载/失败/CF 挑战三态统一走共享组件:挑战态由组件接管全局恢复状态,
-            // 静默过验中转圈、数秒后放出"手动验证",终态直接给手动入口。二级页复用同一份,不再各写一套。
+            // 访客只在站点明确要求验证时提供手动入口。离开页面或切换身份后不再接收旧点击。
             LoadStateView({
               isLoading: this.isInitialLoading,
               message: this.listMessage,
               requiresChallenge: this.requiresChallenge,
+              offerManualVerification: this.nativeGuest && this.offerGuestWebPage,
+              manualVerificationLabel: this.nativeGuest ? '安全验证' : '手动验证',
+              canVerify: this.challengeActionGuard(),
               showRetry: this.loadFailed && !this.isInitialLoading,
-              secondaryLabel: !this.nativeGuest ? '' : this.offerNetworkSettings ? '网络设置' : this.offerLogin ? '去登录' : '',
+              secondaryLabel: !this.nativeGuest ? '' : this.offerNetworkSettings ? '网络设置' :
+                this.offerGuestWebPage ? '网页查看' : this.offerLogin ? '去登录' : '',
               onSecondary: () => {
-                if (this.offerNetworkSettings) this.onOpenNetworkSettings();
+                if (this.offerNetworkSettings) this.onOpenNetworkSettings(true);
+                else if (this.offerGuestWebPage) this.onOpenLink('https://linux.do/');
                 else if (this.offerLogin) LoginGate.ensureLoggedIn();
               },
               // 空态标题与副标题:副标题只在「列表为空且不是加载/失败/挑战」时才有意义 ——
@@ -1143,7 +1222,7 @@ export struct HomePage {
       }
       .listDirection(Axis.Horizontal)
       .fadingEdge(true, { fadingEdgeLength: LengthMetrics.vp(16) })
-      .edgeEffect(EdgeEffect.Fade)
+      .edgeEffect(EdgeEffect.None)
       .scrollBar(BarState.Off)
       .width('100%')
       .height(38)
@@ -1164,7 +1243,7 @@ export struct HomePage {
           }, (option: TopPeriodOption) => `qtp_${option.value}_${(this.listQuery.topPeriod ?? DEFAULT_TOP_PERIOD) === option.value ? 1 : 0}`)
         }
         .listDirection(Axis.Horizontal)
-        .edgeEffect(EdgeEffect.Fade)
+        .edgeEffect(EdgeEffect.None)
         .scrollBar(BarState.Off)
         .width('100%')
         .height(38)
@@ -1303,7 +1382,7 @@ export struct HomePage {
           }, (sib: TopicCategory) => `sib_${sib.id}_${cat.id === sib.id ? 1 : 0}`)
         }
         .listDirection(Axis.Horizontal)
-        .edgeEffect(EdgeEffect.Fade)
+        .edgeEffect(EdgeEffect.None)
         .scrollBar(BarState.Off)
         .width('100%')
         .height(36)
@@ -1536,7 +1615,8 @@ export struct HomePage {
         .fontColor($r('app.color.text_tertiary'))
         .maxLines(1)
         .textOverflow({ overflow: TextOverflow.Ellipsis })
-        .layoutWeight(1)
+        // 减去左右留白中的左侧 12、内边距 12、图标 16、文字间距 8 和胶囊前的 8vp。
+        .constraintSize({ maxWidth: this.capsuleLeftVp > 0 ? Math.max(0, this.capsuleLeftVp - 56) : '100%' })
         .margin({ left: 8 })
     }
     .width('calc(100% - 24vp)')
@@ -1545,6 +1625,8 @@ export struct HomePage {
     .backgroundColor($r('app.color.surface_muted'))
     .borderRadius(20)
     .alignItems(VerticalAlign.Center)
+    .accessibilityGroup(true)
+    .accessibilityText('搜索帖子、用户')
     .onClick(() => {
       this.onOpenSearch();
     })
@@ -1933,7 +2015,7 @@ export struct HomePage {
     promptToast(this.getUIContext(), message);
   }
 
-  private async refreshLatestTopics(): Promise<boolean> {
+  private async refreshLatestTopics(audienceChange: boolean = false): Promise<boolean> {
     if (!this.pageActive) {
       return false;
     }
@@ -1947,7 +2029,7 @@ export struct HomePage {
 
     this.loadSiteMetadataIfNeeded();
     // 顺带补查会话状态:上次 current.json 被 CF 拦截时右上角可能误显示为未登录。
-    this.onSessionRecheck();
+    if (!audienceChange) this.onSessionRecheck();
 
     if (this.isRefreshing || this.isLoadingMore || this.isInitialLoading || this.isLoadingIncoming) {
       return false;
@@ -1957,6 +2039,7 @@ export struct HomePage {
     this.pendingSessionRefresh = false;
     const queryEpoch: number = this.listQueryEpoch;
     const requestEpoch: number = ++this.listRequestEpoch;
+    const requestGuest: boolean = this.nativeGuest;
     const isFirstLoad: boolean = this.topics.length === 0;
     this.isInitialLoading = isFirstLoad;
     this.isRefreshing = !isFirstLoad;
@@ -1964,6 +2047,7 @@ export struct HomePage {
     this.loadFailed = false;
     this.offerNetworkSettings = false;
     this.offerLogin = false;
+    this.offerGuestWebPage = false;
     this.listMessage = `正在加载${this.currentFeedTitle()}`;
     this.footerMessage = '上拉加载更多';
 
@@ -1973,7 +2057,8 @@ export struct HomePage {
     }
     try {
       const result: NetworkResult<TopicPage> = await this.fetchTopicPage(0);
-      if (!this.pageActive || queryEpoch !== this.listQueryEpoch || requestEpoch !== this.listRequestEpoch) {
+      if (!this.pageActive || queryEpoch !== this.listQueryEpoch || requestEpoch !== this.listRequestEpoch ||
+        requestGuest !== this.nativeGuest) {
         return false;
       }
       if (result.success && result.data) {
@@ -1997,6 +2082,8 @@ export struct HomePage {
       if (this.topics.length === 0) {
         this.loadFailed = true;
         this.offerNetworkSettings = result.error?.suggestNetworkSettings === true;
+        // 单独区分站点验证和普通禁止访问，保留原生重试与用户主动打开网页的选择。
+        this.offerGuestWebPage = this.nativeGuest && result.error?.code === NetworkErrorCode.CHALLENGE_REQUIRED;
         this.offerLogin = result.error?.code !== NetworkErrorCode.CHALLENGE_REQUIRED &&
           (result.statusCode === 401 || result.statusCode === 403);
         this.listMessage = friendlyMessage;
@@ -2089,6 +2176,7 @@ export struct HomePage {
     }
 
     this.handledSessionVersion = version;
+    if (this.unsubscribeAudience) return;
     this.listQueryEpoch++;
     this.clearIncomingTopicsState();
     Log.i(`${LOG_TAG} session changed version=${version}, refresh latest topics`);
@@ -2341,13 +2429,13 @@ export struct HomePage {
   // 这是冷启动越过看门狗场景的自愈点——失败路径先画了「加载失败」,真就绪后由此自动重拉,
   // 无需用户手点重试。列表已有数据则不打扰。refreshLatestTopics 自带在途去重,重复触发无副作用。
   private handleHostReadyEpoch(): void {
-    if (this.hostReadyEpoch <= 0) {
+    if (this.hostReadyEpoch <= 0 || this.audienceRefreshQueued) {
       return;
     }
     this.loadSiteMetadataIfNeeded();
     if (this.pendingSessionRefresh) {
       this.runPendingSessionRefresh();
-    } else if (this.topics.length === 0 || this.loadFailed) {
+    } else if (!this.unsubscribeAudience && (this.topics.length === 0 || this.loadFailed)) {
       this.refreshLatestTopics();
     }
     this.runPendingIncomingRefresh();

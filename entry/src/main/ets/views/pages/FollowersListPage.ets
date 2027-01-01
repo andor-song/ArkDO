@@ -44,6 +44,8 @@ export struct FollowersListPage {
   onOpenUser: (user: User) => void = () => {};
 
   @State private items: FollowUserItem[] = [];
+  // 整批替换时更新 ForEach 捕获的用户;本地关注确认只更新对应行。
+  @State private rowGeneration: number = 0;
   @State private isInitialLoading: boolean = false;
   @State private isRefreshing: boolean = false;
   @State private isLoadingMore: boolean = false;
@@ -53,8 +55,8 @@ export struct FollowersListPage {
   @State private message: string = '';
   private profileService?: UserProfileService = undefined;
   private relationService?: UserRelationService = undefined;
-  // 每行关注请求在途锁:@{username} -> true。请求飞行中再点忽略。
-  private followPendingByUser: Map<string, boolean> = new Map();
+  // 同名不同 id 的在途请求独立持锁;值为本次操作的目标关注状态。
+  @State private followPendingByUser: Map<string, boolean> = new Map();
   private loading: boolean = false;
   private mounted: boolean = false;
   private requestVersion: number = 0;
@@ -64,6 +66,8 @@ export struct FollowersListPage {
   private scroller: Scroller = new Scroller();
 
   aboutToAppear(): void {
+    // 每次挂载启用新锁表,旧请求不能跨挂载生效;销毁时不写 @State。
+    this.followPendingByUser = new Map<string, boolean>();
     this.mounted = true;
     if (this.bridge) {
       this.profileService = new UserProfileService(this.bridge);
@@ -154,7 +158,8 @@ export struct FollowersListPage {
               ListItem() {
                 this.FollowRow(item, index)
               }
-            }, (item: FollowUserItem, index: number) => `${item.user.username}_${index}`)
+            }, (item: FollowUserItem, index: number) =>
+              `${this.rowGeneration}_${item.user.id}_${index}_${item.isFollowed}`)
 
             ListItem() {
               if (this.loadFailed) {
@@ -247,7 +252,7 @@ export struct FollowersListPage {
   @Builder
   private FollowButton(item: FollowUserItem, index: number) {
     Button({ type: ButtonType.Capsule, stateEffect: true }) {
-      if (this.followPendingByUser.get(item.user.username) === true) {
+      if (this.followPendingByUser.has(this.followLockKey(item.user))) {
         LoadingProgress()
           .width(14)
           .height(14)
@@ -315,6 +320,7 @@ export struct FollowersListPage {
       }
       this.notLoggedIn = false;
       this.items = this.mergeUsers([], result.data.items);
+      this.rowGeneration++;
       this.nextPage = 1;
       this.hasMore = result.data.hasMore;
       this.message = '';
@@ -364,6 +370,7 @@ export struct FollowersListPage {
   private applyFailure(result: NetworkResult<FollowListPage>): void {
     if (result.notLoggedIn) {
       this.items = [];
+      this.followPendingByUser = new Map<string, boolean>();
       this.hasMore = false;
       this.notLoggedIn = true;
       this.loadFailed = false;
@@ -405,27 +412,48 @@ export struct FollowersListPage {
 
   // ==================== 关注 toggle ====================
 
-  private toggleFollow(item: FollowUserItem, index: number): void {
+  // 仅用于内存中的请求锁,不作为 ForEach 行 key。
+  private followLockKey(user: User): string {
+    return `${user.id}:${user.username}`;
+  }
+
+  private async toggleFollow(item: FollowUserItem, index: number): Promise<void> {
+    const user: User = item.user;
+    const current: FollowUserItem | undefined = this.items[index];
+    const pending: Map<string, boolean> = this.followPendingByUser;
+    const lockKey: string = this.followLockKey(user);
     if (!this.mounted || this.embedded || !this.relationService || typeof item.isFollowed !== 'boolean'
-      || this.followPendingByUser.get(item.user.username) === true) {
+      || !current || current.user.id !== user.id || current.user.username !== user.username
+      || current.isFollowed !== item.isFollowed || pending.has(lockKey)) {
       return;
     }
-    this.followPendingByUser.set(item.user.username, true);
     const wouldFollow: boolean = !item.isFollowed;
-    const task: Promise<NetworkResult<boolean>> = wouldFollow
-      ? this.relationService.followUser(item.user.username)
-      : this.relationService.unfollowUser(item.user.username);
-    task.then((result: NetworkResult<boolean>) => {
-      if (!this.mounted) {
-        return;
-      }
-      this.followPendingByUser.set(item.user.username, false);
-      // 直接改行对象:FollowUserItem 是列表数组元素,改了要整组赋值才能触发重绘。
-      if (result.success && this.items[index]?.user.username === item.user.username) {
-        const updated: FollowUserItem[] = this.items.slice();
-        updated[index] = { user: item.user, isFollowed: wouldFollow };
-        this.items = updated;
-      }
-    });
+    pending.set(lockKey, wouldFollow);
+    let ok: boolean = false;
+    try {
+      const result: NetworkResult<boolean> = wouldFollow
+        ? await this.relationService.followUser(user.username)
+        : await this.relationService.unfollowUser(user.username);
+      ok = result.success;
+    } catch (_) {
+      ok = false;
+    }
+    // 离开页面或失去登录态后旧请求不能释放新锁,也不能改新列表。
+    if (!this.mounted || this.followPendingByUser !== pending || pending.get(lockKey) !== wouldFollow) {
+      return;
+    }
+    pending.delete(lockKey);
+    if (!ok) {
+      return;
+    }
+    // 刷新可能已改名片或重排;只合并关注结果,不用旧 user 覆盖新资料。
+    const target: number = this.items.findIndex((row: FollowUserItem) =>
+      row.user.id === user.id && row.user.username === user.username);
+    if (target < 0) {
+      return;
+    }
+    const updated: FollowUserItem[] = this.items.slice();
+    updated[target] = { user: updated[target].user, isFollowed: wouldFollow };
+    this.items = updated;
   }
 }

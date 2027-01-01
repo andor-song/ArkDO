@@ -19,10 +19,11 @@ function releaseModules() {
 }
 const modules = releaseModules();
 test('release starts directly in Linux.DO without a site picker or another reader', () => {
-  for (const name of ['SettingsPage', 'RootTabPage', 'CurrentSite', 'ArkWebHost', 'WebAddress', 'WebViewPage'])
+  for (const name of ['SettingsPage', 'RootTabPage', 'CurrentSite', 'NativeForumSession', 'NativeRcpClient',
+    'NativeAccountContext', 'NativeMessageBus', 'NativeCreditAccess', 'WebAddress', 'WebViewPage'])
     assert.ok([...modules.keys()].some(file => file.endsWith(`/${name}.ets`)), name);
   for (const file of modules.keys()) assert.doesNotMatch(file,
-    /\/(NexusSitePage|ForumProvider|PublicSiteImageCache|SiteForumRoot|ForumOnboardingPage|SitesPage|ForumsPage|SitePrefs|SiteIconStore)\.ets$/);
+    /\/(NexusSitePage|ForumProvider|PublicSiteImageCache|SiteForumRoot|ForumOnboardingPage|SitesPage|ForumsPage|SitePrefs|SiteIconStore|ArkWebHost|LdcCreditWebHost|ArkWebFetchScriptFactory|CsrfScriptTemplate|MessageBusScriptTemplate)\.ets$/);
 });
 test('no alternate forum recommendations, management callbacks or switch prompts in the release', () => {
   for (const [file, code] of modules) {
@@ -35,7 +36,8 @@ test('system openLink is confined to the explicit web menu fallback', () => {
   for (const [file, source] of modules) {
     if (file.endsWith('/WebViewPage.ets')) {
       assert.equal(source.match(/\.openLink\(/g)?.length, 1);
-      assert.match(source, /value: '用系统浏览器打开', action: \(\) => \{ this.openInBrowser\(\); \}/);
+      assert.equal(source.match(/this\.openInBrowser\(/g)?.length, 1);
+      assert.match(source, /value: '用系统浏览器打开', action: this\.pageAction\(\(\) => \{ this.openInBrowser\(\); \}\)/);
     } else {
       // PostRichContent.openLink is an internal dispatcher. Check platform calls.
       const externalCalls = file.endsWith('/PostRichContent.ets') ? source.replace(/\bthis\.openLink\(/g, '') : source;

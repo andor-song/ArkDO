@@ -3,11 +3,12 @@ import { KeyboardAvoidMode } from '@kit.ArkUI';
 import { inputMethod } from '@kit.IMEKit';
 import { common } from '@kit.AbilityKit';
 import { Log } from '../../services/logging/Log';
-// 登录闸门:搜索接口对未登录用户返回 403 not_logged_in,经 LoginGate 弹登录页/订阅登录态翻转。
+// 登录闸门:搜索接口对未登录用户返回 403 not_logged_in,经 LoginGate 弹登录页。
 import { LoginGate } from '../../services/session/LoginGate';
 import { Topic, TopicCategory } from '../../models/Topic';
 import { ArkWebNetworkBridge } from '../../services/network/ArkWebNetworkBridge';
-import { NetworkResult } from '../../services/network/NetworkTypes';
+import { ChallengeState, NetworkResult } from '../../services/network/NetworkTypes';
+import { unexpectedResponse } from '../../services/network/NetworkResults';
 import { friendlyFailure, rawFailure } from '../../services/network/UserFacingError';
 import { SearchResult, TopicService } from '../../services/topic/TopicService';
 import { TopicRowActions } from '../../services/topic/TopicRowActions';
@@ -63,7 +64,7 @@ export struct SearchOverlay {
   // 窗口常驻全屏布局:页面根列铺满整屏,搜索栏自行避让状态栏(padding 在带背景的根列上,背景填满状态栏条)。
   @StorageProp(SYS_TOP_INSET_KEY) private sysTopInset: number = 0;
   bridge: ArkWebNetworkBridge = new ArkWebNetworkBridge();
-  isArkWebReady: boolean = false;
+  @Prop isArkWebReady: boolean = false;
   onClose: () => void = () => {};
   onOpenTopic: (topic: Topic) => void = () => {};
   // 从「未读徽标」进入时带楼号:与首页一致,直跳第一条未读楼(不闪烁高亮,只画「上次访问」红线)。
@@ -104,37 +105,42 @@ export struct SearchOverlay {
   // 服务端语义是「请先登录」而非网络故障——此时显示「去登录」引导而不是「搜索失败」灰字。
   @State private notLoggedIn: boolean = false;
   private currentPage: number = 1;
+  // 空页或整页重复时，列表高度不变，只允许用户手动继续。
+  private pageAddedTopics: boolean = false;
   private debounceTimer: number = -1;
   // 请求序号:边打字边搜时丢弃过期响应(只认最后一次)。
   private searchSeq: number = 0;
   private seenTopicIds: Set<number> = new Set();
-  // 登录成功自动重拉:aboutToAppear 订阅、aboutToDisappear 退订(见 onBecameLoggedIn 注释)。
-  private unsubscribeBecameLoggedIn?: () => void = undefined;
+  private unsubscribeAudience?: () => void;
+  private audienceEpoch: number = 0;
+  @State private resultGeneration: number = 0;
 
   aboutToAppear(): void {
-    // 输入框在顶、键盘在底:用系统 RESIZE 让结果区自动收缩,顶部搜索条不被顶走。
     this.getUIContext().setKeyboardAvoidMode(KeyboardAvoidMode.RESIZE);
+    this.unsubscribeAudience = this.bridge.watchAudience(() => this.invalidateAudience());
     this.history = SearchHistoryStore.load(this.hostContext());
     this.loadCategories();
     this.focusInput();
-    // 登录成功自动重拉:未登录引导空态里点「立即登录」→ 登录页 → 回来自动重搜,
-    // 不用先关掉搜索页再进。重复订阅幂等(先退旧的再订新的,同通知页写法)。
-    if (this.unsubscribeBecameLoggedIn) {
-      this.unsubscribeBecameLoggedIn();
-      this.unsubscribeBecameLoggedIn = undefined;
-    }
-    this.unsubscribeBecameLoggedIn = LoginGate.subscribeBecameLoggedIn(() => {
-      if (this.notLoggedIn && this.canSearch()) {
-        this.runSearch(true);
-      }
-    });
+  }
+
+  private invalidateAudience(): void {
+    this.audienceEpoch++;
+    this.clearDebounce();
+    this.resetResults();
+    this.categories = [];
+    this.highlights = [];
+    this.history = [];
+    this.query = '';
+    this.filterSheetVisible = false;
+    this.filters = new SearchFilters();
   }
 
   // 加载分类树(结果项徽标用);通常 HomePage 已加载并缓存,这里 loadIfNeeded 快速返回。
   private async loadCategories(): Promise<void> {
+    const epoch = this.audienceEpoch;
     const loaded: TopicCategory[] | null =
       await this.categoryIndex.loadIfNeeded(this.bridge, this.isArkWebReady, this.categories.length > 0, LOG_TAG);
-    if (loaded) {
+    if (loaded && epoch === this.audienceEpoch) {
       this.categories = loaded;
     }
   }
@@ -142,11 +148,10 @@ export struct SearchOverlay {
   aboutToDisappear(): void {
     // 键盘/防抖清理不能取消在途请求；离页后不再接收旧搜索结果。
     this.searchSeq++;
-    // 退订登录态翻转信号,避免组件已销毁后回调还在跑。
-    if (this.unsubscribeBecameLoggedIn) {
-      this.unsubscribeBecameLoggedIn();
-      this.unsubscribeBecameLoggedIn = undefined;
-    }
+    this.resultGeneration++;
+    this.audienceEpoch++;
+    this.unsubscribeAudience?.();
+    this.unsubscribeAudience = undefined;
     this.clearDebounce();
     this.hideKeyboard();
     // 还原默认避让,避免影响后续其它页面。
@@ -160,7 +165,10 @@ export struct SearchOverlay {
         if (!this.canSearch()) {
           this.HistoryView()
         } else {
-          this.ResultsView()
+          // Bind callbacks to this list, not to @ObjectLink proxy identity or a reused topic ID.
+          ForEach([this.resultGeneration], (generation: number) => {
+            this.ResultsView(generation)
+          }, (generation: number) => String(generation))
         }
       }
       .width('100%')
@@ -373,7 +381,7 @@ export struct SearchOverlay {
   private HistoryView() {
     if (this.history.length === 0) {
       Column() {
-        Text('输入关键词搜索帖子')
+        Text(this.searchType === SEARCH_TYPE_USERS ? '输入关键词搜索用户' : '输入关键词搜索帖子')
           .fontSize(15)
           .fontColor($r('app.color.text_tertiary'))
       }
@@ -443,13 +451,38 @@ export struct SearchOverlay {
   }
 
   @Builder
-  private ResultsView() {
+  private SearchFailure(generation: number) {
+    Column({ space: 10 }) {
+      Text(this.errorMessage)
+        .fontSize(14)
+        .fontColor($r('app.color.warning'))
+        .textAlign(TextAlign.Center)
+      Button(this.notLoggedIn ? '立即登录' : (this.hasMore ? '重试加载' : '重试搜索'))
+        .fontSize(14)
+        .backgroundColor(this.accent.fill)
+        .onClick(() => {
+          if (generation !== this.resultGeneration || this.errorMessage.length === 0) return;
+          if (this.notLoggedIn) {
+            LoginGate.requestLogin();
+          } else if (this.hasMore) {
+            this.loadMore(true);
+          } else {
+            this.runSearch(true);
+          }
+        })
+    }
+    .width('100%')
+    .padding(16)
+  }
+
+  @Builder
+  private ResultsView(generation: number) {
     Stack() {
       List() {
         if (this.searchType === SEARCH_TYPE_USERS) {
           ForEach(this.userResults, (user: User) => {
             ListItem() {
-              this.UserResultRow(user)
+              this.UserResultRow(user, generation)
             }
           }, (user: User) => `su${user.username}`)
         } else {
@@ -461,39 +494,55 @@ export struct SearchOverlay {
               contentHorizontalPadding: 12,
               cardMode: true,
               searchHighlights: this.highlights,
-              onTopicClick: (selected: Topic) => {
-                this.handleResultClick(selected);
+              onTopicClick: () => {
+                if (generation === this.resultGeneration) this.handleResultClick(topic);
               },
-              onUnreadBadgeClick: (selected: Topic) => {
-                this.handleResultUnreadClick(selected);
+              onUnreadBadgeClick: () => {
+                if (generation === this.resultGeneration) this.handleResultUnreadClick(topic);
               },
-              onCopyLink: (selected: Topic) => {
-                this.rowActions.copyLink(selected);
+              onCopyLink: () => {
+                if (generation === this.resultGeneration) this.rowActions.copyLink(topic);
               },
-              onShareTopic: (selected: Topic) => {
-                this.rowActions.share(selected);
+              onShareTopic: () => {
+                if (generation === this.resultGeneration) this.rowActions.share(topic);
               }
             })
           }, (topic: Topic) => `${topic.id}`)
 
-          // 只有话题搜索分页(/u/search/users 与 /tags/filter/search 都是一次性返回)。
-          if (this.results.length > 0) {
+          // 重复命中同一话题时，去重后的列表可能没有变长，仍需提供手动翻页入口。
+          if (this.results.length > 0 || this.hasMore) {
             ListItem() {
-              Row() {
-                if (this.isLoadingMore) {
-                  LoadingProgress()
-                    .width(18)
-                    .height(18)
-                    .color(this.accent.color)
-                    .margin({ right: 8 })
+              if (this.errorMessage.length > 0) {
+                this.SearchFailure(generation)
+              } else {
+                Row() {
+                  if (this.isLoadingMore) {
+                    LoadingProgress()
+                      .width(18)
+                      .height(18)
+                      .color(this.accent.color)
+                      .margin({ right: 8 })
+                    Text('加载中…')
+                      .fontSize(13)
+                      .fontColor($r('app.color.text_secondary'))
+                  } else if (this.hasMore) {
+                    Button('加载更多')
+                      .fontSize(14)
+                      .fontColor($r('app.color.text_secondary'))
+                      .backgroundColor(Color.Transparent)
+                      .onClick(() => {
+                        if (generation === this.resultGeneration) this.loadMore();
+                      })
+                  } else {
+                    Text('没有更多了')
+                      .fontSize(13)
+                      .fontColor($r('app.color.text_secondary'))
+                  }
                 }
-                Text(this.hasMore ? '上拉加载更多' : '没有更多了')
-                  .fontSize(13)
-                  .fontColor($r('app.color.text_secondary'))
+                .width('100%')
+                .height(54)
+                .justifyContent(FlexAlign.Center)
               }
-              .width('100%')
-              .height(54)
-              .justifyContent(FlexAlign.Center)
             }
           }
         }
@@ -504,11 +553,11 @@ export struct SearchOverlay {
       .padding({ left: 16, right: 16 })
       .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])
       .onReachEnd(() => {
-        this.loadMore();
+        if (generation === this.resultGeneration && this.pageAddedTopics) this.loadMore();
       })
       // 一开始滑动结果列表就收起键盘,别挡着看结果。
       .onScrollStart(() => {
-        this.hideKeyboard();
+        if (generation === this.resultGeneration) this.hideKeyboard();
       })
 
       // 首次搜索加载中(尚无结果)。
@@ -524,17 +573,14 @@ export struct SearchOverlay {
         .padding({ top: this.searchBarBottomOffset() })
         .justifyContent(FlexAlign.Center)
         .hitTestBehavior(HitTestMode.Transparent)
-      } else if (this.errorMessage.length > 0 && this.resultCount() === 0) {
+      } else if (this.errorMessage.length > 0 && this.resultCount() === 0 && !this.hasMore) {
         if (this.notLoggedIn) {
           // 未登录:显示「去登录」引导块而不是灰字报错(403 not_logged_in 属账号层拒绝,
           // 与网络失败/CF 挑战正交,给登录入口才是对的)。
-          this.LoginGuide()
+          this.LoginGuide(generation)
         } else {
           Column() {
-            Text(this.errorMessage)
-              .fontSize(15)
-              .fontColor($r('app.color.warning'))
-              .textAlign(TextAlign.Center)
+            this.SearchFailure(generation)
           }
           .width('100%')
           .height('100%')
@@ -542,7 +588,7 @@ export struct SearchOverlay {
           .justifyContent(FlexAlign.Center)
           .hitTestBehavior(HitTestMode.Transparent)
         }
-      } else if (this.hasSearched && !this.isSearching && this.resultCount() === 0) {
+      } else if (this.hasSearched && !this.isSearching && this.resultCount() === 0 && !this.hasMore) {
         Column() {
           Text(this.emptyResultText())
             .fontSize(15)
@@ -563,9 +609,9 @@ export struct SearchOverlay {
 
   // 未登录引导空态:与通知页 LoginGuide 同一套 —— 圆形图标 + 标题 + 副文案 + 「立即登录」按钮。
   // 登录入口走全局 LoginGate.requestLogin():RootTabPage 已订阅会弹登录页;
-  // 登录成功后本页 subscribeBecameLoggedIn 自动重搜(见 aboutToAppear),无需手动重进。
+  // 授权切换时清空旧条件和结果，只响应新搜索。
   @Builder
-  private LoginGuide() {
+  private LoginGuide(generation: number) {
     Column({ space: 0 }) {
       Column() {
         SymbolGlyph($r('sys.symbol.magnifyingglass'))
@@ -601,7 +647,7 @@ export struct SearchOverlay {
         .borderRadius(21)
         .margin({ top: 22 })
         .onClick(() => {
-          LoginGate.requestLogin();
+          if (generation === this.resultGeneration && this.notLoggedIn) LoginGate.requestLogin();
         })
     }
     .width('100%')
@@ -612,7 +658,7 @@ export struct SearchOverlay {
   }
 
   @Builder
-  private UserResultRow(user: User) {
+  private UserResultRow(user: User, generation: number) {
     Row({ space: 10 }) {
       UserAvatar({ user: user, avatarSize: 36 })
       Column({ space: 2 }) {
@@ -636,6 +682,7 @@ export struct SearchOverlay {
     .padding({ top: 10, bottom: 10 })
     .alignItems(VerticalAlign.Center)
     .onClick(() => {
+      if (generation !== this.resultGeneration) return;
       this.hideKeyboard();
       this.onOpenUser(user);
     })
@@ -677,7 +724,9 @@ export struct SearchOverlay {
     if (!this.canSearch()) {
       return;
     }
+    const generation = this.resultGeneration;
     this.debounceTimer = setTimeout(() => {
+      if (generation !== this.resultGeneration) return;
       this.debounceTimer = -1;
       this.runSearch(true);
     }, DEBOUNCE_MS);
@@ -764,10 +813,10 @@ export struct SearchOverlay {
     }
   }
 
-  // 按当前搜索类型分派。三种类型是三个接口,只有话题搜索走 /search.json 与高级语法。
+  // 只有话题搜索走 /search.json 与高级语法。
   private async runSearch(reset: boolean): Promise<void> {
     if (reset) {
-      // 换词、筛选、历史词和登录重试均从空的第一页开始。
+      // 换词、筛选和历史词均从空的第一页开始。
       // 即使宿主未就绪或第一页失败，也不能沿用上一查询的分页游标。
       this.resetResults();
     }
@@ -797,7 +846,8 @@ export struct SearchOverlay {
     this.hasSearched = true;
 
     const result: NetworkResult<User[]> =
-      await new UserProfileService(this.bridge).searchUsers(term, USER_SEARCH_LIMIT);
+      await new UserProfileService(this.bridge).searchUsers(term, USER_SEARCH_LIMIT)
+        .catch((): NetworkResult<User[]> => unexpectedResponse<User[]>(0, ChallengeState.NONE, '用户搜索请求异常'));
 
     if (seq !== this.searchSeq) {
       return;
@@ -830,11 +880,11 @@ export struct SearchOverlay {
     const seq: number = this.searchSeq + 1;
     this.searchSeq = seq;
 
+    this.errorMessage = '';
+    this.requiresChallenge = false;
+    this.notLoggedIn = false;
     if (reset) {
       this.isSearching = true;
-      this.errorMessage = '';
-      this.requiresChallenge = false;
-      this.notLoggedIn = false;
       this.hasSearched = true;
       // 高亮词按本次搜索词定格(不随后续输入漂移;高级语法会被 parseHighlights 过滤掉)。
       this.highlights = this.parseHighlights(term);
@@ -843,7 +893,8 @@ export struct SearchOverlay {
     }
 
     const service: TopicService = new TopicService(this.bridge);
-    const result: NetworkResult<SearchResult> = await service.search(queryString, page);
+    const result: NetworkResult<SearchResult> = await service.search(queryString, page)
+      .catch((): NetworkResult<SearchResult> => unexpectedResponse<SearchResult>(0, ChallengeState.NONE, '帖子搜索请求异常'));
 
     // 过期响应(用户已改词/翻页)直接丢弃。
     if (seq !== this.searchSeq) {
@@ -853,15 +904,13 @@ export struct SearchOverlay {
     this.isLoadingMore = false;
 
     if (result.success && result.data) {
-      const hasMore: boolean = result.data.hasMore && page < MAX_SEARCH_PAGE;
-      if (reset) {
-        this.seenTopicIds = new Set();
-        this.results = this.collect(result.data.topics);
-      } else {
-        this.results = this.results.concat(this.collect(result.data.topics));
+      const added = this.collect(result.data.topics);
+      this.pageAddedTopics = added.length > 0;
+      if (this.pageAddedTopics) {
+        this.results = reset ? added : this.results.concat(added);
       }
       this.currentPage = page;
-      this.hasMore = hasMore;
+      this.hasMore = result.data.hasMore && page < MAX_SEARCH_PAGE;
       this.errorMessage = '';
       return;
     }
@@ -873,9 +922,7 @@ export struct SearchOverlay {
       this.errorMessage = '登录后即可搜索';
     } else {
       this.notLoggedIn = false;
-      if (reset) {
-        this.errorMessage = friendlyFailure(result, { subject: '内容', action: '搜索' });
-      }
+      this.errorMessage = friendlyFailure(result, { subject: '内容', action: reset ? '搜索' : '加载' });
     }
     Log.i(`${LOG_TAG} search failed page=${page} ${rawFailure(result)} notLoggedIn=${result.notLoggedIn}`);
   }
@@ -893,23 +940,25 @@ export struct SearchOverlay {
     return out;
   }
 
-  // 只有话题搜索分页;用户与类别/标签都是一次性返回,上拉不再请求。
-  private loadMore(): void {
-    if (this.searchType !== SEARCH_TYPE_TOPICS) {
+  // 失败后仅允许点重试，避免尾行高度变化再次触发 onReachEnd。
+  private loadMore(retry: boolean = false): void {
+    if (this.searchType !== SEARCH_TYPE_TOPICS || (this.errorMessage.length > 0 && !retry)) {
       return;
     }
-    if (this.isSearching || this.isLoadingMore || !this.hasMore || this.results.length === 0) {
+    if (this.isSearching || this.isLoadingMore || !this.hasMore) {
       return;
     }
     this.runSearch(false);
   }
 
   private resetResults(): void {
+    this.resultGeneration++;
     this.searchSeq++;
     this.results = [];
     this.userResults = [];
     this.seenTopicIds = new Set();
     this.currentPage = 1;
+    this.pageAddedTopics = false;
     this.hasMore = false;
     this.hasSearched = false;
     this.isSearching = false;
@@ -944,7 +993,9 @@ export struct SearchOverlay {
   }
 
   private focusInput(): void {
+    const epoch = this.audienceEpoch;
     setTimeout(() => {
+      if (epoch !== this.audienceEpoch) return;
       this.getUIContext().getFocusController().requestFocus(INPUT_FOCUS_ID);
     }, 120);
   }

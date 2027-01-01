@@ -19,9 +19,8 @@ import { TopicListQuery, createDefaultTopicListQuery } from '../../services/topi
 import { SidebarTag, User } from '../../models/User';
 import { ChallengeEventBus, ChallengeRequiredEvent } from '../../services/challenge/ChallengeEventBus';
 import { ChallengeRecoveryCoordinator } from '../../services/challenge/ChallengeRecoveryCoordinator';
-import { ChallengeRecoveryEventBus } from '../../services/challenge/ChallengeRecoveryEventBus';
-import { AuthService, SessionProbe } from '../../services/auth/AuthService';
-import { SessionVerdict, nextAnonymousStrikes, shouldApplyAnonymous } from '../../services/auth/SessionVerdict';
+import { ChallengeRecoveryEventBus, ChallengeRecoveryState } from '../../services/challenge/ChallengeRecoveryEventBus';
+import { AuthService } from '../../services/auth/AuthService';
 import { NotificationService } from '../../services/notification/NotificationService';
 import { NotificationEventBus } from '../../services/notification/NotificationEventBus';
 import { HarmonyPushTokenProvider } from '../../services/push/HarmonyPushTokenProvider';
@@ -36,25 +35,27 @@ import { isPushRelayConfigured, PushRelayConfig, resolvePushRelayConfig } from '
 import { ArkWebNetworkBridge } from '../../services/network/ArkWebNetworkBridge';
 import { NativeForumClient } from '../../services/network/NativeForumClient';
 import { NativeGuestPolicy } from '../../services/session/NativeGuestPolicy';
+import { NativeForumSession, NativeForumSessionResult, PendingForumLogin } from '../../services/session/NativeForumSession';
+import { NativeAccountContext, NativeAccountGrant } from '../../services/session/NativeAccountContext';
+import { NativeMessageBus } from '../../services/message/NativeMessageBus';
+import { MessageBusEvent, MessageBusEventBus } from '../../services/message/MessageBusEventBus';
 import { AvatarImageCache } from '../../services/network/AvatarImageCache';
 import { ContentImageCache } from '../../services/network/ContentImageCache';
+import { DOH_BUILTIN_ID, DohProfiles } from '../../services/network/DohProfiles';
 import { DohManager } from '../../services/network/DohManager';
-import { DohProfiles, DohResolveMode } from '../../services/network/DohProfiles';
-import { NetworkResult, NetworkErrorCode, ChallengeState } from '../../services/network/NetworkTypes';
+import { ChallengeState } from '../../services/network/NetworkTypes';
 import { AppStateEventBus } from '../../services/session/AppStateEventBus';
 import { IdentitySnapshotData, identitySnapshotKey, parseIdentity, serializeIdentity } from '../../services/session/IdentitySnapshot';
-import { AuthTokenStore } from '../../services/session/AuthTokenStore';
 import { AppSettingsStore } from '../../common/prefs/AppSettingsStore';
-import { SessionEventBus, SessionRejectedEvent } from '../../services/session/SessionEventBus';
+import { SessionChangeReason, SessionEventBus, SessionRejectedEvent } from '../../services/session/SessionEventBus';
 import { CurrentUserEventBus } from '../../services/session/CurrentUserEventBus';
 import { LoginGate } from '../../services/session/LoginGate';
-import { WebSessionManager, AUTH_COOKIE_NAME } from '../../services/web/WebSessionManager';
-import { CookiePresence } from '../../services/web/CookieProbe';
-import { ArkWebHost } from '../components/ArkWebHost';
+import { WebSessionManager } from '../../platform/web/WebSessionManager';
 import { ImageViewer, ViewerImage } from '../components/ImageViewer';
 import { SearchFlow } from '../components/SearchFlow';
 import { ensureFaIconsLoaded } from '../components/FaIcon';
 import { ensureTagIconsLoaded } from '../components/TagIconRegistry';
+import { NativeClearanceContext, NativeClearanceEvidence } from '../../services/network/NativeClearanceContext';
 import { CfChallengePage } from './CfChallengePage';
 import { HomePage } from './HomePage';
 import { LoginPage } from './LoginPage';
@@ -75,7 +76,7 @@ import { ReadingFontSizeSettingsPage } from './ReadingFontSizeSettingsPage';
 import { DiagnosticsSettingsPage } from './DiagnosticsSettingsPage';
 import { CurrentSite } from '../../services/site/CurrentSite';
 import { EmojiCatalogService } from '../../services/content/EmojiCatalogService';
-import { SiteSwitchCoordinator } from '../../services/site/SiteSwitchCoordinator';
+import { CategoryIndex } from '../../services/site/CategoryIndex';
 import { LevelProgressPage } from './LevelProgressPage';
 import { ProfileEditPage } from './ProfileEditPage';
 import { LdcCreditPage } from './LdcCreditPage';
@@ -94,18 +95,18 @@ import { SolvedPostsPage } from './SolvedPostsPage';
 import { UserHistoryListPage } from './UserHistoryListPage';
 import { FollowersListPage } from './FollowersListPage';
 import { ChatPage } from './ChatPage';
-import { TopicDetailPage } from './TopicDetailPage';
+import { TopicAudiencePage } from './TopicDetailPage';
 import { QUICK_ACTION_COMPOSE, QUICK_ACTION_NOTIFICATIONS, QUICK_ACTION_SEARCH, quickActionOfToken } from '../../services/quickaction/QuickAction';
-import { bumpTick, COMPOSER_OVERLAY_BACK_TICK_KEY, COMPOSER_OVERLAY_VISIBLE_KEY, DRAFTS_COMPOSER_BACK_TICK_KEY,
+import { bumpTick, COMPOSER_OVERLAY_VISIBLE_KEY, DRAFTS_COMPOSER_BACK_TICK_KEY,
   DRAFTS_COMPOSER_VISIBLE_KEY, DRAFTS_REFRESH_TICK_KEY, IMAGE_VIEWER_BACK_TICK_KEY, IMAGE_VIEWER_VISIBLE_KEY,
   HOME_COMPOSE_CATEGORY_ID_KEY, HOME_COMPOSER_REQUEST_KEY, HOME_COMPOSER_VISIBLE_KEY, HOME_PENDING_SCOPE_TICK_KEY,
-  PROFILE_DRAFT_COUNT_KEY, PROFILE_PM_BACK_TICK_KEY, PROFILE_PM_VISIBLE_KEY,
+  PROFILE_DRAFT_COUNT_KEY, PROFILE_PM_VISIBLE_KEY, PM_COMPOSE_BACK_TICK_KEY,
   PROFILE_SCROLL_TOP_TICK_KEY,
   QUICK_ACTION_KEY, SEARCH_OVERLAY_BACK_TICK_KEY, SEARCH_OVERLAY_VISIBLE_KEY, SETTINGS_DOH_TICK,
   CATEGORIES_HOST_TICK, CATEGORIES_SCROLL_TOP_TICK_KEY, CATEGORY_SHEET_VISIBLE_KEY, MESSAGE_CENTER_HOST_TICK } from '../../common/constants/StorageKeys';
 import { DraftEventBus } from '../../services/draft/DraftEventBus';
 import { WebAddress } from '../../services/content/WebAddress';
-import { buildWebRouteParam, isWebRouteParam, WebRouteParam } from '../../navigation/AppRoutes';
+import { buildWebRouteParam, isWebRouteParam, RouteOverlayBack, WebFlowVisibility, WebRouteParam } from '../../navigation/AppRoutes';
 import { WebDestination } from './WebViewPage';
 import { showToast as promptToast } from '../../common/utils/Toast';
 import { PushCoordinator } from '../../services/push/PushCoordinator';
@@ -121,10 +122,6 @@ const SESSION_WATCHDOG_BASE_MS: number = 300000;
 // 第一振为「404 待确认」时,立刻补一次复探的延迟:404 已不再一次即清(见 SessionVerdict),
 // 若等看门狗(5 分钟)才第二振,真登出会被拖很久;这里 1.5 秒后复探,真登出仍是秒级落地。
 const SESSION_CONFIRM_DELAY_MS: number = 1500;
-// 登录期间跟进备份的间隔:服务端会轮换 `_t`,只在"检查成功"那一刻备份会很快过期
-// (真机实测:14:14 的备份到 15:12 冷启动写回时服务端已不认)。这个定时器**只读 jar + 写本机密钥库**,
-// 不发任何网络请求,所以不会给 CF 添乱。备份/恢复/判死标记的规则见 services/session/AuthTokenStore。
-const AUTH_STASH_INTERVAL_MS: number = 30000;
 const SESSION_WATCHDOG_JITTER_RATIO: number = 0.2;
 // 网络恢复触发宿主重载的冷却窗口:地铁出隧道等场景网络会短时间内反复抖动/多次上报,
 // 冷却避免每次抖动都重载一次宿主(重载较重)。只在宿主此前确实加载失败时才会触发。
@@ -149,11 +146,29 @@ enum RootSheet {
   CHALLENGE = 2
 }
 
+interface PendingTopicRead {
+  param: TopicDetailRouteParam;
+  search: boolean;
+  grant: NativeAccountGrant;
+}
+
+interface PendingQuickCompose {
+  onForeground?: (rechecking: boolean) => void;
+  onRestored?: () => void;
+}
+
 @Component
 export struct RootTabPage {
   // 单一 bindSheet:同一组件链多个 bindSheet 只有最后一个生效,会导致登录 sheet 不显示。
+  // 隐藏时立即拒绝页面回调，但保留当前内容和样式直到 onDisappear。
+  // API 26 同帧清空 builder 会留下拦截触摸的空 SheetWrapper，且不触发退出回调。
   @State private isSheetVisible: boolean = false;
   @State private activeSheet: RootSheet = RootSheet.NONE;
+  private challengeDohFromSearch?: boolean;
+  private loginAttemptSequence: number = 0;
+  private loginSiteEpoch: number = -1;
+  private loginSessionVersion: number = -1;
+  private pendingLogin?: PendingForumLogin;
   // 宽屏标志(平板横屏 / 大屏):驱动 Navigation 双栏 Split;手机、平板竖屏恒为 false 走单栏 Stack。
   // @Watch 在宽<->窄切换(旋转)时同步右栏空占位:进宽屏且空栈时垫占位,回窄屏时移除占位。
   @StorageProp(APP_IS_WIDE_STORAGE_KEY) @Watch('onWideChanged') private appIsWide: boolean = false;
@@ -170,7 +185,18 @@ export struct RootTabPage {
   // 真正的「显示/隐藏」在 build() 里即时合成:本信号 && !宽屏 && !全屏浮层(搜索/图片)
   // && !左滑手势——避免用单一陈旧布尔(宽屏旋转、浮层开关、左滑中途都无法准确反应)。
   @State private showBottomTab: boolean = true;
+  @State private cutoutRoute: string = '';
+  @State private capsuleLeftVp: number = 0;
+  @State private appInBackground: boolean = false;
+  @StorageProp(HOME_COMPOSER_VISIBLE_KEY) private homeComposerVisible: boolean = false;
+  @StorageProp(COMPOSER_OVERLAY_VISIBLE_KEY) private topicComposerVisible: boolean = false;
+  @StorageProp(PROFILE_PM_VISIBLE_KEY) private profilePmVisible: boolean = false;
   @State private bottomTabIndex: number = BottomTabId.HOME;
+  // Navigation 保留已压栈的 Profile 子树；按参数对象绑定真正可见的实例，
+  // 不能用选中的 tab 名授权所有同名页后台读取 Credit。
+  // 原始引用不能进 @State（对象代理会破坏 ===）；数值版本仅负责触发可见性重算。
+  private visibleProfileParam?: Object = undefined;
+  @State private profileVisibilityRevision: number = 0;
   @State private homeTopRequest: number = 0;
   // 已注入 interception(避免重复设置)。
   private bottomTabInterceptionSet: boolean = false;
@@ -190,20 +216,16 @@ export struct RootTabPage {
   // 预览期间是否已隐藏状态栏。隐藏/恢复卡在浮层盖满屏的窗口内做(见 openImageViewer 注释),
   // 入场动效没放完就被关掉时压根没隐藏过,靠这个标志决定要不要恢复。
   private viewerBarHidden: boolean = false;
+  private viewerSequence: number = 0;
+  private unsubscribeViewer?: () => void;
   // 搜索 Flow:根 Stack 覆盖层负责一镜到底;内部自带 Navigation 负责搜索结果 -> 详情 -> Web -> 原路返回。
   @State private searchFlowMounted: boolean = false;
   @State private showSearchFlow: boolean = false;
   // 系统返回键信号:SearchFlow 不进主 Navigation 栈,由 Index @Entry 拦截后 bump,SearchFlow 自己处理。
   @StorageProp(SEARCH_OVERLAY_BACK_TICK_KEY) private searchBackTick: number = 0;
   @State @Watch('onMessageCenterHostChanged') private isArkWebReady: boolean = false;
-  // 宿主真就绪信号:仅在 onReady(onPageEnd,executor 已挂)时自增。isArkWebReady 会被看门狗/失败路径
-  // 提前置真且烧掉 false→true 跳变,导致真就绪时首页的 @Watch(isArkWebReady) 不再触发、列表卡在失败态;
-  // 用这个独立单调计数专门驱动「真就绪后重拉列表」,与 UI 解锁标志解耦。
+  // 兼容子页面的原生传输代次信号；不代表存在网页宿主。
   @State @Watch('onMessageCenterHostChanged') private hostReadyEpoch: number = 0;
-  private hostReadySequence: number = 0;
-  // 每个站点代次只写回一次冷启动备份;重连共用完成中的任务,避免旧 session 覆盖新 cookie。
-  private authRestoreSiteEpoch: number = -1;
-  private authRestoreTask?: Promise<void> = undefined;
   @State @Watch('onMessageCenterHostChanged') private currentUser?: User = undefined;
   // 侧栏自选的标签与版块(current_user.sidebar_tags / sidebar_category_ids),首页筛选抽屉用。
   // 独立于 currentUser 持有,不是图省事:它有两个更新源——会话检查(权威,会改登录态)与通知轮询
@@ -214,6 +236,19 @@ export struct RootTabPage {
   @State @Watch('onMessageCenterHostChanged') private isCheckingSession: boolean = false;
   @State @Watch('onMessageCenterHostChanged') private hasCheckedSession: boolean = false;
   private bridge: ArkWebNetworkBridge = new ArkWebNetworkBridge();
+  private nativeAccountSession?: NativeForumSession;
+  private releaseNativeAccountContext?: () => void;
+  private nativeMessageBus?: NativeMessageBus;
+  // 当前原生实时绑定的终态：只有新会话 grant / 撤销绑定才能解除，前台和自动复查不能解锁。
+  @State @Watch('onMessageCenterHostChanged') private nativeRealtimePaused: boolean = false;
+  @State @Watch('onMessageCenterHostChanged') private verificationRequired: boolean = false;
+  private nativeAccountAttempt: string = '';
+  // 身份快照只用于渲染；每次启动必须经原生安全仓与接口重新验证。
+  private nativeSessionSequence: number = 0;
+  private nativeSessionTask?: Promise<void>;
+  private startupSessionTask?: Promise<void>;
+  private pendingCompose?: PendingQuickCompose;
+  private lastQuickAction: string = '';
   @State private nativeGuest: boolean = false;
   private activeRoot: boolean = false;
   private notificationService: NotificationService = new NotificationService(this.bridge);
@@ -224,6 +259,19 @@ export struct RootTabPage {
     () => this.currentUser,
     () => this.bridge);
   private navPathStack: NavPathStack = new NavPathStack();
+  private searchNavPathStack: NavPathStack = new NavPathStack();
+  private overlayBack: RouteOverlayBack = new RouteOverlayBack();
+  private searchRevision: number = 0;
+  private mainWebFlow: WebFlowVisibility = new WebFlowVisibility(() => this.canPresentRoute(false));
+  private searchWebFlow: WebFlowVisibility = new WebFlowVisibility(() => this.canPresentRoute(true));
+  private searchMotion?: Object;
+  private shownMainTopic?: TopicDetailRouteParam;
+  private shownSearchTopic?: TopicDetailRouteParam;
+  private pendingTopicRead?: PendingTopicRead;
+  private pendingWebConfirmation?: PushNotificationRoute;
+  // 弱引用两端：路由不能延长旧会话寿命，授权也不保留已退出的聊天。
+  private chatRoutes: WeakMap<NativeAccountGrant, WeakMap<ChatRouteParam, string>> = new WeakMap();
+  private chatOrigin: WeakRef<NativeAccountGrant> | undefined = undefined;
   private pendingHomeScope?: TopicListQuery = undefined;
   private activeHomeCategory?: TopicCategory = undefined;
   private activeHomeTag?: TopicTag = undefined;
@@ -253,7 +301,6 @@ export struct RootTabPage {
   // 第一振后的立即复探计时器(-1 = 未排)。
   private sessionConfirmTimer: number = -1;
   // 认证 cookie 跟进备份计时器(-1 = 未排)。只在本机读写,不发请求。
-  private authStashTimer: number = -1;
   // NotificationService 是否在跑。看门狗靠它避免与 5 分钟轮询叠加。
   private notificationServiceStarted: boolean = false;
   private unsubscribeAppState?: () => void = undefined;
@@ -284,9 +331,9 @@ export struct RootTabPage {
   private unsubscribePushNavigation?: () => void = undefined;
   private unsubscribePushTokenUpdate?: () => void = undefined;
   private unsubscribeCurrentUser?: () => void = undefined;
-  // 切站订阅:本页持有 bridge 与导航栈,是唯一能编排「重载宿主 + 清栈 + 刷列表」的地方。
+  // 兼容旧版站点记录变更，统一清栈并复查原生会话。
   private unsubscribeSiteChanged?: () => void = undefined;
-  // 挑战恢复协调器:优先后台静默过盾,失败才弹窗。惰性创建(需闭包引用本组件方法)。
+  // 仅在用户主动完成可见验证后，通过原生只读请求确认访问情况。
   private challengeRecovery?: ChallengeRecoveryCoordinator = undefined;
 
   // 宿主 Context 收口。getContext(this) 已废弃,统一从 UIContext 取,免得每个调用点各写一遍 cast。
@@ -294,9 +341,9 @@ export struct RootTabPage {
     return this.getUIContext().getHostContext() as common.Context;
   }
 
-  private startGuestClient(): void {
+  private startGuestClient(fromRejection: boolean = false): void {
     const context = this.hostContext();
-    this.bridge.setPublicClient(new NativeForumClient(() => DohProfiles.publicReadDns(context)));
+    this.bridge.setPublicClient(new NativeForumClient(() => DohProfiles.publicReadDns(context)), fromRejection);
     // 这里是旧页面共用的“可发请求”信号，并没有创建网页或登录会话。
     this.isArkWebReady = true;
     this.hasCheckedSession = true;
@@ -305,15 +352,13 @@ export struct RootTabPage {
   }
 
   private prepareTransport(): void {
+    if (!this.activeRoot || !CurrentSite.isLinuxDo) return;
+    // 原生网络与媒体不初始化网页引擎，也不读取共享 Cookie 仓。
+    this.bridge.setDownloadContext(this.hostContext());
     if (this.currentUser === undefined) this.currentUser = this.loadIdentitySnapshot();
-    this.nativeGuest = CurrentSite.isLinuxDo && this.currentUser === undefined && !LoginGate.isLoggedIn() &&
-      NativeGuestPolicy.eligible(this.hostContext());
-    if (this.nativeGuest) {
-      this.startGuestClient();
-      EmojiCatalogService.ensureLoaded(this.hostContext(), this.bridge);
-    } else {
-      DohManager.ensureWebEngine(this.hostContext());
-    }
+    this.nativeSessionTask = this.activateNativeSession();
+    this.startupSessionTask = this.nativeSessionTask;
+    EmojiCatalogService.ensureLoaded(this.hostContext(), this.bridge);
   }
 
   aboutToAppear(): void {
@@ -323,37 +368,12 @@ export struct RootTabPage {
     this.installBottomTabInterception();
     // 冷启动即在宽屏(平板横屏)时,给空的右详情栏垫上占位(@Watch 只在切换时触发,首值需手动同步)。
     this.syncWidePlaceholder();
-    // 头像缓存单例注入 host bridge:UserAvatar 深层嵌套拿不到 bridge,统一经它取图(过 SNI 封锁)。
+    // 头像缓存单例注入原生媒体通道:UserAvatar 深层嵌套拿不到 bridge,统一经它取图(过 SNI 封锁)。
     AvatarImageCache.getInstance().attachBridge(this.bridge);
-    // 正文图缓存同理:原生 Image 直载失败时由它经 host webview 兜底取图(DoH 只对 ArkWeb 内核生效)。
+    // 正文图缓存同理：统一通过原生媒体通道和受控 DoH 取图。
     ContentImageCache.getInstance().attachBridge(this.bridge);
     if (!this.challengeRecovery) {
-      this.challengeRecovery = new ChallengeRecoveryCoordinator(
-        this.bridge,
-        (): boolean => this.bridge.reloadHost(),
-        () => {
-          // 恢复成功:广播会话刷新——重载 host、复查登录态、刷新列表。
-          //
-          // 先关门再广播,与登录成功/登出/DoH 变更那三条路保持一致。同一批订阅者里,本页自己的
-          // handleSessionChanged → checkCurrentUser 跑在 ArkWebHost 之前,不先关门的话它会抢在
-          // loadUrl 之前把 current.json 注进旧文档 —— 那个请求必死于文档销毁,回来是
-          // NETWORK_FAILURE,又触发「网络自愈」再重载一次。连环重载会连累所有排队中的请求
-          // (真机日志里过盾补发的 timings 就是这么被拖到 15s 超时的)。
-          this.bridge.markHostReloading();
-          SessionEventBus.notifySessionChanged();
-        },
-        () => {
-          this.openChallengeSheet();
-        },
-        () => {
-          // 过盾窗口开始:临时借用 AUTO,让 challenges.cloudflare.com 回退系统 DNS 解出来(不落盘)。
-          DohManager.applyTransientMode(this.hostContext(), DohResolveMode.AUTO);
-        },
-        () => {
-          // 过盾结束:还原用户持久化的 DoH 设置(通常 SECURE_ONLY),不让 AUTO 泄漏到正常浏览。
-          DohManager.applyActive(this.hostContext());
-        }
-      );
+      this.challengeRecovery = new ChallengeRecoveryCoordinator(this.bridge, () => this.resumeVerifiedSession());
     }
     if (!this.unsubscribeChallengeRequired) {
       this.unsubscribeChallengeRequired = ChallengeEventBus.subscribe((event: ChallengeRequiredEvent) => {
@@ -393,10 +413,10 @@ export struct RootTabPage {
         this.openLoginPage();
       });
     }
-    // 首页"手动验证"按钮:停后台静默恢复并直接弹可见验证页。
+    // 首页“手动验证”按钮：仅用户主动操作才挂载可见验证页。
     if (!this.unsubscribeManualChallenge) {
       this.unsubscribeManualChallenge = ChallengeRecoveryEventBus.subscribeManual(() => {
-        this.challengeRecovery?.forceEscalate();
+        this.openChallengeSheet(true);
       });
     }
     if (!this.unsubscribePushNavigation) {
@@ -443,6 +463,15 @@ export struct RootTabPage {
 
   aboutToDisappear(): void {
     this.activeRoot = false;
+    this.challengeDohFromSearch = undefined;
+    this.pendingTopicRead = undefined;
+    this.shownMainTopic = undefined;
+    this.shownSearchTopic = undefined;
+    this.syncPresentation();
+    this.pendingWebConfirmation = undefined;
+    this.cancelQuickCompose();
+    this.loginAttemptSequence++;
+    this.resetNativeAccountReads();
     if (this.nativeGuest) this.bridge.setPublicClient(undefined);
     this.isArkWebReady = false;
     if (this.showImageViewer) this.closeImageViewer();
@@ -507,35 +536,30 @@ export struct RootTabPage {
 
   build() {
     Stack() {
-      if (!this.nativeGuest) {
-        ArkWebHost({
-          bridge: this.bridge,
-          onReady: () => {
-            this.handleArkWebReady();
-          },
-          onLoadFailed: () => {
-            this.handleArkWebLoadFailed();
-          }
-        })
-      }
       this.RootNavigation()
 
       // 搜索结果和详情共用搜索自己的栈，系统链接返回时保持原栈。
       if (this.searchFlowMounted) {
         SearchFlow({
+          navPathStack: this.searchNavPathStack,
+          webFlow: this.searchWebFlow,
+          onTopicShown: (param: TopicDetailRouteParam) => {
+            this.topicVisibilityChanged(param, true, true);
+          },
+          onTopicHidden: (param: TopicDetailRouteParam) => {
+            this.topicVisibilityChanged(param, true, false);
+          },
           bridge: this.bridge,
           isArkWebReady: this.isArkWebReady,
           currentUser: this.currentUser ?? this.getAnonymousUser(),
           backTick: this.searchBackTick,
-          onConsumeOverlayBack: () => {
-            return this.consumeTopicDetailBack() || this.consumeProfilePmBack();
-          },
+          currentFlow: () => this.activeRoot && this.showSearchFlow ? this.searchRevision : -1,
+          onConsumeOverlayBack: () => this.consumeViewerBack(),
           onClose: () => {
             this.closeSearch();
           },
           onOpenChallenge: () => {
-            this.challengeRecovery?.forceEscalate();
-            this.openChallengeSheet();
+            this.openChallengeSheet(true);
           },
           onOpenImages: (images: ViewerImage[], startIndex: number) => {
             this.openImageViewer(images, startIndex);
@@ -543,7 +567,7 @@ export struct RootTabPage {
           onOpenLink: (url: string) => {
             this.handleOpenLink(url);
           },
-          onDohApplied: () => { this.reloadHostForDoh(); },
+          onDohApplied: () => { this.reloadHostForDoh('doh-settings'); },
           onOpenUser: (user: User) => {
             this.openUserProfileFor(user);
           }
@@ -576,12 +600,17 @@ export struct RootTabPage {
         // 相应地 onClose 是「动效已播完」的信号,收到就能直接卸载。
       }
 
-      // 前摄挖孔未读胶囊:仅「会话已检查过且确实登录且有未读」时浮在挖孔正下方。
-      // 未读计数由组件内部订阅 NotificationEventBus(轮询/实时通道都会发),点按跳通知页。
-      // 未登录/未检查时不挂,避免冷启动首帧在状态栏附近闪现。
-      if (this.hasCheckedSession && this.currentUser !== undefined) {
+      // 只在可交互的阅读页面显示，保留当前导航位置以便从消息中心返回。
+      if (this.canShowCutout()) {
         MessageCutoutCapsule({
+          onLeadingEdgeChange: (leftVp: number) => {
+            if (this.activeRoot && this.capsuleLeftVp !== leftVp) this.capsuleLeftVp = leftVp;
+          },
           onOpen: () => {
+            // pushPath 同步更新栈，didShow 在转场结束后才到。两者不一致时忽略排队的点击。
+            const routes: string[] = this.navPathStack.getAllPathName();
+            const top: string = routes.length > 0 ? routes[routes.length - 1] : '';
+            if (!this.canShowCutout() || top !== this.cutoutRoute) return;
             this.navPathStack.pushPath(new NavPathInfo(AppRouteName.NOTIFICATIONS, buildNotificationsRouteParam('cutoutCapsule')));
           }
         })
@@ -659,9 +688,23 @@ export struct RootTabPage {
       preferType: SheetType.BOTTOM,
       enableOutsideInteractive: false,
       onDisappear: () => {
+        const openDoh = this.challengeDohFromSearch;
+        this.challengeDohFromSearch = undefined;
+        if (this.pendingLogin && this.activeSheet === RootSheet.CHALLENGE &&
+          this.challengeRecovery?.getState() === ChallengeRecoveryState.AWAITING_SHEET) {
+          this.discardPendingLogin();
+        }
+        this.loginAttemptSequence++;
+        this.isSheetVisible = false;
         this.activeSheet = RootSheet.NONE;
         // 弹窗以任意方式关闭(X/下滑/关闭按钮),若仍在等待兜底则让协调器复位;已解决则无副作用。
         this.challengeRecovery?.notifySheetDismissed();
+        // 退出动效结束前，SheetWrapper 仍会拦截新页面的触摸和返回键。
+        if (openDoh !== undefined && this.canPresentRoute(openDoh)) {
+          const stack = openDoh ? this.searchNavPathStack : this.navPathStack;
+          stack.pushPath(new NavPathInfo(AppRouteName.DOH_SETTINGS, buildDohSettingsRouteParam('challenge')));
+        }
+        this.syncPresentation();
       }
     })
   }
@@ -801,20 +844,19 @@ export struct RootTabPage {
   private NavDestinationBuilder(name: string, param: Object | undefined) {
     if (name === AppRouteName.TOPIC_DETAIL && isTopicDetailRouteParam(param)) {
       NavDestination() {
-        TopicDetailPage({
+        TopicAudiencePage({
           param: param as TopicDetailRouteParam,
           bridge: this.bridge,
           isArkWebReady: this.isArkWebReady,
           // 待审帖卡片的作者信息:待审帖只有本人可见,服务端不下发作者字段,故用当前登录用户画头像昵称。
-          currentUser: this.currentUser ?? this.getAnonymousUser(),
+          readUser: () => this.currentUser ?? this.getAnonymousUser(),
+          registerOverlayBack: (handler: () => boolean) => this.overlayBack.bind(param as TopicDetailRouteParam, handler),
           onBack: () => {
-            this.popNavigation();
+            if (!this.consumeMainBack(param)) this.popNavigation();
           },
-          // 顶栏过盾快捷入口:直接开验证页,并让恢复协调器停掉后台静默重试、把弹窗交给用户接管
-          // (与首页空态「手动验证」同一路径),否则协调器可能正处于 DISMISSED 保持期而把弹窗吞掉。
+          // 顶栏与首页共用手动验证入口。
           onOpenChallenge: () => {
-            this.challengeRecovery?.forceEscalate();
-            this.openChallengeSheet();
+            this.openChallengeSheet(true);
           },
           // 图片预览上抛到根级渲染:双栏下才能盖满整窗、旋转正常。
           onOpenImages: (images: ViewerImage[], startIndex: number) => {
@@ -829,9 +871,9 @@ export struct RootTabPage {
         })
       }
       .hideTitleBar(true)
-      // 详情页返回键优先消费本页内联浮层:全屏编辑器 > 图片预览。二者都从详情页打开、
-      // Navigation 栈非空,返回键先到栈顶 NavDestination(轮不到 Index @Entry),不拦会直接弹掉详情页。
-      .onBackPressed(() => this.consumeTopicDetailBack())
+      .onBackPressed(() => this.consumeMainBack(param, true))
+      .onShown(() => { this.topicVisibilityChanged(param as TopicDetailRouteParam, false, true); })
+      .onHidden(() => { this.topicVisibilityChanged(param as TopicDetailRouteParam, false, false); })
       // NavDestination 自身会铺满含状态栏区域，必须与详情页根背景使用同一专用资源；
       // 否则页面转场期间会短暂露出默认 page_bg，浅色下形成白色闪边。
       .backgroundColor($r('app.color.topic_detail_page_bg'))
@@ -880,6 +922,13 @@ export struct RootTabPage {
           onOpenTopic: (topicId: number, slug: string | undefined, title: string, postNumber?: number) => {
             this.openTopicDetailById(topicId, slug, title, postNumber, postNumber !== undefined);
           },
+          onOpenLink: (url: string) => { this.handleOpenLink(url); },
+          onOpenPrivateTopic: (topicId: number, title: string, postNumber?: number) => {
+            if (!NativeAccountContext.get()) return;
+            const route = buildTopicDetailRouteParam(topicId, undefined, title, postNumber, postNumber !== undefined);
+            route.privateMessage = true;
+            this.navPathStack.pushPath(new NavPathInfo(AppRouteName.TOPIC_DETAIL, route));
+          },
           onOpenChat: (channelId: number, title: string) => {
             this.openChat(channelId, title);
           },
@@ -893,7 +942,10 @@ export struct RootTabPage {
             this.openFollowingFeed();
           },
           onRetrySession: () => {
-            this.checkCurrentUser();
+            if (!this.activeRoot || this.isCheckingSession || this.isSheetVisible || !this.lastSessionCheckFailed) return;
+            if (this.verificationRequired) this.openChallengeSheet(true);
+            else if (this.nativeRealtimePaused || !this.currentUser) this.openLoginPage();
+            else this.checkCurrentUser();
           }
         })
       }
@@ -906,6 +958,8 @@ export struct RootTabPage {
       NavDestination() {
         ProfilePage({
           bridge: this.bridge,
+          visible: this.profileVisibilityRevision > 0 && param !== undefined && this.visibleProfileParam === param
+            && !this.isSheetVisible && !this.profileSwipeActive && !this.showSearchFlow && !this.showImageViewer,
           isArkWebReady: this.isArkWebReady,
           accountUser: this.currentUser ?? this.getAnonymousUser(),
           isLoggedIn: this.currentUser !== undefined,
@@ -974,8 +1028,23 @@ export struct RootTabPage {
       // 左滑跟手时本页的位移。百分比相对自身宽度,不必测屏宽:progress=0 整页停在右侧屏外,=1 归位。
       // 手势闸关闭时恒 0,点头像那条路(系统默认转场)不受影响。
       .translate({ x: this.profileSwipeActive ? `${(1 - this.profileSwipeProgress) * 100}%` : 0 })
+      .onShown(() => {
+        if (this.activeRoot && this.isTopRouteParam(param) && this.visibleProfileParam !== param) {
+          this.visibleProfileParam = param;
+          this.profileVisibilityRevision++;
+        }
+      })
+      .onHidden(() => {
+        if (this.visibleProfileParam === param) {
+          this.visibleProfileParam = undefined;
+          this.profileVisibilityRevision++;
+        }
+      })
     } else if (name === AppRouteName.WEB && isWebRouteParam(param)) {
       WebDestination({
+        flow: this.mainWebFlow,
+        onConsumeOverlayBack: () => this.consumeViewerBack(),
+        isTop: () => this.activeRoot && this.isTopRouteParam(param),
         param: param as WebRouteParam,
         onClose: () => { this.popNavigation(); },
         onOpenDoh: () => {
@@ -983,29 +1052,31 @@ export struct RootTabPage {
         }
       })
     } else if (name === AppRouteName.LEVEL_PROGRESS) {
-      NavDestination() {
-        LevelProgressPage({
-          isLoggedIn: (param as LevelProgressRouteParam).isLoggedIn,
-          useHostTitleBar: true,
-          scroller: this.levelProgressScroller,
-          onBack: () => {
-            this.popNavigation();
-          },
-          onOpenWeb: (url: string, title?: string) => {
+      LevelProgressPage({
+        isLoggedIn: (param as LevelProgressRouteParam).isLoggedIn,
+        useHostTitleBar: true,
+        scroller: this.levelProgressScroller,
+        isRouteActive: () => this.isTopRouteParam(param),
+        onBack: () => {
+          this.popOwnedRoute(param);
+        },
+        onOpenWeb: (url: string, title?: string) => {
+          if (this.isTopRouteParam(param)) {
             this.openWebPage(url, title);
           }
-        })
-      }
-      .hideTitleBar(true)
-      // NavDestination 自身背景默认铺满含状态栏区域;统一为 page_bg,让各二级页顶部状态栏
-      // 与页内头部/导航栏同色(否则暗色下露出默认浅底,与内容不一致)。
-      .backgroundColor($r('app.color.page_bg'))
+        },
+        onOpenDoh: () => {
+          if (this.isTopRouteParam(param)) {
+            this.navPathStack.pushPath(new NavPathInfo(AppRouteName.DOH_SETTINGS, buildDohSettingsRouteParam('connect')));
+          }
+        }
+      })
     } else if (name === AppRouteName.PROFILE_EDIT && isProfileEditRouteParam(param)) {
       NavDestination() {
         ProfileEditPage({
           bridge: this.bridge,
           username: (param as ProfileEditRouteParam).username,
-          isRouteActive: () => this.isTopRouteParam(param),
+          isRouteActive: () => this.isTopRouteParam(param, true),
           onBack: () => {
             this.popOwnedRoute(param);
           },
@@ -1019,6 +1090,7 @@ export struct RootTabPage {
         })
       }
       .hideTitleBar(true)
+      .onBackPressed(() => this.consumeMainBack(param, true))
       // NavDestination 自身背景默认铺满含状态栏区域;统一为 page_bg,让各二级页顶部状态栏
       // 与页内头部/导航栏同色(否则暗色下露出默认浅底,与内容不一致)。
       .backgroundColor($r('app.color.page_bg'))
@@ -1166,7 +1238,7 @@ export struct RootTabPage {
             this.popNavigation();
           },
           onDohApplied: () => {
-            this.reloadHostForDoh();
+            this.reloadHostForDoh('doh-settings');
           }
         })
       }
@@ -1216,13 +1288,18 @@ export struct RootTabPage {
         PrivateMessageComposePage({
           bridge: this.bridge,
           initialRecipient: (param as PmComposeRouteParam).recipient,
-          isRouteActive: () => this.isTopRouteParam(param),
+          isRouteActive: () => this.isTopRouteParam(param, true),
           onBack: () => {
             this.popOwnedRoute(param);
           }
         })
       }
       .hideTitleBar(true)
+      .onBackPressed(() => {
+        if (this.consumeMainBack(param, true)) return true;
+        bumpTick(PM_COMPOSE_BACK_TICK_KEY);
+        return true;
+      })
       .backgroundColor($r('app.color.page_bg'))
     } else if (name === AppRouteName.ACTIVITY && isActivityRouteParam(param)) {
       NavDestination() {
@@ -1343,13 +1420,15 @@ export struct RootTabPage {
       NavDestination() {
         UserProfilePage({
           bridge: this.bridge,
+          isRouteActive: () => this.isTopRouteParam(param, true),
+          registerOverlayBack: (handler: () => boolean) => this.overlayBack.bind(param as UserProfileRouteParam, handler),
           isArkWebReady: this.isArkWebReady,
           username: (param as UserProfileRouteParam).username,
           seedDisplayName: (param as UserProfileRouteParam).displayName ?? '',
           seedAvatarTemplate: (param as UserProfileRouteParam).avatarTemplate ?? '',
           seedUserId: (param as UserProfileRouteParam).userId ?? 0,
           onBack: () => {
-            this.popNavigation();
+            if (!this.consumeMainBack(param)) this.popNavigation();
           },
           onOpenTopic: (topicId: number, title: string, postNumber?: number) => {
             this.openTopicDetailById(topicId, undefined, title, postNumber, postNumber !== undefined);
@@ -1394,8 +1473,7 @@ export struct RootTabPage {
         })
       }
       .hideTitleBar(true)
-      // 私信浮层开着时消费返回键(bump tick 让 UserProfilePage 关浮层);未开则放行默认 pop。
-      .onBackPressed(() => this.consumeProfilePmBack())
+      .onBackPressed(() => this.consumeMainBack(param, true))
       // NavDestination 自身背景默认铺满含状态栏区域;统一为 page_bg,让各二级页顶部状态栏
       // 与页内头部/导航栏同色(否则暗色下露出默认浅底,与内容不一致)。
       .backgroundColor($r('app.color.page_bg'))
@@ -1459,19 +1537,20 @@ export struct RootTabPage {
       // 与页内头部/导航栏同色(否则暗色下露出默认浅底,与内容不一致)。
       .backgroundColor($r('app.color.page_bg'))
     } else if (name === AppRouteName.CHAT && isChatRouteParam(param)) {
-      NavDestination() {
-        ChatPage({
-          bridge: this.bridge,
-          channelId: (param as ChatRouteParam).channelId,
-          title: (param as ChatRouteParam).title ?? '',
-          currentUser: this.chatCurrentUser(),
-          onBack: () => {
-            this.popNavigation();
-          }
-        })
-      }
-      .hideTitleBar(true)
-      .backgroundColor($r('app.color.page_bg'))
+      ChatPage({
+        bridge: this.bridge,
+        channelId: (param as ChatRouteParam).channelId,
+        title: this.chatTitle(param as ChatRouteParam),
+        currentUser: this.currentUser,
+        owner: this.chatOwner(param as ChatRouteParam),
+        isRouteActive: () => this.chatOnTop(param as ChatRouteParam),
+        onOpenLink: (url: string) => {
+          if (this.chatOnTop(param as ChatRouteParam)) this.handleOpenLink(url);
+        },
+        onBack: () => {
+          if (this.activeRoot) this.popOwnedRoute(param);
+        }
+      })
     } else if (name === AppRouteName.PLACEHOLDER) {
       // 双栏右详情栏的空占位:仅在宽屏未选帖子时垫在栈底,让右栏显示品牌空态而非系统默认空白。
       NavDestination() {
@@ -1501,11 +1580,17 @@ export struct RootTabPage {
       RedEnvelopePage({
         envelopeId: (param as RedEnvelopeRouteParam).id,
         onBack: () => { this.popNavigation(); },
+        onOpenDoh: () => {
+          this.navPathStack.pushPath(new NavPathInfo(AppRouteName.DOH_SETTINGS, buildDohSettingsRouteParam('credit')));
+        },
         onOpenWeb: (url: string) => { this.openWebPage(url); }
       })
     } else if (name === AppRouteName.CREDIT_HISTORY) {
       CreditHistoryPage({
         onBack: () => { this.popNavigation(); },
+        onOpenDoh: () => {
+          this.navPathStack.pushPath(new NavPathInfo(AppRouteName.DOH_SETTINGS, buildDohSettingsRouteParam('credit')));
+        },
         onOpenWeb: (url: string, title: string) => this.openWebPage(url, title),
         onOpenEnvelope: (id: string) => {
           if (RedEnvelopeLink.isValidId(id)) {
@@ -1520,6 +1605,9 @@ export struct RootTabPage {
       LdcCreditPage({
         startLogin: (param as LdcCreditRouteParam).startLogin,
         scroller: this.ldcCreditScroller,
+        onOpenDoh: () => {
+          this.navPathStack.pushPath(new NavPathInfo(AppRouteName.DOH_SETTINGS, buildDohSettingsRouteParam('credit')));
+        },
         onOpenHistory: () => {
           this.navPathStack.pushPath(new NavPathInfo(AppRouteName.CREDIT_HISTORY, undefined));
         },
@@ -1559,17 +1647,23 @@ export struct RootTabPage {
         onClose: () => {
           this.closeChallengePage();
         },
-        onChallengeResolved: () => {
-          this.handleChallengeResolved();
+        onOpenDoh: () => {
+          if (!this.activeRoot || !this.isSheetVisible || this.activeSheet !== RootSheet.CHALLENGE) return;
+          this.challengeDohFromSearch = this.showSearchFlow;
+          this.closeChallengePage();
+        },
+        onChallengeResolved: (evidence: NativeClearanceEvidence): Promise<string> => {
+          return this.handleChallengeResolved(evidence);
         }
       })
-    } else {
+    } else if (this.activeSheet === RootSheet.LOGIN) {
       LoginPage({
+        loginAttempt: this.loginAttemptSequence,
         onClose: () => {
           this.closeLoginPage();
         },
-        onLoginSuccess: () => {
-          this.handleLoginSuccess();
+        onLoginSuccess: (loginAttempt: number) => {
+          this.handleLoginSuccess(loginAttempt);
         }
       })
     }
@@ -1583,6 +1677,7 @@ export struct RootTabPage {
   private HomeRoot() {
     HomePage({
       homeTopRequest: this.homeTopRequest,
+      capsuleLeftVp: this.capsuleLeftVp,
       onOpenLink: (url: string) => this.handleOpenLink(url),
       nativeGuest: this.nativeGuest,
       bridge: this.bridge,
@@ -1596,11 +1691,19 @@ export struct RootTabPage {
       onOpenPublicReader: () => {
         this.navPathStack.pushPath(new NavPathInfo(AppRouteName.PUBLIC_TOPICS, 0));
       },
-      onOpenNetworkSettings: () => {
-        this.navPathStack.pushPath(new NavPathInfo(AppRouteName.NETWORK_SETTINGS, buildNetworkSettingsRouteParam('homeConnection')));
+      onOpenNetworkSettings: (preferForumDoh?: boolean) => {
+        if (preferForumDoh) {
+          // 用户主动打开连接故障引导时仅预选，不自动开启 DoH。
+          if (!DohManager.isEnabled(this.hostContext())) {
+            DohManager.setActive(this.hostContext(), DOH_BUILTIN_ID);
+          }
+          this.navPathStack.pushPath(new NavPathInfo(AppRouteName.DOH_SETTINGS, buildDohSettingsRouteParam('homeConnection')));
+        } else {
+          this.navPathStack.pushPath(new NavPathInfo(AppRouteName.NETWORK_SETTINGS, buildNetworkSettingsRouteParam('homeConnection')));
+        }
       },
       accountUser: this.currentUser ?? this.getAnonymousUser(),
-      isLoggedIn: this.currentUser !== undefined,
+      isLoggedIn: this.currentUser !== undefined && !this.nativeGuest && !this.nativeRealtimePaused,
       // 侧栏自选的标签/版块单独传:它们由会话检查与通知轮询两条链路更新,不跟 accountUser 走同一份状态。
       sidebarTags: this.sidebarTags,
       sidebarCategoryIds: this.sidebarCategoryIds,
@@ -1671,24 +1774,31 @@ export struct RootTabPage {
   }
 
   private openLoginPage(): void {
+    this.pendingCompose = undefined;
     // 弹层已开(CF 挑战/上一轮兜底)时不打断:与 openChallengeSheet/challenge-required 守卫一致。
-    // 新接入的全局 LoginGate.requestLogin 可从任意深层页触发,防止覆盖正在进行的静默过盾。
-    if (this.isSheetVisible) {
+    // 全局 LoginGate.requestLogin 可从任意深层页触发，不能覆盖正在进行的可见验证。
+    if (this.isSheetVisible || this.activeSheet !== RootSheet.NONE) {
       return;
     }
-    if (this.nativeGuest) DohManager.ensureWebEngine(this.hostContext());
+    if (this.pendingLogin) this.discardPendingLogin();
+    this.loginAttemptSequence++;
+    this.loginSiteEpoch = CurrentSite.epoch;
+    this.loginSessionVersion = SessionEventBus.getCurrentVersion();
     this.activeSheet = RootSheet.LOGIN;
     this.isSheetVisible = true;
+    this.syncPresentation();
   }
 
   private closeLoginPage(): void {
+    if (!this.isSheetVisible || this.activeSheet !== RootSheet.LOGIN) return;
+    this.loginAttemptSequence++;
     this.isSheetVisible = false;
-    this.activeSheet = RootSheet.NONE;
   }
 
-  private closeChallengePage(): void {
+  private closeChallengePage(confirming: boolean = false): void {
+    if (!this.isSheetVisible || this.activeSheet !== RootSheet.CHALLENGE) return;
+    if (!confirming && this.pendingLogin) this.discardPendingLogin();
     this.isSheetVisible = false;
-    this.activeSheet = RootSheet.NONE;
   }
 
   private openTopicDetail(topic: Topic): void {
@@ -1697,12 +1807,11 @@ export struct RootTabPage {
 
   // 按帖子 ID 跳转详情的通用入口(slug/title 可选,缺省时详情页按 id 加载)。
   // targetPostNumber:定位楼号(未读徽标/通知);highlightTarget:落地后短暂高亮目标楼(通知)。
-  private openTopicDetailById(topicId: number, slug?: string, title?: string, targetPostNumber?: number, highlightTarget?: boolean): void {
-    Log.i(`${LOG_TAG} open topic detail topicId=${topicId} title=${title ? title : ''} target=${targetPostNumber ?? 0}`);
-    this.navPathStack.pushPath(new NavPathInfo(
-      AppRouteName.TOPIC_DETAIL,
-      buildTopicDetailRouteParam(topicId, slug, title ? title : '', targetPostNumber, highlightTarget)
-    ));
+  private openTopicDetailById(topicId: number, slug?: string, title?: string, targetPostNumber?: number,
+    highlightTarget?: boolean): TopicDetailRouteParam {
+    const param = buildTopicDetailRouteParam(topicId, slug, title ?? '', targetPostNumber, highlightTarget);
+    this.navPathStack.pushPath(new NavPathInfo(AppRouteName.TOPIC_DETAIL, param));
+    return param;
   }
 
   // 左栏(navBar)发起的选帖。宽屏 Split 下左栏与右栏并排常驻、列表一直可点,若沿用 push
@@ -1710,22 +1819,22 @@ export struct RootTabPage {
   // 连同各自的正文和图片缓存都悬着不释放。故宽屏改走「清回占位基座 + 压入新详情」:
   // 栈深恒为 2,点一百次也是 2,返回一次即回占位空态。
   // 窄屏(手机 / 平板竖屏)是 Stack 单栏,详情盖满屏、左栏根本点不到,原样 push,与改前完全一致。
-  private selectTopicFromMaster(topicId: number, slug?: string, title?: string, targetPostNumber?: number, highlightTarget?: boolean): void {
+  private selectTopicFromMaster(topicId: number, slug?: string, title?: string, targetPostNumber?: number,
+    highlightTarget?: boolean): TopicDetailRouteParam {
+    this.pendingCompose = undefined;
     if (!this.appIsWide) {
-      this.openTopicDetailById(topicId, slug, title, targetPostNumber, highlightTarget);
-      return;
+      return this.openTopicDetailById(topicId, slug, title, targetPostNumber, highlightTarget);
     }
     // 点的就是右栏正显示的那一帖 → 短路。否则白白重建详情页:Web 重载、滚动位置归零。
     if (this.isTopicOnTop(topicId, targetPostNumber)) {
-      return;
+      return this.navPathStack.getParamByIndex(this.navPathStack.size() - 1) as TopicDetailRouteParam;
     }
     Log.i(`${LOG_TAG} master select topicId=${topicId} target=${targetPostNumber ?? 0} depth=${this.navPathStack.size()}`);
     this.resetWideContentToPlaceholder();
     // 两次栈操作同帧合并,占位页拿不到渲染机会,不会闪;分栏换选中项本也不该有推入动效。
-    this.navPathStack.pushPath(new NavPathInfo(
-      AppRouteName.TOPIC_DETAIL,
-      buildTopicDetailRouteParam(topicId, slug, title ? title : '', targetPostNumber, highlightTarget)
-    ), false);
+    const param = buildTopicDetailRouteParam(topicId, slug, title ?? '', targetPostNumber, highlightTarget);
+    this.navPathStack.pushPath(new NavPathInfo(AppRouteName.TOPIC_DETAIL, param), false);
+    return param;
   }
 
   // 把右栏清成只剩占位基座。占位不在栈里(竖屏期间被 removeByName 清掉、转回横屏时 size()≠0
@@ -1767,12 +1876,10 @@ export struct RootTabPage {
       return;
     }
     if (target.kind === LinkTargetKind.TOPIC && target.topicId !== undefined) {
-      Log.i(`${LOG_TAG} link -> native topic detail topicId=${target.topicId}`);
       this.openTopicDetailById(target.topicId, undefined, undefined, target.postNumber, target.postNumber !== undefined);
       return;
     }
     if (target.kind === LinkTargetKind.USER && target.username !== undefined) {
-      Log.i(`${LOG_TAG} link -> native user profile username=${target.username}`);
       // 资料由主页自己按 username 拉,这里没有 displayName/头像可透传。
       this.openUserProfile(target.username, '', '', 0);
       return;
@@ -1798,20 +1905,39 @@ export struct RootTabPage {
     if (this.redirectPushRouteToItsForum(route)) {
       return;
     }
+    this.pendingCompose = undefined;
+    this.pendingWebConfirmation = undefined;
+    this.pendingTopicRead = undefined;
     PushNotificationNavigationEventBus.clearPending(route.id);
     const target: LinkTarget = LinkRouter.resolve(route.url);
     Log.i(`${LOG_TAG} push route path=${describePushNotificationRoute(route)} kind=${target.kind}`);
-    if (target.kind === LinkTargetKind.USER_SECTION) {
-      this.navPathStack.pushPath(buildUserSectionPath(target));
+    if (target.kind === LinkTargetKind.TOPIC && target.topicId !== undefined) {
+      const search = this.showSearchFlow;
+      const grant = NativeAccountContext.get();
+      // 宽屏同帖同楼会复用已经显示的对象；新目标则要等待它自己的显示事件。
+      const topic = search ? buildTopicDetailRouteParam(target.topicId, undefined, route.title ?? '', target.postNumber,
+        target.postNumber !== undefined) : this.selectTopicFromMaster(target.topicId, undefined, route.title,
+        target.postNumber, target.postNumber !== undefined);
+      if (search) this.searchNavPathStack.pushPath(new NavPathInfo(AppRouteName.TOPIC_DETAIL, topic));
+      if (grant && Number(grant.accountId) === this.currentUser?.id) {
+        this.pendingTopicRead = { param: topic, search: search, grant: grant };
+        this.flushTopicRead();
+      }
       return;
     }
-    if (target.kind === LinkTargetKind.TOPIC && target.topicId !== undefined) {
-      // 走 selectTopicFromMaster 而非 openTopicDetailById:宽屏(平板横屏)下它会先清回占位基座
-      // 再压栈,栈深恒为 2。否则连点多条推送会把详情页一层层摞上去,要按同样次数返回键才退得出来,
-      // 且每层的 Web 引擎都悬着不释放。窄屏时它内部自动回退到 openTopicDetailById。
-      this.selectTopicFromMaster(target.topicId, undefined, route.title, target.postNumber, target.postNumber !== undefined);
-      // 点推送即视为已看这条通知:把它标为已读并把铃铛未读数减 1。即发即忘,不阻塞打开帖子。
-      this.markPushNotificationRead(target.topicId, target.postNumber);
+    if (this.showSearchFlow) {
+      if (target.kind === LinkTargetKind.USER_SECTION) {
+        this.searchNavPathStack.pushPath(buildUserSectionPath(target));
+        return;
+      }
+      if (target.kind === LinkTargetKind.USER && target.username !== undefined) {
+        this.searchNavPathStack.pushPath(new NavPathInfo(AppRouteName.USER_PROFILE,
+          buildUserProfileRouteParam(target.username, '', '', 0)));
+        return;
+      }
+    }
+    if (target.kind === LinkTargetKind.USER_SECTION) {
+      this.navPathStack.pushPath(buildUserSectionPath(target));
       return;
     }
     if (target.kind === LinkTargetKind.USER && target.username !== undefined) {
@@ -1820,21 +1946,86 @@ export struct RootTabPage {
     }
     const address: string | undefined = WebAddress.absolute(target.url);
     if (!address) return;
+    this.pendingWebConfirmation = route;
+    const dismiss = (): void => {
+      if (this.pendingWebConfirmation === route) this.pendingWebConfirmation = undefined;
+    };
     this.getUIContext().showAlertDialog({
       title: '打开 Linux.DO 页面？',
       message: '此网页将在邻度内打开。',
-      primaryButton: { value: '取消', action: () => {} },
-      secondaryButton: { value: '打开', action: () => this.openWebPage(address, route.title) }
+      cancel: dismiss,
+      primaryButton: { value: '取消', action: dismiss },
+      secondaryButton: { value: '打开', action: () => {
+        if (this.pendingWebConfirmation !== route) return;
+        dismiss();
+        this.openWebPage(address, route.title);
+      } }
     });
   }
 
-  // 点推送即视为看过这条通知:反查该帖对应通知并标记已读,同时把铃铛未读数乐观减 1。
-  // 委托给 notificationService(它持有 bridge 与未读数总线)。即发即忘,不阻塞打开帖子。
+  // NavDestination.onShown 不知道根 Stack 的兄弟遮挡，也可能与前台事件乱序。
+  // 搜索过渡期两个栈都不能开始网页会话或消费推送；最后一层真正移除时重新计算。
+  private canPresentRoute(search: boolean): boolean {
+    if (!this.activeRoot || !AppStateEventBus.isForeground() || this.showImageViewer || this.isSheetVisible ||
+      this.activeSheet !== RootSheet.NONE || this.searchMotion) return false;
+    return search ? this.showSearchFlow && this.searchFlowMounted : !this.searchFlowMounted;
+  }
+
+  private canShowCutout(): boolean {
+    if (this.appInBackground || !this.canPresentRoute(false) || this.showSearchFlow ||
+      this.categorySheetVisible || this.profileSwipeActive || this.homeComposerVisible ||
+      this.topicComposerVisible || this.profilePmVisible) return false;
+    if (!this.hasCheckedSession || this.isCheckingSession || this.nativeGuest || this.lastSessionCheckFailed ||
+      this.nativeRealtimePaused || this.verificationRequired || !this.currentUser) return false;
+    if (this.cutoutRoute !== '' && this.cutoutRoute !== AppRouteName.TOPIC_DETAIL &&
+      this.cutoutRoute !== AppRouteName.CATEGORIES && this.cutoutRoute !== AppRouteName.PROFILE &&
+      this.cutoutRoute !== AppRouteName.PLACEHOLDER) return false;
+    return NativeAccountContext.matches(this.currentUser.id, this.currentUser.username);
+  }
+
+  private syncPresentation(): void {
+    this.mainWebFlow.refresh();
+    this.searchWebFlow.refresh();
+    this.flushTopicRead();
+  }
+
+  private topicOnTop(param: TopicDetailRouteParam, search: boolean): boolean {
+    const stack = search ? this.searchNavPathStack : this.navPathStack;
+    const size = stack.size();
+    return size > 0 && stack.getParamByIndex(size - 1) === param;
+  }
+
+  private topicVisibilityChanged(param: TopicDetailRouteParam, search: boolean, shown: boolean): void {
+    if (shown) {
+      if (!this.activeRoot || !this.topicOnTop(param, search)) return;
+    } else if ((search ? this.shownSearchTopic : this.shownMainTopic) !== param) {
+      return;
+    }
+    if (search) this.shownSearchTopic = shown ? param : undefined;
+    else this.shownMainTopic = shown ? param : undefined;
+    this.flushTopicRead();
+  }
+
+  private flushTopicRead(): void {
+    const pending = this.pendingTopicRead;
+    if (!pending) return;
+    if (!this.activeRoot || !pending.grant.owns() || Number(pending.grant.accountId) !== this.currentUser?.id ||
+      !this.topicOnTop(pending.param, pending.search)) {
+      this.pendingTopicRead = undefined;
+      return;
+    }
+    const shown = pending.search ? this.shownSearchTopic : this.shownMainTopic;
+    if (shown !== pending.param || !this.canPresentRoute(pending.search)) return;
+    // 先消费再交给通知服务，重复的显示/前台事件绝不重发。
+    this.pendingTopicRead = undefined;
+    this.markPushNotificationRead(shown.topicId, shown.targetPostNumber);
+  }
+
   private markPushNotificationRead(topicId: number, postNumber?: number): void {
     this.notificationService.markPushNotificationRead(topicId, postNumber);
   }
 
-  // 附件下载:交给 host webview 的原生下载委托(带会话 Cookie、跟随重定向)。结果经 DownloadEventBus 回调。
+  // 附件下载走受认证的原生通道，结果经 DownloadEventBus 回调。
   private startDownload(url: string): void {
     if (this.nativeGuest) {
       this.openLoginPage();
@@ -1844,7 +2035,6 @@ export struct RootTabPage {
     if (started) {
       this.showToast('开始下载…');
     } else {
-      // 「宿主」指常驻的隐藏 WebView，同样是内部词。用户需要的只是「再等一下就能下载」。
       this.showToast('无法下载：请求环境尚未就绪');
     }
   }
@@ -1866,49 +2056,64 @@ export struct RootTabPage {
   }
 
 
-
-
-
-
-
-
-
   private showToast(message: string): void {
     promptToast(this.getUIContext(), message);
   }
 
   private openWebPage(url: string, title: string = ''): void {
     const param: WebRouteParam | undefined = buildWebRouteParam(url, title);
-    if (param) this.navPathStack.pushPath(new NavPathInfo(AppRouteName.WEB, param));
+    const stack = this.showSearchFlow ? this.searchNavPathStack : this.navPathStack;
+    if (param) stack.pushPath(new NavPathInfo(AppRouteName.WEB, param));
   }
 
-  // 打开原生聊天页(直聊频道)。channelId 为 /chat/api/me/channels 的直聊频道 id。
-  private openChat(channelId: number, title: string): void {
-    if (!Number.isFinite(channelId) || channelId <= 0) {
-      return;
+  // 延迟创建的目的地还必须属于打开时的同一份授权，不能仅比较用户 id。
+  private chatOwner(param?: ChatRouteParam): NativeAccountGrant | undefined {
+    // 构建目的地时不能用可能同步触发页面清理的 get()。
+    const owner = param ? this.chatOrigin?.deref() : NativeAccountContext.get();
+    if (!this.activeRoot || !owner || this.currentUser?.id !== Number(owner.accountId) ||
+      this.currentUser?.username !== owner.username || (param && !this.chatRoutes.get(owner)?.has(param))) {
+      return undefined;
     }
-    Log.i(`${LOG_TAG} open chat channel=${channelId}`);
-    const u: User | undefined = this.currentUser;
-    this.navPathStack.pushPath(new NavPathInfo(AppRouteName.CHAT, buildChatRouteParam(
-      channelId, title,
-      u?.id, u?.username, u?.avatarTemplate, u?.displayName
-    )));
+    if (!owner.owns()) {
+      Promise.resolve().then(() => {
+        if (this.activeRoot && this.chatOrigin?.deref() === owner) NativeAccountContext.get();
+      });
+      return undefined;
+    }
+    return owner;
   }
 
-  // 当前登录者(用于聊天页渲染「自己/对方」气泡)。未登录时回 undefined(聊天页按匿名处理)。
-  private chatCurrentUser(): User | undefined {
-    return this.currentUser ?? undefined;
+  private chatTitle(param: ChatRouteParam): string {
+    const owner = this.chatOwner(param);
+    return owner ? (this.chatRoutes.get(owner)?.get(param) ?? '') : '';
+  }
+
+  private chatOnTop(param: ChatRouteParam): boolean {
+    return !this.showSearchFlow && this.canPresentRoute(false) && this.isTopRouteParam(param, true) &&
+      this.chatOwner(param) !== undefined;
+  }
+
+  private openChat(channelId: number, title: string): void {
+    const owner = this.chatOwner();
+    const param = buildChatRouteParam(channelId);
+    if (!owner || !isChatRouteParam(param) || typeof title !== 'string') return;
+    this.chatOrigin = new WeakRef<NativeAccountGrant>(owner);
+    const routes = this.chatRoutes.get(owner) ?? new WeakMap<ChatRouteParam, string>();
+    routes.set(param, title);
+    this.chatRoutes.set(owner, routes);
+    this.navPathStack.pushPath(new NavPathInfo(AppRouteName.CHAT, param));
   }
 
   // 每次 push 都由参数工厂创建新对象；仅发起实例仍在栈顶时才允许异步完成关闭。
   // 不用路由名/用户名判等，否则系统返回后新建的同名页面仍会被旧回包弹走。
-  private isTopRouteParam(param: Object | undefined): boolean {
+  private isTopRouteParam(param: Object | undefined, requireVisible: boolean = false): boolean {
+    if (requireVisible && (!this.activeRoot || this.searchFlowMounted)) return false;
     const size: number = this.navPathStack.size();
     return param !== undefined && size > 0 && this.navPathStack.getParamByIndex(size - 1) === param;
   }
 
   private popOwnedRoute(param: Object | undefined): boolean {
-    if (!this.isTopRouteParam(param)) {
+    if (!this.isTopRouteParam(param, true)) {
       return false;
     }
     this.navPathStack.pop();
@@ -1927,15 +2132,38 @@ export struct RootTabPage {
       return;
     }
     this.navPathStack.setInterception({
+      willShow: (_from: NavDestinationContext | NavBar, to: NavDestinationContext | NavBar) => {
+        this.cancelDepartedRead(to, false);
+        // 一旦转去别的页面，返回首页也不能复活启动时的发帖意图。分栏占位不算用户导航。
+        if (this.pendingCompose?.onForeground ||
+          (to !== 'navBar' && (to as NavDestinationContext).pathInfo.name !== AppRouteName.PLACEHOLDER)) {
+          this.pendingCompose = undefined;
+        }
+      },
       didShow: (from: NavDestinationContext | NavBar, to: NavDestinationContext | NavBar) => {
         this.syncBottomTabForTop(to);
+      }
+    });
+    this.searchNavPathStack.setInterception({
+      willShow: (_from: NavDestinationContext | NavBar, to: NavDestinationContext | NavBar) => {
+        if (this.pendingCompose?.onForeground) this.pendingCompose = undefined;
+        this.cancelDepartedRead(to, true);
       }
     });
     this.bottomTabInterceptionSet = true;
   }
 
+  private cancelDepartedRead(to: NavDestinationContext | NavBar, search: boolean): void {
+    const pending = this.pendingTopicRead;
+    if (pending && pending.search === search && (to === 'navBar' ||
+      (to as NavDestinationContext).pathInfo.param !== pending.param)) {
+      this.pendingTopicRead = undefined;
+    }
+  }
+
   // 据栈顶内容同步 TabBar 显隐与选中态。
   private syncBottomTabForTop(to: NavDestinationContext | NavBar): void {
+    this.cutoutRoute = to === 'navBar' ? '' : (to as NavDestinationContext).pathInfo.name;
     // 首页:栈顶就是 navBar(非 NavDestination)。宽屏时 TabBar 是否显示交给 build()
     // 的 !appIsWide 即时合成(旋转/分屏切换无需等一次路由事件)。
     if (to === 'navBar') {
@@ -2014,6 +2242,8 @@ export struct RootTabPage {
       isCheckingSession: this.isCheckingSession,
       hasCheckedSession: this.hasCheckedSession,
       sessionCheckFailed: this.lastSessionCheckFailed,
+      recovery: this.verificationRequired ? (this.pendingLogin ? 'verify-login' : 'verify') :
+        (this.nativeRealtimePaused || !this.currentUser ? 'login' : 'retry'),
       isArkWebReady: this.isArkWebReady,
       hostReadyEpoch: this.hostReadyEpoch
     };
@@ -2038,28 +2268,114 @@ export struct RootTabPage {
     }
     // 有动作:先清令牌再执行(同上,@Watch 会再进来一次,但那次读到空值走上面的早退分支)。
     AppStorage.setOrCreate(QUICK_ACTION_KEY, '');
+    if (this.lastQuickAction === stored) return;
+    this.lastQuickAction = stored;
+    this.pendingCompose = undefined;
     Log.i(`${LOG_TAG} quick action ${action}`);
     if (action === QUICK_ACTION_SEARCH) {
       this.openSearch();
       return;
     }
     if (action === QUICK_ACTION_NOTIFICATIONS) {
+      if (this.showSearchFlow) this.closeSearch();
       this.navPathStack.pushPath(new NavPathInfo(AppRouteName.NOTIFICATIONS, buildNotificationsRouteParam('quickAction')));
       return;
     }
-    if (action === QUICK_ACTION_COMPOSE) {
-      // 发帖编辑器长在 HomePage 的 Stack 里:栈顶若压着「我的」/通知，编辑器会开在下一页
-      // **下面**看不见。与 CATEGORIES 分支同一处理 —— 先清栈回首页，再请首页开编辑器。
-      if (this.navPathStack.size() > 0) {
-        this.navPathStack.clear(false);
+    if (action !== QUICK_ACTION_COMPOSE || !this.activeRoot) return;
+    if (!AppStateEventBus.isForeground()) {
+      // 热启动的 onNewWant 可能早于 onForeground。只认领新意图，不在后台清栈或弹窗。
+      const grant = NativeAccountContext.get();
+      this.pendingCompose = { onForeground: (rechecking: boolean): void => {
+        if (NativeAccountContext.get() !== grant) return;
+        this.startQuickCompose(stored, rechecking);
+      } };
+      return;
+    }
+    this.startQuickCompose(stored);
+  }
+
+  private startQuickCompose(token: string, rechecking: boolean = false): void {
+    if (!this.activeRoot || !AppStateEventBus.isForeground() || this.lastQuickAction !== token ||
+      quickActionOfToken(token, Date.now()) !== QUICK_ACTION_COMPOSE) return;
+    if (this.isSheetVisible || this.activeSheet !== RootSheet.NONE || this.showImageViewer || this.categorySheetVisible ||
+      AppStorage.get(COMPOSER_OVERLAY_VISIBLE_KEY) === true || AppStorage.get(DRAFTS_COMPOSER_VISIBLE_KEY) === true ||
+      AppStorage.get(PROFILE_PM_VISIBLE_KEY) === true || AppStorage.get(HOME_COMPOSER_VISIBLE_KEY) === true) {
+      this.showToast('请先关闭当前窗口，再重试发帖');
+      return;
+    }
+    if (this.isCheckingSession || rechecking) {
+      // 只有首页冷启动可以等待原来的恢复任务。普通复查不清栈，也不替后续账号续办。
+      if (this.isCheckingSession && this.nativeGuest && this.nativeAccountSession &&
+        this.nativeSessionTask === this.startupSessionTask && !this.searchFlowMounted && this.atComposeHome()) {
+        this.pendingCompose = { onRestored: (): void => {
+          if (this.atComposeHome() && !this.searchFlowMounted) this.finishQuickCompose(token);
+        } };
+      } else {
+        this.showToast('正在确认登录状态，请稍后重试发帖');
       }
-      // 置真而不是 bump:首页可能还没挂载(冷启动父先于子),要让它挂载时也能看见这个请求。
+      return;
+    }
+    this.finishQuickCompose(token);
+  }
+
+  private atComposeHome(): boolean {
+    const depth = this.navPathStack.size();
+    return depth === 0 || (this.appIsWide && depth === 1 &&
+      this.navPathStack.getAllPathName()[0] === AppRouteName.PLACEHOLDER);
+  }
+
+  private finishQuickCompose(token: string): void {
+    const owns = (): boolean => this.activeRoot && AppStateEventBus.isForeground() && this.lastQuickAction === token &&
+      quickActionOfToken(token, Date.now()) === QUICK_ACTION_COMPOSE && !this.isCheckingSession && !this.isSheetVisible &&
+      this.activeSheet === RootSheet.NONE && !this.showImageViewer && !this.categorySheetVisible;
+    if (!owns()) return;
+    const owner = NativeAccountContext.get();
+    if (owner && owner.owns() && Number(owner.accountId) === this.currentUser?.id && LoginGate.isLoggedIn()) {
+      // 编辑页可能在另一层详情下方。清栈会连同未提交的正文一起销毁。
+      const names = this.navPathStack.getAllPathName();
+      if (names.includes(AppRouteName.PM_COMPOSE) || names.includes(AppRouteName.PROFILE_EDIT) ||
+        names.includes(AppRouteName.CHAT)) {
+        this.showToast('请先退出编辑或聊天页面，再重试发帖');
+        return;
+      }
+      if (this.showSearchFlow) this.closeSearch();
+      if (!this.atComposeHome()) this.navPathStack.clear(false);
+      if (!owns() || !owner.owns() || !this.atComposeHome()) return;
       AppStorage.setOrCreate(HOME_COMPOSER_REQUEST_KEY, true);
+      return;
+    }
+    // 游客仅在原页面上询问；取消后不丢阅读位置，切页后旧按钮失效。
+    const stack = this.showSearchFlow ? this.searchNavPathStack : this.navPathStack;
+    const depth = stack.size();
+    const top: Object | undefined = depth > 0 ? stack.getParamByIndex(depth - 1) as Object : undefined;
+    const sequence = this.nativeSessionSequence;
+    const loginAttempt = this.loginAttemptSequence;
+    let dismissed = false;
+    this.getUIContext().showAlertDialog({
+      title: '发帖需要登录',
+      message: '请登录后重新发帖。',
+      cancel: () => { dismissed = true; },
+      primaryButton: { value: '取消', action: () => { dismissed = true; } },
+      secondaryButton: { value: '登录', action: () => {
+        if (dismissed || !owns() || sequence !== this.nativeSessionSequence || loginAttempt !== this.loginAttemptSequence ||
+          stack !== (this.showSearchFlow ? this.searchNavPathStack : this.navPathStack) || stack.size() !== depth ||
+          (depth > 0 && stack.getParamByIndex(depth - 1) !== top)) return;
+        dismissed = true;
+        this.openLoginPage();
+      } }
+    });
+  }
+
+  private cancelQuickCompose(): void {
+    this.pendingCompose = undefined;
+    if (AppStorage.get(HOME_COMPOSER_REQUEST_KEY) === true) {
+      AppStorage.setOrCreate(HOME_COMPOSER_REQUEST_KEY, false);
     }
   }
 
   // TabBar 点击分发:切到对应一级页。已在该 tab 时(首页场景)不重复 push。
   private handleBottomTabSelect(tab: BottomTabId): void {
+    this.pendingCompose = undefined;
     switch (tab) {
       case BottomTabId.HOME:
         this.popHomeFromTab();
@@ -2153,6 +2469,10 @@ export struct RootTabPage {
   // 状态栏一隐藏它就自己往上塌一个状态栏高度——这个重排 suppressInsetSync 管不着
   // (那只冻结喂给内容 spacer 的 AppStorage 镜像),只能靠不透明黑底盖住它发生的那一帧。
   private openImageViewer(images: ViewerImage[], startIndex: number): void {
+    this.pendingCompose = undefined;
+    const sequence = ++this.viewerSequence;
+    this.unsubscribeViewer?.();
+    this.unsubscribeViewer = this.bridge.watchAudience(() => this.closeImageViewer());
     this.viewerImages = images;
     this.viewerStartIndex = startIndex;
     // 镜像可见态:预览打开期间系统返回键由 Index @Entry 拦截(翻回上一张/首图关闭)。
@@ -2161,10 +2481,11 @@ export struct RootTabPage {
     ImmersiveWindow.suppressInsetSync(true);
     // 窗口引用先拿着(异步),等入场动效放完再真正动系统栏。
     window.getLastWindow(this.hostContext()).then((win: window.Window) => {
-      this.viewerWindow = win;
+      if (sequence === this.viewerSequence && this.showImageViewer) this.viewerWindow = win;
     }).catch(() => {});
     // 直接挂载,不套动画:hero 飞入由 ImageViewer 自己跑(它首帧就渲染成源图大小)。
     this.showImageViewer = true;
+    this.syncPresentation();
   }
 
   // 入场动效已放完、黑底铺满:此刻才隐藏状态栏,底层标题栏的塌陷藏在黑底底下。
@@ -2195,14 +2516,14 @@ export struct RootTabPage {
     ImmersiveWindow.applyBarContentColor(dark);
   }
 
-  // 他人主页的私信浮层打开时消费返回键(bump tick 让 UserProfilePage 关浮层);未开则放行默认 pop。
-  private consumeProfilePmBack(): boolean {
-    const visible: boolean = (AppStorage.get(PROFILE_PM_VISIBLE_KEY) as boolean | undefined) ?? false;
-    if (visible) {
-      bumpTick(PROFILE_PM_BACK_TICK_KEY);
+  // 搜索是兄弟 Navigation，主栈可能仍收到系统返回。旧标题回调不能替新页面退栈。
+  private consumeMainBack(param: Object | undefined, system: boolean = false): boolean {
+    if (!this.activeRoot || !this.isTopRouteParam(param)) return true;
+    if (this.searchFlowMounted) {
+      if (system && this.showSearchFlow) bumpTick(SEARCH_OVERLAY_BACK_TICK_KEY);
       return true;
     }
-    return false;
+    return this.consumeViewerBack() || this.overlayBack.consume(param);
   }
 
   // 资料保存成功后触发一次会话重查:名字/昵称等当前用户字段重新拉取,
@@ -2224,20 +2545,6 @@ export struct RootTabPage {
     return false;
   }
 
-  // 详情页返回键统一入口:先看最上层图片预览,再看全屏编辑器浮层(交详情页一镜回落)。
-  // 都没开返回 false 放行默认 pop(弹掉详情页)。挂在详情页 NavDestination 的 onBackPressed 上。
-  private consumeTopicDetailBack(): boolean {
-    if (this.consumeViewerBack()) {
-      return true;
-    }
-    const composerVisible: boolean = (AppStorage.get(COMPOSER_OVERLAY_VISIBLE_KEY) as boolean | undefined) ?? false;
-    if (composerVisible) {
-      bumpTick(COMPOSER_OVERLAY_BACK_TICK_KEY);
-      return true;
-    }
-    return false;
-  }
-
   // 图片预览打开时消费返回键:bump 信号计数,交 ImageViewer 决定翻回上一张还是关闭;
   // 未打开时返回 false 放行默认 pop。挂在详情页 NavDestination 的 onBackPressed 上。
   private consumeViewerBack(): boolean {
@@ -2249,6 +2556,11 @@ export struct RootTabPage {
   }
 
   private closeImageViewer(): void {
+    this.viewerSequence++;
+    this.unsubscribeViewer?.();
+    this.unsubscribeViewer = undefined;
+    this.viewerImages = [];
+    this.viewerStartIndex = 0;
     AppStorage.setOrCreate(IMAGE_VIEWER_VISIBLE_KEY, false);
     // 常规路径下状态栏已在 onRevealing 还回去了;这里兜底,防止某条路径没走到那一步就卸载。
     this.onImageViewerRevealing();
@@ -2257,6 +2569,7 @@ export struct RootTabPage {
     ImmersiveWindow.suppressInsetSync(false);
     // onClose 由 ImageViewer 在退场动效播完后才回调,这里直接卸载即可。
     this.showImageViewer = false;
+    this.syncPresentation();
   }
 
   // 搜索 Flow 开关:根 Stack 覆盖层负责首页搜索图标 -> 搜索页图标的一镜到底;
@@ -2265,7 +2578,18 @@ export struct RootTabPage {
     if (this.showSearchFlow) {
       return;
     }
-    this.getUIContext().animateTo({ duration: 280, curve: Curve.Friction }, () => {
+    this.searchRevision++;
+    this.pendingCompose = undefined;
+    this.pendingWebConfirmation = undefined;
+    this.pendingTopicRead = undefined;
+    const motion = new Object();
+    this.searchMotion = motion;
+    this.syncPresentation();
+    this.getUIContext().animateTo({ duration: 280, curve: Curve.Friction, onFinish: () => {
+      if (this.searchMotion !== motion) return;
+      this.searchMotion = undefined;
+      this.syncPresentation();
+    } }, () => {
       AppStorage.setOrCreate(SEARCH_OVERLAY_VISIBLE_KEY, true);
       this.searchFlowMounted = true;
       this.showSearchFlow = true;
@@ -2275,22 +2599,33 @@ export struct RootTabPage {
   // 关注动态:楼层流,按当前登录用户名取(/follow/posts/{username} 只允许看自己)。
   // 未登录时直接把空用户名带过去,页面会显示「登录后即可查看」而不是打一个必然 401 的请求。
   private openFollowingFeed(): void {
+    this.pendingCompose = undefined;
     const username: string = this.currentUser !== undefined ? this.currentUser.username : '';
     this.navPathStack.pushPath(new NavPathInfo(AppRouteName.FOLLOWING_FEED,
       buildFollowingFeedRouteParam(username)));
   }
 
   private closeSearch(): void {
-    if (!this.searchFlowMounted) {
+    if (!this.showSearchFlow) {
       return;
     }
+    this.pendingCompose = undefined;
+    this.pendingWebConfirmation = undefined;
+    this.pendingTopicRead = undefined;
+    const motion = new Object();
+    this.searchMotion = motion;
+    this.syncPresentation();
     this.getUIContext().animateTo({
       duration: 260,
       curve: Curve.Friction,
       onFinish: () => {
-        if (!this.showSearchFlow) {
-          this.searchFlowMounted = false;
-        }
+        if (this.searchMotion !== motion) return;
+        this.searchMotion = undefined;
+        this.searchFlowMounted = false;
+        this.shownSearchTopic = undefined;
+        this.searchWebFlow.clear();
+        this.searchNavPathStack.clear(false);
+        this.syncPresentation();
       }
     }, () => {
       AppStorage.setOrCreate(SEARCH_OVERLAY_VISIBLE_KEY, false);
@@ -2298,54 +2633,6 @@ export struct RootTabPage {
     });
   }
 
-  private async handleArkWebReady(): Promise<void> {
-    if (this.nativeGuest || !this.activeRoot || !CurrentSite.isLinuxDo) return;
-    const epoch: number = CurrentSite.epoch;
-    const readySequence: number = ++this.hostReadySequence;
-    this.isArkWebReady = true;
-    // 宿主真就绪:清掉失败态,网络恢复监听回到静默(仅在下次真失败时才再介入)。
-    this.hostLoadFailed = false;
-    this.isHostConnecting = false;
-    // 宿主真就绪:自增信号驱动首页重拉列表。看门狗/失败路径已提前把 isArkWebReady 置真、烧掉了
-    // false→true 跳变,单靠 @Watch(isArkWebReady) 无法在真就绪时唤醒列表(会卡在失败态直到手点重试);
-    // 这个独立计数专门补上「真就绪 → 自愈列表」这条路径。
-    this.hostReadyEpoch++;
-    // 注入沙箱上下文,让 host webview 的下载委托知道文件保存目录(filesDir/download)。
-    const context: Context | undefined = this.getUIContext().getHostContext();
-    if (context) {
-      this.bridge.setDownloadContext(context);
-    }
-    // 冷启动写回认证凭据必须在首次会话检查之前:否则这一次检查一定拿到匿名结论。
-    // 密钥库读取是异步的,所以这两步要串起来。
-    if (this.authRestoreSiteEpoch !== epoch || this.authRestoreTask === undefined) {
-      this.authRestoreSiteEpoch = epoch;
-      this.authRestoreTask = this.restoreAuthCookies();
-    }
-    await this.authRestoreTask;
-    if (!this.activeRoot || !CurrentSite.isCurrentEpoch(epoch) ||
-      readySequence !== this.hostReadySequence || !this.bridge.canFetch()) return;
-    this.checkCurrentUser();
-    // 表情表:宿主就绪才发得出请求。命中缓存或已加载时它自己会立刻返回,可安全重复调用。
-    // 不 await —— 表情缺失只是暂时看不到图,不该拖慢首屏。
-    EmojiCatalogService.ensureLoaded(this.hostContext(), this.bridge);
-  }
-
-  // 宿主首屏加载失败(DoH 关 + 无代理导致 linux.do 不可达):强制解锁 UI 进入降级可导航态——
-  // 首页跳出"准备环境中"、汉堡菜单出现、头像退化为可点的人像入口,用户得以进设置页开 DoH/代理自救。
-  // 不必干等 DNS/连接超时(可长达 30s+)。开启 DoH 后 SessionEventBus 触发宿主重载,成功即走 onReady
-  // 正常刷新列表与登录态(reloadBaseUrl 已改判 isControllerAttached,首屏失败后仍能重载)。
-  private handleArkWebLoadFailed(): void {
-    if (this.nativeGuest || !this.activeRoot || !CurrentSite.isLinuxDo) {
-      return;
-    }
-    this.hostReadySequence++;
-    this.isHostConnecting = false;
-    Log.i(`${LOG_TAG} ArkWeb host load failed: unblock UI so user can reach DoH settings`);
-    this.isArkWebReady = true;
-    // 标记失败态:此后网络恢复(netAvailable / netCapabilitiesChange)会触发一次宿主重载自愈。
-    this.hostLoadFailed = true;
-    this.checkCurrentUser();
-  }
 
   private ensureIconSymbolsLoaded(): void {
     const hostContext: Context | undefined = this.getUIContext().getHostContext();
@@ -2359,25 +2646,337 @@ export struct RootTabPage {
     Log.i(`${LOG_TAG} icon assets loaded symbols=${iconCount} tagIcons=${tagIconCount}`);
   }
 
-  private handleLoginSuccess(): void {
-    NativeGuestPolicy.remember(this.hostContext(), false);
-    if (this.nativeGuest) {
-      // 新登录已经完成，不能在首次挂载账号宿主时再进行冷启动恢复。
-      this.authRestoreSiteEpoch = CurrentSite.epoch;
-      this.authRestoreTask = Promise.resolve();
-      this.bridge.setPublicClient(undefined);
-      this.isArkWebReady = false;
-      this.hasCheckedSession = false;
-      this.nativeGuest = false;
+  private handleLoginSuccess(loginAttempt: number): void {
+    // 必须先核对可见登录发起时的归属，不能把迟到的页面回调认领成当前会话。
+    if (!this.activeRoot || !CurrentSite.isLinuxDo || !this.isSheetVisible ||
+      this.activeSheet !== RootSheet.LOGIN || loginAttempt !== this.loginAttemptSequence ||
+      !CurrentSite.isCurrentEpoch(this.loginSiteEpoch) ||
+      SessionEventBus.getCurrentVersion() !== this.loginSessionVersion) return;
+    // 只在用户已完成的可见登录中读取一次同源凭据，立即销毁页面再原生确认身份。
+    const header = WebSessionManager.fetchCookieHeader('https://linux.do/');
+    this.closeLoginPage();
+    this.resetNativeAccountReads();
+    LoginGate.setLoggedIn(false);
+    LoginGate.clearUserPrivileges();
+    this.currentUser = undefined;
+    this.clearIdentitySnapshot();
+    this.beginVisibleSignIn(header);
+  }
+
+  private discardPendingLogin(): void {
+    this.pendingLogin?.dispose();
+    this.pendingLogin = undefined;
+    this.verificationRequired = false;
+  }
+
+  private resumeVerifiedSession(): void {
+    const login = this.pendingLogin;
+    if (!login) {
       SessionEventBus.notifySessionChanged();
-      this.closeLoginPage();
       return;
     }
-    // 会话变化会触发 host webview 重载,先关闭就绪门闩,确保随后并发的 fetch 排队到重载完成后。
-    this.bridge.markHostReloading();
-    // RootTabPage 自身订阅了 SessionEventBus,通知后会统一排队检查当前会话。
+    // 只有本次可见验证的公开确认成功才能消费候选。通用会话通知只会废弃它。
+    this.pendingLogin = undefined;
+    this.verificationRequired = false;
+    this.beginVisibleSignIn(undefined, login);
+  }
+
+  private beginVisibleSignIn(header?: string, login?: PendingForumLogin): void {
+    // 消费者收到旧会话撤销通知时可能同步登出、切换站点或更换验证信息。
+    const sequence = this.nativeSessionSequence;
+    const proof = NativeClearanceContext.generation();
+    const epoch = CurrentSite.epoch;
+    const version = SessionEventBus.getCurrentVersion() + 1;
+    this.handledSessionVersion = version;
     SessionEventBus.notifySessionChanged();
-    this.closeLoginPage();
+    if (!this.activeRoot || !CurrentSite.isLinuxDo || !CurrentSite.isCurrentEpoch(epoch) ||
+      sequence !== this.nativeSessionSequence || version !== SessionEventBus.getCurrentVersion() ||
+      proof !== NativeClearanceContext.generation()) {
+      login?.dispose();
+      return;
+    }
+    this.nativeSessionTask = this.activateNativeSession(header, true, login);
+  }
+
+  private async activateNativeSession(header?: string, visibleLogin: boolean = false,
+    login?: PendingForumLogin): Promise<void> {
+    if (!this.activeRoot || !CurrentSite.isLinuxDo) return;
+    const snapshot = this.currentUser;
+    // 先关闭保留页面的身份读取闸；后续清失败标记/发布游客状态也不能短暂恢复旧账号。
+    this.isCheckingSession = true;
+    this.resetNativeAccountReads();
+    this.sessionCheckSequence++;
+    this.sessionCheckQueued = false;
+    this.stopNotificationPolling(false);
+    this.stopSessionWatchdog();
+    LoginGate.setLoggedIn(false);
+    LoginGate.clearUserPrivileges();
+    this.nativeGuest = true;
+    this.startGuestClient();
+    this.lastSessionCheckFailed = false;
+    if (!visibleLogin && !snapshot) {
+      this.isCheckingSession = false;
+      return;
+    }
+    this.hasCheckedSession = false;
+    const sequence = this.nativeSessionSequence;
+    const epoch = CurrentSite.epoch;
+    const version = SessionEventBus.getCurrentVersion();
+    const owns = (): boolean => this.activeRoot && CurrentSite.isLinuxDo && CurrentSite.isCurrentEpoch(epoch) &&
+      SessionEventBus.getCurrentVersion() === version && sequence === this.nativeSessionSequence;
+    const context = this.hostContext();
+    const session = new NativeForumSession(() => DohProfiles.publicReadDns(context), owns,
+      (status: number, state: ChallengeState): void => {
+        if (owns()) ChallengeEventBus.notifyChallengeRequired('native-account-read', status, state);
+      }, (): void => Log.i(`${LOG_TAG} native credential persistence unavailable`),
+      (listener: () => void): (() => void) => {
+        const sessionChange = SessionEventBus.subscribe((): void => listener());
+        const siteChange = CurrentSite.subscribe((): void => listener());
+        return (): void => { sessionChange(); siteChange(); };
+      });
+    this.nativeAccountSession = session;
+    const result: NativeForumSessionResult = login ? await session.resumeSignIn(login) :
+      (visibleLogin ? await session.signIn(header) : await session.restore(String(snapshot?.id)));
+    if (!owns() || this.nativeAccountSession !== session) return;
+    const compose = this.pendingCompose?.onRestored;
+    if (compose) this.pendingCompose = undefined;
+    if (result.state === 'ready' && result.client && result.user) {
+      // 清掉游客客户端先于发布账号 grant，避免 publicClient 优先级截住账号请求。
+      this.bridge.setPublicClient(undefined);
+      CategoryIndex.clearCache();
+      this.bridge.setNativeAccountReads(result.client);
+      this.nativeGuest = false;
+      if (!this.publishNativeAccountContext(session, result)) return;
+      this.bindNativeRealtime(session, result);
+      this.nativeAccountAttempt = `${epoch}:${version}:${result.user.id}`;
+      this.applyNativeSessionUser(result.user);
+      this.hostReadyEpoch++;
+      EmojiCatalogService.ensureLoaded(context, this.bridge);
+    } else {
+      this.resetNativeAccountReads();
+      this.lastSessionCheckFailed = result.state !== 'expired' && result.state !== 'identity-mismatch';
+      if (result.state === 'challenge' && (!visibleLogin || result.pendingLogin)) {
+        this.nativeRealtimePaused = true;
+        const pending = result.pendingLogin;
+        this.pendingLogin = pending;
+        this.verificationRequired = true;
+        if (pending) {
+          pending.expireAfterWait((): void => {
+            if (this.pendingLogin === pending) this.discardPendingLogin();
+          });
+          if (this.pendingLogin === pending) this.showToast('登录还需验证，请在 5 分钟内前往「消息」点「手动验证」');
+        }
+        this.challengeRecovery?.awaitManualVerification();
+      } else if (login && this.lastSessionCheckFailed) {
+        this.showToast('未能确认登录身份，请重新登录');
+      }
+      if (!this.lastSessionCheckFailed) {
+        this.currentUser = undefined;
+        this.clearIdentitySnapshot();
+        this.applySidebarPrefs(undefined);
+        AppStorage.setOrCreate(PROFILE_DRAFT_COUNT_KEY, 0);
+      }
+      // 不自动挂载网页、不重试登录，更不重放引发失败的业务写操作。
+    }
+    // 结果与身份先提交，最后释放 checking，避免消息页观察到未确认快照。
+    this.hasCheckedSession = true;
+    this.isCheckingSession = false;
+    this.updateSessionWatchdog();
+    if (!visibleLogin) compose?.();
+    Log.i(`${LOG_TAG} native session activation=${result.state}`);
+  }
+
+  private applyNativeSessionUser(user: User): void {
+    const identityChanged = this.currentUser?.id !== user.id || this.currentUser?.username !== user.username;
+    if (this.currentUser && identityChanged) NativeClearanceContext.clear();
+    this.currentUser = user;
+    this.saveIdentitySnapshot(user);
+    this.lastSessionCheckFailed = false;
+    this.anonymousStrikes = 0;
+    this.applySidebarPrefs(user);
+    AppStorage.setOrCreate(PROFILE_DRAFT_COUNT_KEY, user.draftCount ?? 0);
+    LoginGate.setUserPrivileges(user.trustLevel ?? 0, user.admin === true || user.moderator === true);
+    LoginGate.setLoggedIn(true);
+    NotificationEventBus.publish({ unread: user.unreadNotifications ?? 0,
+      highPriority: user.unreadHighPriorityNotifications ?? 0 });
+    this.startNotificationPolling();
+    if (identityChanged) this.pushCoordinator.resetReconcileState();
+    this.pushCoordinator.retryPendingCleanup();
+    this.pushCoordinator.reconcile(false);
+    this.updateSessionWatchdog();
+  }
+
+
+  private publishNativeAccountContext(session: NativeForumSession, result: NativeForumSessionResult): boolean {
+    if (result.state !== 'ready' || !result.client || !result.user) return false;
+    const authority = session.verifiedAuthority(result.client);
+    if (!authority) return false;
+    const epoch = CurrentSite.epoch;
+    const version = SessionEventBus.getCurrentVersion();
+    const sequence = this.nativeSessionSequence;
+    const owns = (): boolean => this.activeRoot && CurrentSite.isLinuxDo && CurrentSite.isCurrentEpoch(epoch) &&
+      SessionEventBus.getCurrentVersion() === version && this.nativeSessionSequence === sequence &&
+      this.nativeAccountSession === session && authority.owns();
+    if (!owns()) return false;
+    this.revokeNativeAccountContext();
+    if (!owns()) return false;
+    const releaseGrant = NativeAccountContext.publish(result.user.id, result.user.username, owns);
+    // publish 会同步通知页面；订阅者可能在返回 release 之前已销毁/替换 Root 会话。
+    if (!owns()) { releaseGrant(); return false; }
+    let unsubscribe: (() => void) | undefined;
+    let released = false;
+    const release = (): void => {
+      if (released) return;
+      released = true;
+      if (this.releaseNativeAccountContext === release) this.releaseNativeAccountContext = undefined;
+      unsubscribe?.();
+      releaseGrant();
+      this.clearPrivateRoutes();
+    };
+    this.releaseNativeAccountContext = release;
+    const client = result.client;
+    unsubscribe = authority.subscribeRevoked((): void => {
+      const loss = client.authorityLoss();
+      release();
+      // Re-check after synchronous observers: they can replace or dispose this very binding.
+      if (!loss || !this.activeRoot || this.nativeAccountSession !== session || sequence !== this.nativeSessionSequence ||
+        !CurrentSite.isCurrentEpoch(epoch) || SessionEventBus.getCurrentVersion() !== version) return;
+      const dead = loss.statusCode === 404 && loss.loggedOutByServer;
+      SessionEventBus.notifySessionRejected({ source: 'native-account-read', statusCode: loss.statusCode,
+        siteEpoch: epoch, sessionVersion: version, loggedOutByServer: loss.loggedOutByServer,
+        anonymousConfirmed: dead || loss.statusCode === 401 || !loss.loggedOutByServer, tokenDeclaredDead: dead });
+    });
+    if (released) unsubscribe();
+    // 调用方不能继续使用被同步发布/撤销订阅者作废的 ready 结果。
+    return !released && owns();
+  }
+
+  private clearPrivateRoutes(): void {
+    this.cancelQuickCompose();
+    this.pendingTopicRead = undefined;
+    CategoryIndex.clearCache();
+    this.pendingHomeScope = undefined;
+    this.activeHomeCategory = undefined;
+    this.activeHomeTag = undefined;
+    this.applySidebarPrefs(undefined);
+    this.pendingWebConfirmation = undefined;
+    if (this.searchFlowMounted) {
+      // Leave the cleared Search visible. Revocation is not Back and must not restart
+      // a covered Web page (or its temporary DNS / private session).
+      this.shownSearchTopic = undefined;
+      this.searchWebFlow.clear();
+      this.searchNavPathStack.clear(false);
+    }
+    if (this.showImageViewer) this.closeImageViewer();
+    AppStorage.setOrCreate(IMAGE_VIEWER_VISIBLE_KEY, false);
+    AppStorage.setOrCreate(PROFILE_DRAFT_COUNT_KEY, 0);
+    const remove: number[] = [];
+    const names = this.navPathStack.getAllPathName();
+    for (let i = 0; i < names.length; i++) {
+      if (names[i] === AppRouteName.DRAFTS || names[i] === AppRouteName.PM_COMPOSE) {
+        const param: Object | undefined = this.navPathStack.getParamByIndex(i) as Object | undefined;
+        if (param && names[i] === AppRouteName.DRAFTS) (param as DraftsRouteParam).username = '';
+        if (param && names[i] === AppRouteName.PM_COMPOSE) (param as PmComposeRouteParam).recipient = '';
+        remove.push(i);
+      } else if (names[i] === AppRouteName.TOPIC_DETAIL) {
+        const route = this.navPathStack.getParamByIndex(i) as TopicDetailRouteParam;
+        if (!route) continue;
+        route.title = '';
+        route.slug = undefined;
+        if (route.privateMessage || route.draftKey !== undefined) {
+          route.draftKey = undefined;
+          route.draftSequence = undefined;
+          route.draftEditPostId = undefined;
+          route.replyToPostNumber = undefined;
+          route.targetPostNumber = undefined;
+          route.draftReply = undefined;
+          route.draftEditOriginalText = undefined;
+          route.topicId = 0;
+          remove.push(i);
+        }
+      }
+    }
+    if (remove.length > 0) this.navPathStack.removeByIndexes(remove);
+  }
+
+  private revokeNativeAccountContext(): void {
+    const release = this.releaseNativeAccountContext;
+    this.releaseNativeAccountContext = undefined;
+    release?.();
+  }
+
+  private bindNativeRealtime(session: NativeForumSession, result: NativeForumSessionResult): void {
+    const client = result.client;
+    const user = result.user;
+    if (!client || !user) return;
+    this.nativeMessageBus?.dispose();
+    this.nativeRealtimePaused = false;
+    const epoch = CurrentSite.epoch;
+    const version = SessionEventBus.getCurrentVersion();
+    const sequence = this.nativeSessionSequence;
+    const owns = (): boolean => this.activeRoot && CurrentSite.isLinuxDo && CurrentSite.isCurrentEpoch(epoch) &&
+      SessionEventBus.getCurrentVersion() === version && this.nativeSessionSequence === sequence &&
+      this.nativeAccountSession === session && this.currentUser?.id === user.id && LoginGate.isLoggedIn() &&
+      !this.nativeGuest && AppStateEventBus.isForeground();
+    const stream: NativeMessageBus = new NativeMessageBus(() => client.createMessageBusPort(user.id), owns,
+      (event: MessageBusEvent): void => {
+        if (!owns() || this.nativeMessageBus !== stream) return;
+        if (event.type === 'session-rejected' || event.type === 'challenge') {
+          // 引擎已终止；Root 周边的通知、在途复查和旧恢复窗口也必须同时停下。
+          this.nativeRealtimePaused = true;
+          this.verificationRequired = event.type === 'challenge';
+          this.sessionCheckSequence++;
+          this.sessionCheckQueued = false;
+          // 终态保留的是显示身份；释放 checking 前必须关闭消息页的私有读取闸。
+          this.lastSessionCheckFailed = true;
+          this.isCheckingSession = false;
+          this.bridge.suspendMessageBus();
+          this.stopNotificationPolling(false);
+          this.stopSessionWatchdog();
+          this.challengeRecovery?.awaitManualVerification();
+          this.revokeNativeAccountContext();
+          this.bridge.setNativeAccountReads(undefined);
+          LoginGate.setLoggedIn(false);
+          LoginGate.clearUserPrivileges();
+          if (event.type === 'session-rejected') {
+            SessionEventBus.notifySessionRejected({
+              source: 'native-message-bus', statusCode: event.statusCode ?? 0,
+              siteEpoch: epoch, sessionVersion: version,
+              anonymousConfirmed: false, tokenDeclaredDead: false, loggedOutByServer: true
+            });
+          } else {
+            ChallengeEventBus.notifyChallengeRequired('native-message-bus', event.statusCode ?? 0, ChallengeState.REQUIRED);
+          }
+        }
+        // 保留共享订阅，但不经 publishPayload 丢失原生来源、误触旧版自动恢复。
+        MessageBusEventBus.publish(event);
+      }, epoch, version);
+    this.nativeMessageBus = stream;
+    this.bridge.setNativeRealtime(stream);
+    // 迁移期可见会话的异步验证可能晚于通知服务启动；交接完成后补启，不等待下一次切前台。
+    if (this.notificationServiceStarted && AppStateEventBus.isForeground()) this.bridge.startMessageBus();
+  }
+
+  private resetNativeAccountReads(clearAccountId?: number, fromRejection: boolean = false): void {
+    if (this.pendingLogin) this.discardPendingLogin();
+    this.pendingCompose = undefined;
+    this.pendingTopicRead = undefined;
+    this.nativeSessionSequence++;
+    this.revokeNativeAccountContext();
+    this.nativeMessageBus?.dispose();
+    this.nativeMessageBus = undefined;
+    this.nativeRealtimePaused = false;
+    this.verificationRequired = false;
+    // The authority observer has already synchronously unbound the rejecting client.
+    if (!fromRejection || this.bridge.canFetch()) this.bridge.setNativeAccountReads(undefined);
+    this.nativeAccountAttempt = '';
+    const previous = this.nativeAccountSession;
+    this.nativeAccountSession = undefined;
+    previous?.dispose();
+    if (clearAccountId !== undefined && clearAccountId > 0) {
+      const removal = previous ?? new NativeForumSession(() => undefined, () => false);
+      removal.logout(String(clearAccountId)).catch((): void => Log.i(`${LOG_TAG} native account credential cleanup did not finish`));
+    }
   }
 
   // 只合并用户重复点击。网络设置变更仍可立刻重载,让新的配置接管当前尝试。
@@ -2389,18 +2988,9 @@ export struct RootTabPage {
   }
 
   // DoH 变更或连接重试复用会话总线:先关闭请求闸,再等待本次成功/失败回调。
-  private reloadHostForDoh(): void {
-    if (this.nativeGuest) {
-      this.startGuestClient();
-      SessionEventBus.notifySessionChanged();
-      EmojiCatalogService.ensureLoaded(this.hostContext(), this.bridge);
-      return;
-    }
-    this.hostReadySequence++;
-    this.isHostConnecting = true;
-    this.hostLoadFailed = false;
-    this.bridge.markHostReloading();
-    SessionEventBus.notifySessionChanged();
+  private reloadHostForDoh(reason: SessionChangeReason = 'refresh'): void {
+    // 用户更改网络配置时撤销旧原生会话，按新 DNS 策略重建；没有网页宿主可重载。
+    SessionEventBus.notifySessionChanged(reason);
   }
 
   // 订阅网络状态。netAvailable=连上新网络(飞行模式关/切 Wi-Fi);
@@ -2525,26 +3115,24 @@ export struct RootTabPage {
   // 的兜底,登录态就卡在已经不存在的会话上。DELETE 成功即事实,本地直接落地。
   // 同时作废进行中的会话检查——它可能是登出前发出的,回来会把旧账号又写回去。
   private applyLoggedOut(): void {
+    NativeClearanceContext.clear();
+    this.loginAttemptSequence++;
+    this.resetNativeAccountReads(this.currentUser?.id);
     this.sessionCheckSequence++;
     this.sessionCheckQueued = false;
     this.lastSessionCheckFailed = false;
     this.anonymousStrikes = 0;
     this.stopSessionWatchdog();
-    // 真登出要隔离已注销值:钉指纹 + 发 jar 删除指令。加密旧备份保留隔离直到新值覆盖,
-    // 不再异步按别名销毁,避免误删重新登录刚保存的有效凭据。
-    // 即使旧值仍在密钥库,恢复也会命中其指纹并跳过。
-    // 不等密钥库读取:用户主动退出的界面立即落游客态;新登录只解除当前可见值的标记。
-    const requestId: number = this.sessionCheckSequence;
-    const epoch: number = CurrentSite.epoch;
-    AuthTokenStore.revokeLocalSession(this.hostContext(), (): boolean =>
-      requestId === this.sessionCheckSequence && CurrentSite.isCurrentEpoch(epoch)).catch(() => {
-      Log.i(`${LOG_TAG} credential quarantine after logout did not finish`);
-    });
     this.currentUser = undefined;
     this.clearIdentitySnapshot();
     this.applySidebarPrefs(undefined);
     LoginGate.setLoggedIn(false);
     LoginGate.clearUserPrivileges();
+    if (this.activeRoot && CurrentSite.isLinuxDo) {
+      this.nativeGuest = true;
+      this.startGuestClient();
+      this.isCheckingSession = false;
+    }
     AppStorage.setOrCreate(PROFILE_DRAFT_COUNT_KEY, 0);
     this.stopNotificationPolling();
     // 登出:清掉自愈基准,让下一个账号登录时重新兑现自己的订阅。
@@ -2565,7 +3153,32 @@ export struct RootTabPage {
       }
       const requestId: number = ++this.sessionCheckSequence;
       this.sessionCheckQueued = false;
-      await this.applyConfirmedAnonymous(requestId, event.tokenDeclaredDead);
+      await this.applyConfirmedAnonymous(requestId, event.tokenDeclaredDead, event.source === 'native-account-read');
+      return;
+    }
+    if ((event.source === 'notification-poll' || event.source === 'native-account-read') &&
+      event.loggedOutByServer === true) {
+      // 原生传输已撤销本客户端；保留身份仅供展示，不能二探失权客户端或重开私有读者。
+      // 先关闭读者闸，再释放 checking；迟到的旧复查也必须失去发布权。
+      this.lastSessionCheckFailed = true;
+      this.hasCheckedSession = true;
+      this.nativeRealtimePaused = true;
+      this.sessionCheckSequence++;
+      this.sessionCheckQueued = false;
+      this.isCheckingSession = false;
+      this.revokeNativeAccountContext();
+      if (this.bridge.canFetch()) this.bridge.setNativeAccountReads(undefined);
+      LoginGate.setLoggedIn(false);
+      LoginGate.clearUserPrivileges();
+      this.bridge.suspendMessageBus();
+      this.stopNotificationPolling(false);
+      this.stopSessionWatchdog();
+      this.challengeRecovery?.awaitManualVerification();
+      return;
+    }
+    // 当前原生绑定已在发布边界暂停，恢复必须由用户在可见页面主动发起。
+    if (event.source === 'native-message-bus') {
+      this.revokeNativeAccountContext();
       return;
     }
     // 非权威提示只触发确认,不凭普通 403/MessageBus 状态销毁凭据或清角标。
@@ -2575,11 +3188,14 @@ export struct RootTabPage {
     await this.checkCurrentUser();
   }
 
-  private async applyConfirmedAnonymous(requestId: number, tokenDeclaredDead: boolean): Promise<void> {
-    const epoch: number = CurrentSite.epoch;
+  private async applyConfirmedAnonymous(requestId: number, tokenDeclaredDead: boolean,
+    fromRejection: boolean = false): Promise<void> {
     if (requestId !== this.sessionCheckSequence) {
       return;
     }
+    NativeClearanceContext.clear();
+    this.loginAttemptSequence++;
+    this.resetNativeAccountReads(this.currentUser?.id, fromRejection);
     if (tokenDeclaredDead) {
       this.bridge.suspendMessageBus();
     } else {
@@ -2598,132 +3214,72 @@ export struct RootTabPage {
     this.applySidebarPrefs(undefined);
     LoginGate.setLoggedIn(false);
     LoginGate.clearUserPrivileges();
+    if (this.activeRoot && CurrentSite.isLinuxDo) {
+      this.nativeGuest = true;
+      this.startGuestClient(fromRejection);
+      this.isCheckingSession = false;
+    }
     AppStorage.setOrCreate(PROFILE_DRAFT_COUNT_KEY, 0);
     NotificationEventBus.publish({ unread: 0, highPriority: 0 });
     this.pushCoordinator.resetReconcileState();
     // 冷启动快照可能仍持有旧账号 active 登记；确认匿名后立即按原来源清理，不能等下一次前台。
     this.pushCoordinator.retryPendingCleanup();
-    if (tokenDeclaredDead) {
-      await this.handleDeadToken(requestId);
-      if (requestId !== this.sessionCheckSequence || !CurrentSite.isCurrentEpoch(epoch)) {
-        return;
-      }
-    }
     this.updateSessionWatchdog();
     Log.i(`${LOG_TAG} confirmed anonymous applied dead=${tokenDeclaredDead}`);
   }
 
   private async checkCurrentUser(): Promise<void> {
-    if (this.nativeGuest || !this.activeRoot || !this.isArkWebReady || !CurrentSite.isLinuxDo) {
-      return;
-    }
+    if (this.nativeRealtimePaused) return;
+    await this.checkNativeCurrentUser();
+  }
 
-    const requestId: number = this.sessionCheckSequence + 1;
-    this.sessionCheckSequence = requestId;
-    if (this.isCheckingSession) {
-      // 新的会话事件已经发生:递增后的 requestId 会让旧请求返回时放弃写状态。
-      this.sessionCheckQueued = true;
-      return;
-    }
-
-    this.isCheckingSession = true;
-    this.hasCheckedSession = false;
-    const result: NetworkResult<SessionProbe> = await new AuthService(this.bridge).probeSession();
-    if (requestId !== this.sessionCheckSequence) {
-      this.isCheckingSession = false;
-      this.startQueuedSessionCheckIfNeeded();
-      return;
-    }
-
-    // 会话落地判据见 SessionVerdict:服务端正面证据一次即清(2xx 无 current_user,或 404 且
-    // 带回 Discourse-Logged-Out),证据不足的 404 降级为 anonymous-unconfirmed 要两振才清。
-    const probe: SessionProbe | undefined = result.success ? result.data : undefined;
-    const verdict: SessionVerdict | undefined = probe !== undefined ? probe.verdict : undefined;
-    const applyAnonymous: boolean = verdict !== undefined &&
-      shouldApplyAnonymous(verdict, this.anonymousStrikes);
-    if (applyAnonymous && probe !== undefined) {
-      if (result.loggedOutByServer === true && probe.tokenDeclaredDead !== true) {
-        this.bridge.suspendMessageBus();
+  // 已确认的原生会话只读复查：不再从网页 Cookie 仓刷新凭据，也不允许响应悄悄换号。
+  private async checkNativeCurrentUser(): Promise<void> {
+    if (!this.activeRoot || !CurrentSite.isLinuxDo || this.isCheckingSession) return;
+    if (this.nativeGuest) {
+      // 冷启动临时失败保留的身份快照只能用安全仓重试，不能借持久化 Gate 授权。
+      if (this.lastSessionCheckFailed && this.currentUser) {
+        this.nativeSessionTask = this.activateNativeSession();
+        await this.nativeSessionTask;
       }
-      // 直接落地本次证据,不能再发一次请求后丢失原始拒签头。
-      const cleanup: Promise<void> = this.applyConfirmedAnonymous(requestId, probe.tokenDeclaredDead === true);
-      this.isCheckingSession = false;
-      this.hasCheckedSession = true;
-      await cleanup;
-      this.startQueuedSessionCheckIfNeeded();
       return;
     }
-    if (verdict === 'logged-in' && probe !== undefined && probe.user !== undefined) {
-      const user: User = probe.user;
-      const identityChanged: boolean = this.currentUser?.id !== user.id || this.currentUser?.username !== user.username;
-      this.anonymousStrikes = 0;
-      this.lastSessionCheckFailed = false;
-      this.hasSelfHealedNetwork = false;
-      this.currentUser = user;
-      this.saveIdentitySnapshot(user);
-      AuthTokenStore.clearDeadMarks(this.hostContext());
-      this.persistAuthCookies();
-      this.applySidebarPrefs(user);
-      AppStorage.setOrCreate(PROFILE_DRAFT_COUNT_KEY, user.draftCount !== undefined ? user.draftCount : 0);
-      LoginGate.setLoggedIn(true);
-      LoginGate.setUserPrivileges(
-        user.trustLevel !== undefined ? user.trustLevel : 0, user.admin === true || user.moderator === true);
-      // 先提交新身份再放开读者,避免 A→B 时短暂重新挂载 A 的列表。
-      this.isCheckingSession = false;
-      this.hasCheckedSession = true;
-      Log.i(`${LOG_TAG} current user checked loggedIn=true username=${user.username} hasAvatar=${user.avatarTemplate !== undefined}`);
-      NotificationEventBus.publish({
-        unread: user.unreadNotifications !== undefined ? user.unreadNotifications : 0,
-        highPriority: user.unreadHighPriorityNotifications !== undefined ? user.unreadHighPriorityNotifications : 0
-      });
-      this.startNotificationPolling();
-      if (identityChanged) { this.pushCoordinator.resetReconcileState(); }
-      // 先入队清旧，再协调新账号；即使新账号未开启推送，也必须清掉旧账号的中继绑定。
-      this.pushCoordinator.retryPendingCleanup();
-      this.pushCoordinator.reconcile(false);
-      WebSessionManager.saveCookies('sessionCheck');
-      this.startQueuedSessionCheckIfNeeded();
+    const session = this.nativeAccountSession;
+    const accountId = this.currentUser?.id;
+    if (!session || accountId === undefined || !this.bridge.canFetch()) return;
+    const requestId = ++this.sessionCheckSequence;
+    const sequence = this.nativeSessionSequence;
+    const epoch = CurrentSite.epoch;
+    const version = SessionEventBus.getCurrentVersion();
+    this.isCheckingSession = true;
+    const result = await new AuthService(this.bridge).probeSession();
+    if (!this.activeRoot || !CurrentSite.isCurrentEpoch(epoch) ||
+      SessionEventBus.getCurrentVersion() !== version || sequence !== this.nativeSessionSequence ||
+      this.nativeAccountSession !== session || requestId !== this.sessionCheckSequence) return;
+    const probe = result.success ? result.data : undefined;
+    if (AuthService.confirmedLoss(result, accountId)) {
+      // 凭据分区绑定的是原账号。即使响应是另一个有效账号，也必须清旧 grant，等用户重新登录。
+      await this.applyConfirmedAnonymous(requestId, probe?.tokenDeclaredDead === true);
       return;
     }
+    if (probe?.verdict === 'logged-in' && probe.user) {
+      this.applyNativeSessionUser(probe.user);
+      this.hasCheckedSession = true;
+      this.isCheckingSession = false;
+      return;
+    }
+    // 不确定的 403/404/网络失败保留已确认身份与安全仓；绝不启动网页或重放业务请求。
+    this.lastSessionCheckFailed = true;
+    this.hasCheckedSession = true;
+    this.isCheckingSession = false;
     if (result.loggedOutByServer === true && result.challengeState === ChallengeState.NONE) {
-      // 明确拒签但尚不能确认令牌死亡(例如 403):停自动请求,保留身份和备份待低频复查。
+      // 403 拒签不能永久删除安全仓凭据，但旧绑定不得被前台/切网/定时复查自动复活。
+      this.nativeRealtimePaused = true;
       this.bridge.suspendMessageBus();
       this.stopNotificationPolling(false);
       this.stopSessionWatchdog();
     }
-
-    // 检查失败(CF 盾/网络抖动),或「探测不确定的第一振」:一律保持上一次登录态与轮询不动;
-    // 只有服务端正面证据 + (必要时)第二振才真正落地成未登录。
-    const previousStrikes: number = this.anonymousStrikes;
-    this.anonymousStrikes = verdict !== undefined ? nextAnonymousStrikes(verdict, this.anonymousStrikes) : 0;
-    this.lastSessionCheckFailed = true;
-    this.isCheckingSession = false;
-    this.hasCheckedSession = true;
-    // 第一振(404 待确认)后立刻复探一次:第二振马上到,真登出仍是秒级落地而不是等 5 分钟。
-    if (verdict === 'anonymous-unconfirmed' && previousStrikes === 0 && this.sessionConfirmTimer === -1) {
-      this.sessionConfirmTimer = setTimeout(() => {
-        this.sessionConfirmTimer = -1;
-        Log.i(`${LOG_TAG} confirming unconfirmed anonymous (second strike)`);
-        this.checkCurrentUser();
-      }, SESSION_CONFIRM_DELAY_MS);
-    }
-    Log.i(`${LOG_TAG} current user check failed status=${result.statusCode} challenge=${result.challengeState} verdict=${verdict ?? 'n/a'} strikes=${this.anonymousStrikes}, keep previous loggedIn=${this.currentUser !== undefined}`);
-
-    // 长时间后台回前台后,宿主 webview 的连接/DNS 解析器可能已僵死:表现为 status=0 的纯网络
-    // 失败(error=network_failure),且非 CF 盾(challengeState=NONE)。这条旧连接自己不会恢复,
-    // 再怎么用它重查都白搭;重载一次宿主拿一条全新连接(等价于用户手动切 DoH 触发的重载)。
-    // reloadHostForDoh 会同步 bump 会话版本 → handleSessionChanged → 宿主重载完再自动重查,
-    // 无需在此显式重查。每段失败只自愈一次,重载后仍失败就退回既有兜底,不再循环重载。
-    const isNetworkFailure: boolean =
-      result.error?.code === NetworkErrorCode.NETWORK_FAILURE &&
-      result.challengeState === ChallengeState.NONE;
-    if (isNetworkFailure && !this.hasSelfHealedNetwork) {
-      this.hasSelfHealedNetwork = true;
-      Log.i(`${LOG_TAG} network failure self-heal: reload host and recheck`);
-      this.reloadHostForDoh();
-    }
     this.updateSessionWatchdog();
-    this.startQueuedSessionCheckIfNeeded();
   }
 
   private startQueuedSessionCheckIfNeeded(): void {
@@ -2738,7 +3294,7 @@ export struct RootTabPage {
   }
 
   /**
-   * 通知轮询顺路带回来的 current_user 快照。更新侧栏,并跟进刚经鉴权请求轮换的凭据备份。
+   * 通知轮询顺路带回来的 current_user 快照只更新侧栏，不接触网页凭据。
    *
    * 三条约束,少一条都会踩到会话链路:
    *  · **绝不碰登录态**。轮询是静默链路(不走 checkCurrentUser,否则头像每轮闪一次 loading),
@@ -2756,10 +3312,6 @@ export struct RootTabPage {
       return;
     }
     this.applySidebarPrefs(user);
-    // 轮询会轮换 `_t`,但 saveCookies 只保存 Chromium 那一份,不会更新密钥库备份。
-    // 短暂回前台后立刻退出时,跟进定时器可能一次都没跑;冷启动就会恢复更早的旧令牌。
-    // 当前账号已由本次响应确认,在这里立即跟进,不再依赖停留时长。
-    this.persistAuthCookies();
   }
 
   // 侧栏自选数据落地。两条链路(会话检查 / 静默快照)共用,数组整体替换才能触发 @State 更新。
@@ -2779,20 +3331,28 @@ export struct RootTabPage {
   }
 
   private handleAppForegroundChanged(isForeground: boolean): void {
+    this.appInBackground = !isForeground;
     if (!isForeground) {
-      // 只有本次运行已确认登录(已启动通知轮询)才备份。冷启动的 currentUser/LoginGate
-      // 可能只是磁盘镜像,此时 jar 还可能是引导页的匿名 session,不能覆盖已确认的备份。
-      if (this.notificationServiceStarted && LoginGate.isLoggedIn() && this.currentUser !== undefined) {
-        this.persistAuthCookies();
-      }
+      this.pendingCompose = undefined;
+      this.syncPresentation();
+      this.nativeMessageBus?.stopMessageBus();
       return;
     }
+    const rechecking = this.lastSessionCheckFailed || (this.currentUser === undefined && LoginGate.isLoggedIn());
+    const compose = this.pendingCompose?.onForeground;
+    if (compose) {
+      this.pendingCompose = undefined;
+      compose(rechecking);
+    }
+    this.syncPresentation();
     this.pushCoordinator.retryPendingCleanup();
-    if (this.lastSessionCheckFailed || (this.currentUser === undefined && LoginGate.isLoggedIn())) {
+    if (rechecking) {
       Log.i(`${LOG_TAG} foreground session recheck`);
       this.checkCurrentUser();
       return;
     }
+    // 前台恢复只重建订阅连接，绝不解除拒签/挑战暂停或重新登录。
+    if (this.nativeMessageBus && this.notificationServiceStarted) this.bridge.startMessageBus();
     this.updateSessionWatchdog();
   }
 
@@ -2816,73 +3376,17 @@ export struct RootTabPage {
   // 只升不降的会话复查:只有拿到 logged-in 才写状态;其它结果一律什么都不做
   // (不写 LoginGate=false、不 stop 轮询)。确认新身份时仍须失效旧推送并清理原来源。
   private async applySessionUpgradeOnly(): Promise<void> {
-    // 正在进行的权威检查优先,切网复查不能抢写同一份身份。
-    if (this.isCheckingSession) {
-      return;
-    }
-    const requestId: number = this.sessionCheckSequence;
-    const epoch: number = CurrentSite.epoch;
-    const result: NetworkResult<SessionProbe> = await new AuthService(this.bridge).probeSession();
-    // 退出、销毁、切站或更新的权威检查之后,旧成功响应也不能重新启动轮询和凭据备份。
-    if (requestId !== this.sessionCheckSequence || !CurrentSite.isCurrentEpoch(epoch)) {
-      return;
-    }
-    if (result.success && result.data?.verdict === 'anonymous-confirmed') {
-      if (result.loggedOutByServer === true && result.data.tokenDeclaredDead !== true) {
-        this.bridge.suspendMessageBus();
-      }
-      const anonymousRequestId: number = ++this.sessionCheckSequence;
-      await this.applyConfirmedAnonymous(anonymousRequestId, result.data.tokenDeclaredDead === true);
-      return;
-    }
-    if (!result.success || result.data === undefined || result.data.verdict !== 'logged-in') {
-      if (result.loggedOutByServer === true && result.challengeState === ChallengeState.NONE) {
-        this.bridge.suspendMessageBus();
-        this.stopNotificationPolling(false);
-        this.stopSessionWatchdog();
-        this.lastSessionCheckFailed = true;
-      }
-      Log.i(`${LOG_TAG} network session recheck kept previous state status=${result.statusCode}`);
-      this.updateSessionWatchdog();
-      return;
-    }
-    const user: User | undefined = result.data.user;
-    if (user === undefined) {
-      return;
-    }
-    const identityChanged: boolean = this.currentUser?.id !== user.id || this.currentUser?.username !== user.username;
-    // 接受新的已确认会话就是一次代次推进,同时使尚在密钥库等待中的旧拒签清理失效。
-    this.sessionCheckSequence++;
-    Log.i(`${LOG_TAG} network session recheck upgraded to logged-in username=${user.username}`);
-    this.anonymousStrikes = 0;
-    // 与权威检查一致：先提交新身份，再清除失败门闩，避免读者观察到旧账号。
-    this.currentUser = user;
-    this.lastSessionCheckFailed = false;
-    this.applySidebarPrefs(user);
-    AppStorage.setOrCreate(PROFILE_DRAFT_COUNT_KEY, user.draftCount !== undefined ? user.draftCount : 0);
-    LoginGate.setLoggedIn(true);
-    LoginGate.setUserPrivileges(
-      user.trustLevel !== undefined ? user.trustLevel : 0,
-      user.admin === true || user.moderator === true);
-    NotificationEventBus.publish({
-      unread: user.unreadNotifications !== undefined ? user.unreadNotifications : 0,
-      highPriority: user.unreadHighPriorityNotifications !== undefined ? user.unreadHighPriorityNotifications : 0
-    });
-    this.startNotificationPolling();
-    if (identityChanged) { this.pushCoordinator.resetReconcileState(); }
-    this.pushCoordinator.retryPendingCleanup();
-    this.pushCoordinator.reconcile(false);
-    WebSessionManager.saveCookies('networkRecheck');
-    this.persistAuthCookies();
-    this.updateSessionWatchdog();
+    if (this.nativeRealtimePaused) return;
+    await this.checkNativeCurrentUser();
   }
 
   // 通知轮询启停的唯一入口:顺带维护 notificationServiceStarted 与看门狗互斥。
   private startNotificationPolling(): void {
+    if (this.nativeRealtimePaused) return;
     // 两个调用点都在 checkCurrentUser 的成功分支里,且**刚刚**用本次响应广播过未读数
     // (见上面的 NotificationEventBus.publish)。让服务跳过自己的首次 refresh,否则会
     // 立刻再发一次 /session/current.json(真机冷启动实测相隔 27ms)。
-    this.notificationService.start(true);
+    this.notificationService.start(true, this.currentUser?.id);
     this.notificationServiceStarted = true;
     // 看见权威登录成功才解除拒签暂停。Gate 原来已为 true 时不会再触发宿主 @Watch,
     // 所以前台在此显式补启(脚本幂等);后台只解除闸,由宿主回前台时起跑。
@@ -2896,30 +3400,20 @@ export struct RootTabPage {
   private stopNotificationPolling(clearUnread: boolean = true): void {
     this.notificationService.stop(clearUnread);
     this.notificationServiceStarted = false;
+    this.nativeMessageBus?.stopMessageBus();
     this.updateSessionWatchdog();
   }
 
   // 看门狗运行条件:轮询没在跑,且(上次检查失败 或 UI 匿名但 `_t` 可能还在)。
   // 后者正是「误判成匿名」的形态——此时没有任何其它链路会去补查,不补就一直错到重启。
   private shouldRunSessionWatchdog(): boolean {
-    if (this.nativeGuest || this.notificationServiceStarted) {
-      return false;
-    }
-    if (this.lastSessionCheckFailed) {
-      return true;
-    }
-    if (this.currentUser !== undefined) {
-      return false;
-    }
-    return WebSessionManager.getCookiePresenceForUrl(AppConstants.BASE_URL, AUTH_COOKIE_NAME) !== CookiePresence.ABSENT;
+    return !this.nativeRealtimePaused && !this.nativeGuest && !this.notificationServiceStarted &&
+      !this.isCheckingSession && this.currentUser !== undefined && this.lastSessionCheckFailed;
   }
 
   private updateSessionWatchdog(): void {
-    this.updateAuthStashTimer();
     if (!this.shouldRunSessionWatchdog()) {
-      // 仍取消冗余的会话探针/匿名确认/切网排程,但保留刚排好的本机凭据备份。
-      // 原来的完整清理会连 authStashTimer 一起取消,使登录期间的 30s 备份从未执行。
-      this.stopSessionWatchdog(true);
+      this.stopSessionWatchdog();
       return;
     }
     if (this.sessionWatchdogTimer !== -1) {
@@ -2981,72 +3475,7 @@ export struct RootTabPage {
     AppSettingsStore.remove(context, identitySnapshotKey(CurrentSite.host));
   }
 
-  // ==================== 认证令牌自备份(冷启动写回) ====================
-  //
-  // 键名/别名/判死标记的具体规则全在 AuthTokenStore(会话链路与诊断页共用同一份真相,
-  // 免得两处各拼一遍键名——拼错不会报错,只会让诊断页显示「没有备份」,而这条链路的全部
-  // 价值就在于读得准)。本页只保留**何时**备份与恢复的调度。
-
-  // 本次运行确认登录后跟进备份(见 AUTH_STASH_INTERVAL_MS)。身份快照本身不能授权备份。
-  private updateAuthStashTimer(): void {
-    if (this.currentUser === undefined || !this.notificationServiceStarted || !LoginGate.isLoggedIn()) {
-      if (this.authStashTimer !== -1) {
-        clearTimeout(this.authStashTimer);
-        this.authStashTimer = -1;
-      }
-      return;
-    }
-    if (this.authStashTimer !== -1) {
-      return;
-    }
-    this.authStashTimer = setTimeout(() => {
-      this.authStashTimer = -1;
-      if (this.currentUser !== undefined && this.notificationServiceStarted && LoginGate.isLoggedIn()) {
-        this.persistAuthCookies();
-        this.updateAuthStashTimer();
-      }
-    }, AUTH_STASH_INTERVAL_MS);
-  }
-
-  // 登录态确认成功时调用:把当前 jar 里的认证 cookie 各备份一份(值一律不落日志)。
-  private persistAuthCookies(): void {
-    AuthTokenStore.backupCurrentCookies(this.hostContext());
-  }
-
-  /**
-   * 服务端宣告令牌作废后的本机处置(判据与三件套各自的必要性都写在 AuthTokenStore.rejectAll)。
-   *
-   * 这里只负责两件事:核代次、停跟进备份的定时器。
-   * 代次核对不能省:处置要读密钥库(异步),期间若有更新的检查跑完(例如用户刚好重登并备份了
-   * 新凭据),再继续销毁就是**误删有效凭据** —— 与既有各处「requestId 不匹配即放弃写状态」同规矩。
-   */
-  private async handleDeadToken(requestId: number): Promise<void> {
-    const epoch: number = CurrentSite.epoch;
-    const stillCurrent = (): boolean => requestId === this.sessionCheckSequence && CurrentSite.isCurrentEpoch(epoch);
-    if (!stillCurrent()) {
-      return;
-    }
-    // 先停备份,再隔离;不能让密钥库等待期间继续备份这轮失效会话。
-    if (this.authStashTimer !== -1) {
-      clearTimeout(this.authStashTimer);
-      this.authStashTimer = -1;
-    }
-    await AuthTokenStore.rejectAll(this.hostContext(), stillCurrent);
-    if (!stillCurrent()) {
-      return;
-    }
-  }
-
-  // 宿主就绪、首次会话检查**之前**调用:把备份写回 cookie 仓(含跳过已判死的那一枚)。
-  private async restoreAuthCookies(): Promise<void> {
-    await AuthTokenStore.restoreIntoCookieJar(this.hostContext());
-  }
-
-  private stopSessionWatchdog(preserveAuthStash: boolean = false): void {
-    if (!preserveAuthStash && this.authStashTimer !== -1) {
-      clearTimeout(this.authStashTimer);
-      this.authStashTimer = -1;
-    }
+  private stopSessionWatchdog(): void {
     if (this.sessionConfirmTimer !== -1) {
       clearTimeout(this.sessionConfirmTimer);
       this.sessionConfirmTimer = -1;
@@ -3062,25 +3491,19 @@ export struct RootTabPage {
     this.sessionWatchdogTimer = -1;
   }
 
-  /**
-   * 切站。三件事,顺序不能反:
-   *
-   * 1. 先清导航栈。栈里可能还压着旧站的帖子详情/用户主页,那些 id 在新站上要么不存在、
-   *    要么指向另一篇完全无关的帖子 —— 必须在任何新请求发出前清掉,否则用户返回时会看到
-   *    一个用新站数据渲染的旧站页面。
-   * 2. 再做切站善后(清缓存、重置登录判断位、重下发 DoH、重载宿主 webview)。
-   * 3. 最后广播会话变更,让复查登录态与列表刷新按既有链路跑一遍 —— 与过盾恢复复用同一条路。
-   */
+  /** 兼容升级时的站点记录变更。先撤销原生会话、旧页面与缓存，再复查 Linux.DO 身份。 */
   private handleSiteChanged(): void {
+    this.loginAttemptSequence++;
+    this.resetNativeAccountReads();
     Log.i(`${LOG_TAG} site changed → ${CurrentSite.baseUrl} epoch=${CurrentSite.epoch}`);
-    // 先丢弃正在进行的过盾:它在探测旧站,且会把「恢复中」状态带到新站,吞掉新站的第一个
-    // 挑战信号。排在最前面还有个好处——它内部会还原持久化的 DoH 模式,之后 afterSwitch
-    // 再按新站重下发一次,顺序正好。
+    // 先结束旧代次的验证和临时解析模式，避免吞掉新一轮挑战。
     this.challengeRecovery?.resetForSiteSwitch();
     this.navPathStack.clear();
     // 表情表是站点级数据(各站自定义表情组不同):先丢掉旧站那份,新站的随后重新拉。
     EmojiCatalogService.onSiteChanged();
-    SiteSwitchCoordinator.afterSwitch(this.hostContext(), (): boolean => this.bridge.reloadHost());
+    CategoryIndex.clearCache();
+    LoginGate.setLoggedIn(false);
+    LoginGate.clearUserPrivileges();
     // 旧状态不是规范的 Linux.DO 地址时，不启动会话或列表请求。
     if (!CurrentSite.isLinuxDo) {
       this.activeRoot = false;
@@ -3093,12 +3516,10 @@ export struct RootTabPage {
       this.bridge.stopMessageBus();
       return;
     }
-    // 立即换成目标站自己的那份快照(各站各存一份):切到另一个已登录论坛也不闪匿名。
-    // 旧站的快照不动——切回去时还要用。
+    // 只读取 Linux.DO 快照；历史其他站点的记录留在原分区。
     this.currentUser = this.loadIdentitySnapshot();
     SessionEventBus.notifySessionChanged();
-    // 若这次切站是被跨论坛的推送点击触发的,pending 里还留着那条跳转 —— 现在地址已指向
-    // 目标论坛,把它接上。放在最后:前面刚清过导航栈,更早跳会被一起清掉。
+    // 清栈后再交给统一入口复核待处理推送的来源和目标。
     const pendingPush: PushNotificationRoute | undefined = PushNotificationNavigationEventBus.takePending();
     if (pendingPush) {
       Log.i(`${LOG_TAG} resume push route after forum switch path=${describePushNotificationRoute(pendingPush)}`);
@@ -3112,8 +3533,8 @@ export struct RootTabPage {
     }
 
     this.handledSessionVersion = version;
-    if (this.nativeGuest) return;
-    this.checkCurrentUser();
+    this.loginAttemptSequence++;
+    this.nativeSessionTask = this.activateNativeSession();
   }
 
   private onLocalSettingsPage(): boolean {
@@ -3134,20 +3555,17 @@ export struct RootTabPage {
     this.handledChallengeVersion = event.version;
     Log.i(`${LOG_TAG} challenge required version=${event.version} source=${event.source} status=${event.statusCode} state=${event.challengeState}`);
     Log.i(`${DIAG_TAG} stage=rootChallengeRequired version=${event.version} source=${event.source} status=${event.statusCode} state=${event.challengeState} activeSheet=${this.activeSheet} sheetVisible=${this.isSheetVisible}`);
-    // 弹窗已开(登录/上一轮兜底)时不再打扰;其余交给协调器决定静默恢复还是升级弹窗。
+    // 弹窗已开或正在本地设置时不打扰；其它情况只展示手动入口。
     if (this.isSheetVisible || this.onLocalSettingsPage()) {
       return;
     }
-    this.challengeRecovery?.handleChallengeSignal(event.source);
+    // 所有业务来源都只提示用户手动验证；不后台探测、降级 DoH 或重放失败请求。
+    this.challengeRecovery?.awaitManualVerification();
   }
 
-  // 协调器升级:静默两次失败后才打开交互式挑战弹窗兜底。
+  // 用户主动触发的可见验证入口，普通网络错误不得自动挂载。
   private openChallengeSheet(manual: boolean = false): void {
-    if (this.nativeGuest) {
-      if (manual) this.openLoginPage();
-      return;
-    }
-    if (this.isSheetVisible) {
+    if (!this.activeRoot || this.isSheetVisible || this.activeSheet !== RootSheet.NONE) {
       return;
     }
     // 首页请求可能在进入本地设置前已发出。保留待手动验证状态，避免覆盖设置里的说明弹层。
@@ -3155,22 +3573,44 @@ export struct RootTabPage {
       this.challengeRecovery?.notifySheetDismissed();
       return;
     }
+    if (this.challengeRecovery && !this.challengeRecovery.notifySheetOpened()) return;
     this.activeSheet = RootSheet.CHALLENGE;
     this.isSheetVisible = true;
+    this.syncPresentation();
     Log.i(`${DIAG_TAG} stage=rootChallengeOpen`);
   }
 
-  private handleChallengeResolved(): void {
-    Log.i(`${LOG_TAG} challenge resolved`);
-    Log.i(`${DIAG_TAG} stage=rootChallengeResolved sheetVisible=${this.isSheetVisible}`);
-    // 先进冷却再关窗:onDisappear 的 notifySheetDismissed 在冷却态下即为空操作。
-    // 进冷却会广播 COOLDOWN,详情页的 TopicReadController 据此让挂起的 timings 立刻补发;
-    // 补发成功后 ReadingTracker 自己会 notifyCleared 收起右上角图标 —— 所以这里不再手动收。
-    // 手动收是过去的将就:那时补发遥遥无期,图标只能提前收,代价是「图标没了蓝点还在」的误导。
-    // 现在图标显隐完全由真实上报结果驱动:补发又撞盾就该继续亮着。
-    this.challengeRecovery?.notifySheetResolved();
-    this.closeChallengePage();
-    // 反馈:已过盾时验证页会秒关(源站 404 即通过),给个 toast 免得用户以为闪退/没反应。
-    this.showToast('已通过 Cloudflare 验证');
+  private challengeConfirming: boolean = false;
+
+  private async handleChallengeResolved(evidence: NativeClearanceEvidence): Promise<string> {
+    if (!this.isSheetVisible || this.activeSheet !== RootSheet.CHALLENGE || this.challengeConfirming) return '';
+    if (!this.activeRoot || !NativeClearanceContext.accept(evidence)) {
+      this.challengeRecovery?.awaitManualVerification();
+      return '验证信息已失效，请重新打开验证页重试';
+    }
+    const epoch = CurrentSite.epoch;
+    const accountId = this.currentUser?.id;
+    const sequence = this.nativeSessionSequence;
+    const ownsSession = (): boolean => this.activeRoot && CurrentSite.epoch === epoch &&
+      this.currentUser?.id === accountId && this.nativeSessionSequence === sequence;
+    const login = this.pendingLogin;
+    this.challengeConfirming = true;
+    try {
+      if (!this.challengeRecovery?.notifySheetOpened()) return '验证状态已变更，请重新打开验证页';
+      // 人工验证交接只以匿名公开话题探针复核；账号恢复仍独立验证原生身份。
+      const resolved = await this.challengeRecovery.notifySheetResolved(
+        () => DohProfiles.publicReadDns(this.hostContext()), ownsSession);
+      if (!this.activeRoot || CurrentSite.epoch !== epoch || resolved === undefined) return '';
+      if (!resolved) {
+        if (login && this.pendingLogin === login) this.discardPendingLogin();
+        return this.challengeRecovery.diagnostic();
+      }
+      this.closeChallengePage(true);
+      if (login && this.isCheckingSession) this.showToast('公开访问已恢复，正在确认登录身份');
+      else this.showToast('原生访问已恢复');
+      return '';
+    } finally {
+      this.challengeConfirming = false;
+    }
   }
 }

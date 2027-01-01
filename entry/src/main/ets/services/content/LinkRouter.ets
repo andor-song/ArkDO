@@ -56,7 +56,7 @@ export class LinkRouter {
 
       // 只接管已有等价原生页的完整路径。偏好、私信、书签等不能降成资料页或映射到本人。
       const userMatch: RegExpMatchArray | null = path.match(
-        /^\/u\/([^/]+)(?:\/(summary|badges|activity(?:\/(?:topics|replies|likes-given))?))?\/?$/i);
+        /^\/u\/([^/]+)(?:\/(summary|badges|follow\/(?:followers|following)|activity(?:\/(?:topics|replies|likes-given))?))?\/?$/i);
       if (userMatch) {
         const username: string = LinkRouter.decodeSegment(userMatch[1]);
         if (LinkRouter.isUsername(username)) {
