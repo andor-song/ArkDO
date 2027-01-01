@@ -5,6 +5,7 @@ import { headerValue, mayRetain } from './PublicPageValidator';
 import { isPublicAvatar, publicPhoto, PUBLIC_ORIGIN } from './PublicMedia';
 import { DohResolver } from '../network/DohResolver';
 import { PublicDnsPolicy, publicDnsKey } from '../network/PublicDnsPolicy';
+import { PublicReadTask } from '../network/PublicReadTask';
 import { StrictDohRequest, StrictHttpResponse } from '../network/StrictDohRequest';
 import { PublicImageSource } from '../network/MediaTransferClient';
 
@@ -52,7 +53,7 @@ export class PublicImageLoader implements PublicImageSource {
   private cache = new Map<string, CachedPicture>();
   private bytes: number = 0;
   private pending = new Map<string, Promise<image.PixelMap | undefined>>();
-  private requests = new Set<http.HttpRequest>();
+  private requests = new Set<PublicReadTask>();
   private active: number = 0;
   private waiters: Array<() => void> = [];
 
@@ -64,7 +65,7 @@ export class PublicImageLoader implements PublicImageSource {
 
   dispose(): void {
     this.closed = true;
-    this.requests.forEach((request: http.HttpRequest) => request.destroy());
+    this.requests.forEach((request: PublicReadTask) => request.cancel());
     this.requests.clear();
     this.strict.forEach((request: StrictDohRequest): void => request.cancel());
     this.strict.clear();
@@ -141,7 +142,7 @@ export class PublicImageLoader implements PublicImageSource {
     } else {
       this.active++;
     }
-    let request: http.HttpRequest | undefined = undefined;
+    let request: PublicReadTask | undefined = undefined;
     let strict: StrictDohRequest | undefined = undefined;
     try {
       if (dns === undefined || !this.current(dns)) return undefined;
@@ -155,13 +156,12 @@ export class PublicImageLoader implements PublicImageSource {
           (): boolean => this.current(dns), typeof dns === 'string');
       }
       if (!response && this.current(dns)) {
-        request = http.createHttp();
+        request = new PublicReadTask();
         this.requests.add(request);
-        request.enableAutoCookie(false);
-        response = await request.request(url, {
+        response = await request.fetch(url, {
           method: http.RequestMethod.GET, header,
           expectDataType: http.HttpDataType.ARRAY_BUFFER, connectTimeout: 6000, readTimeout: 12000,
-          maxRedirects: 0, usingCache: false, maxLimit: DOWNLOAD_LIMIT
+          maxRedirects: 0, usingCache: false, usingProxy: false, maxLimit: DOWNLOAD_LIMIT
         });
       }
       if (!response || !this.current(dns) || response.responseCode !== 200 || !(response.result instanceof ArrayBuffer) ||
@@ -180,7 +180,7 @@ export class PublicImageLoader implements PublicImageSource {
     } catch (_) {
       return undefined;
     } finally {
-      if (request && this.requests.delete(request)) request.destroy();
+      if (request) this.requests.delete(request);
       if (strict) this.strict.delete(strict);
       const resume = this.waiters.shift();
       if (resume) resume();

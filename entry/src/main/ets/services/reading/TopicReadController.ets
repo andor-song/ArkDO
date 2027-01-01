@@ -11,8 +11,8 @@ import { ChallengeState, NetworkErrorCode, NetworkFailureKind, NetworkResult } f
 // 相邻楼层错峰翻已读的间隔:让蓝点淡出动画自上而下依次开始,对齐官网的级联观感。
 const READ_STAGGER_STEP_MS: number = 80;
 // 离开详情页后,延迟这么久再做"回传已读状态 + 最后一次 timings 上报"。
-// 目的是让这两件事落在 Navigation 转场动画结束之后:回传会触发列表页 item 重渲染,上报要经
-// ArkWeb 桥 runJavaScript 发请求,压在 pop 那一帧上会掉帧。二者都是"发出去就不管"的收尾,
+// 目的是让这两件事落在 Navigation 转场动画结束之后:回传会触发列表页 item 重渲染,上报要
+// 经原生网络通道发请求,压在 pop 那一帧上会掉帧。二者都是"发出去就不管"的收尾,
 // 晚这么一会儿对语义没有任何影响。取值略大于系统转场时长(~350ms)。
 const DETACH_DEFER_MS: number = 600;
 
@@ -48,8 +48,7 @@ export class TopicReadController {
         this.tracker.setFocus(isForeground);
       });
     }
-    // 只认 COOLDOWN:它是「刚过盾成功」的唯一入口 —— 后台静默探通(resolvedSilently)与弹窗验证
-    // 通过(notifySheetResolved)都汇到 enterCooldown,而放弃/销毁走的是 IDLE、DISMISSED,不会误触发。
+    // 只有用户完成可见验证且原生确认成功后才会进入 COOLDOWN。取消或销毁不会触发。
     // 比订阅 SessionEventBus 精确:那条通道登录/登出也会发。
     if (!this.unsubscribeChallengeRecovery) {
       this.unsubscribeChallengeRecovery = ChallengeRecoveryEventBus.subscribeState((state: ChallengeRecoveryState) => {

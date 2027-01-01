@@ -35,11 +35,11 @@ test('cold guest startup and its full local import graph exclude ArkWeb, cookies
 
 test('guest launch restores native reading preferences and opens only the guest root', () => {
   const calls = [], init = () => ({ init: () => calls.push('init') });
-  const f = uiFixture({ CurrentSite: init(), ThemeManager: init(), TopicListStylePrefs: { load: () => calls.push('list') },
+  const f = uiFixture({ CurrentSite: init(), NativeNetworkLifecycle: { acquire() { calls.push('watch'); return () => calls.push('unwatch'); } }, ThemeManager: init(), TopicListStylePrefs: { load: () => calls.push('list') },
     ReadingFontSizePrefs: { load: () => calls.push('font') },
     APP_IS_DARK_STORAGE_KEY: 'appIsDark', AppStorage: { get: () => true }, hilog: { warn() {} } });
   const src = readEts('entryability/PublicReaderAbility');
-  const Ability = f.run(`class Ability { ${method(src, 'onCreate')} ${method(src, 'onWindowStageCreate')} ${method(src, 'updateBars')} }; Ability`);
+  const Ability = f.run(`class Ability { ${method(src, 'onCreate')} ${method(src, 'onDestroy')} ${method(src, 'onWindowStageCreate')} ${method(src, 'updateBars')} }; Ability`);
   const ability = new Ability();
   ability.onCreate();
   const win = {
@@ -52,6 +52,8 @@ test('guest launch restores native reading preferences and opens only the guest 
   assert.deepEqual(calls.filter(call => call.startsWith('pages/')), ['pages/PublicReader']);
   ability.onWindowStageCreate({ getMainWindowSync() { throw new Error(); }, loadContent: name => calls.push(name) });
   assert.equal(calls.filter(call => call === 'pages/PublicReader').length, 2);
+  ability.onDestroy(); ability.onDestroy();
+  assert.deepEqual(calls.filter(call => call.endsWith('watch')), ['watch', 'unwatch']);
 });
 
 test('guest feed and search share the list preferences, independent of post font size', () => {

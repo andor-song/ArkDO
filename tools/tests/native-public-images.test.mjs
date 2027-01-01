@@ -21,6 +21,7 @@ function fixture() {
   };}};
   const f = uiFixture({http, image, ArrayBuffer, Date: {now: () => state.now}, LINUX_DO_HOST:'linux.do', AppConstants: {BASE_URL:'https://linux.do'}});
   f.load('services/network/PublicDnsPolicy');
+  f.load('services/network/PublicReadTask');
   f.load('services/network/DohResolver');
   f.load('services/network/StrictDohRequest');
   f.run('DohResolver.prototype.resolve = async () => []');
@@ -35,7 +36,7 @@ test('image requests are isolated bounded HTTPS reads, sized in ImageKit, and co
   assert.equal(requests.length,1); const req = requests[0];
   assert.equal(req.url,src); assert.equal(req.cookies,false); assert.equal(req.destroyed,1);
   assert.equal(req.options.dnsOverHttps, undefined); assert.equal(req.options.method,'GET');
-  assert.equal(req.options.expectDataType,'bytes'); assert.equal(req.options.maxRedirects,0); assert.equal(req.options.usingCache,false);
+  assert.equal(req.options.expectDataType,'bytes'); assert.equal(req.options.maxRedirects,0); assert.equal(req.options.usingCache,false); assert.equal(req.options.usingProxy,false);
   assert.deepEqual(Object.keys(req.options.header),['Accept']); assert.ok(req.options.maxLimit <= 4194304);
   assert.ok(await loader.load(avatar)); assert.deepEqual(sizes.map(s => [s.width,s.height]), [[1024,512],[96,48]]);
   assert.equal(releases.length,2);

@@ -13,6 +13,8 @@ const compiledFile = process.env.ARKDO_COMPILED_POST_RICH_CONTENT || new URL(
 const compiled = readFileSync(compiledFile, 'utf8');
 const read = name => readFileSync(new URL(`entry/src/main/ets/${name}.ets`, root), 'utf8');
 const withoutImports = source => source.replace(/^import .*;\s*$/gm, '').replace(/^export /gm, '');
+const emojiUrl='https://cdn.ldstatic.com/images/emoji/twemoji/smile.png?v=15';
+const emojiPixels={name:'native-emoji'};
 const text = (value, extra = {}) => ({ type: 'text', text: value, ...extra });
 
 function fixture(size = 15) {
@@ -21,15 +23,15 @@ function fixture(size = 15) {
   const context = vm.createContext({
     ViewPU: class {},
     Log: { i() {} },
-    ContentImageCache: { getInstance: () => ({ publicImages: () => undefined }) },
+    ContentImageCache: { getInstance: () => ({ publicImages: () => undefined, getCached: url => url === emojiUrl ? emojiPixels : undefined }) },
     $rawfile: value => value
   });
   for (const name of ['FontWeight', 'FontStyle', 'CopyOptions', 'TextAlign', 'HorizontalAlign', 'VerticalAlign',
-    'ImageSpanAlignment', 'ImageFit', 'ScrollDirection', 'BarState', 'Alignment', 'FlexDirection', 'ItemAlign', 'FlexAlign', 'Color', 'Curve'])
+    'ImageSpanAlignment', 'ImageFit', 'ScrollDirection', 'BarState', 'EdgeEffect', 'ImageRenderMode', 'Alignment', 'FlexDirection', 'ItemAlign', 'FlexAlign', 'Color', 'Curve'])
     context[name] = new Proxy({}, { get: (_, key) => key });
   // Native drawing is unavailable in Node. Record only the properties emitted by
   // real compiled callbacks; never re-run a whole Builder on a preference change.
-  for (const type of ['Text', 'Span', 'ImageSpan', 'Column', 'Row', 'Scroll', 'Flex', 'If', 'ForEach']) {
+  for (const type of ['Text', 'Span', 'ImageSpan', 'Image', 'Column', 'Row', 'Scroll', 'Flex', 'If', 'ForEach']) {
     context[type] = new Proxy({}, { get: (_, name) => (...args) => {
       if (name === 'pop') return;
       assert.ok(active, `${type}.${String(name)} belongs to an SDK observer`);
@@ -46,6 +48,8 @@ function fixture(size = 15) {
   load('common/theme/ReadingFontSizePrefs', ['readingBodyLineHeight', 'readingBadgeFontSize', 'readingHeadingFontSize', 'readingHeadingLineHeight', 'readingInlineCodeFontSize']);
   load('services/content/RichContentTypes', ['RichBlockType', 'RichInlineType']);
   load('services/topic/LinkClicks', ['clicksForHref']);
+  load('services/network/NativeRcpTransport', ['nativeRelativePath']);
+  load('services/network/NativeMediaAddress', ['NativeMediaAddress']);
   const Component = evaluate(`(() => { ${withoutImports(compiled)}; return PostRichContent; })()`);
   const page = Object.create(Component.prototype);
 
@@ -91,7 +95,7 @@ function fixture(size = 15) {
     });
   }
   state('readingBodyFontSize', size); state('readingLineHeightRatio', 1.47);
-  state('revealedSpoilers', []); state('mathImages', new Map()); state('appIsDark', false);
+  state('revealedSpoilers', []); state('mathImages', new Map()); state('inlinePictures', new Map()); state('appIsDark', false);
   state('expandedDisclosures', ['already-open']); state('expandedQuotes', ['quote']); state('toggledCallouts', ['callout']);
   page.linkClicks = new Map([['https://example.org/link', 4]]);
   page.onOpenLink = url => events.push(['open', url]);
@@ -173,7 +177,7 @@ test('font changes retain spoiler state, emoji identity and rendered math dimens
   const view = fixture(), { page } = view;
   const bitmap = { name: 'ready-formula' };
   page.mathImages = new Map([['i|x^2', { pixelMap: bitmap, cssWidth: 31, cssHeight: 18 }]]);
-  page.InlineTextBlock([text('秘密', { spoiler: true }), { type: 'image', text: '', src: 'https://example.org/emoji.png' },
+  page.InlineTextBlock([text('秘密', { spoiler: true }), { type: 'image', text: '', src: emojiUrl },
     { type: 'math', text: 'x^2' }, { type: 'math', text: 'pending' }], 0, 'spoiler');
   view.one('Span', '▒▒').props.onClick();
   assert.equal(view.one('Span', '秘密').props.fontSize, 15);
@@ -188,8 +192,20 @@ test('font changes retain spoiler state, emoji identity and rendered math dimens
   assert.deepEqual(view.all('ImageSpan'), images);
   assert.deepEqual(images.map(node => [node.props.width, node.props.height]), dimensions);
   assert.deepEqual(dimensions, [[18, 18], [31, 18]]);
-  images[0].props.onClick(); assert.deepEqual(view.events, [['open', 'https://example.org/emoji.png']]);
+  assert.equal(images[0].value, emojiPixels);
+  images[0].props.onClick(); assert.deepEqual(view.events, [['open', emojiUrl]]);
   view.one('Span', '秘密').props.onClick();
   assert.equal(view.one('Span', '▒▒').props.fontSize, 19);
   assert.deepEqual([...page.revealedSpoilers], []);
+});
+
+for (const kind of ['Code', 'Table', 'Math']) test(`compiled ${kind} keeps horizontal scrolling without bars or boundary glow`, () => {
+  const { page, all } = fixture();
+  page.mathImages.set('d|x', { pixelMap: {}, cssWidth: 600, cssHeight: 50 });
+  if (kind === 'Code') page.CodeBlock({ text: 'long'.repeat(80), language: 'example' }, 0);
+  if (kind === 'Table') page.TableBlock({ tableRows: [{ cells: [{ inlines: [text('cell')] }] }] }, 0, 'table');
+  if (kind === 'Math') page.MathBlock({ text: 'x' }, 0);
+  const scroll = all('Scroll'); assert.equal(scroll.length, 1);
+  assert.equal(scroll[0].props.scrollable, 'Horizontal');
+  assert.equal(scroll[0].props.scrollBar, 'Off'); assert.equal(scroll[0].props.edgeEffect, 'None');
 });

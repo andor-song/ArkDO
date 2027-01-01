@@ -15,6 +15,7 @@ export interface PublicTopic {
   title: string;
   count: number;
   blurb?: string;
+  hitFloor?: number;
 }
 
 export interface PublicList {
@@ -90,11 +91,16 @@ function searchTopics(data: DiscourseSearchResponse, page: number): PublicList |
       if (typeof post.blurb === 'string') {
         topic.blurb = htmlToPlainText(post.blurb);
       }
+      if (validId(post.post_number)) {
+        topic.hitFloor = post.post_number;
+      }
       ordered.push(topic);
       byTopic.delete(topic.id);
     }
   }
-  return { topics: ordered.length > 0 ? ordered : topics, hasMore: topics.length > 0 && page < MAX_SEARCH_PAGE &&
+  // 同一页可能既有正文命中，也有未附楼层的标题命中。后者沿用服务端顺序。
+  byTopic.forEach((topic: PublicTopic) => { ordered.push(topic); });
+  return { topics: ordered, hasMore: topics.length > 0 && page < MAX_SEARCH_PAGE &&
     data.grouped_search_result?.more_full_page_results === true };
 }
 
@@ -192,6 +198,19 @@ export class PublicTopicReader {
       }
       return { title: decodeHtmlEntities(topic.title), posts, remaining };
     }, this.detailHead);
+  }
+
+  // 楼号与 stream 内的顺序可能因删楼而不同，不按下标猜测，也不为远处的楼层逐页请求。
+  async floor(topicId: number, floor: number): Promise<NetworkResult<PublicPost>> {
+    if (!validId(topicId) || !validId(floor)) {
+      return stopped<PublicPost>('无效的楼层。');
+    }
+    return this.request.read<PublicPost>(`/posts/by_number/${topicId}/${floor}`, (raw: string): PublicPost | undefined => {
+      const post = JSON.parse(raw) as DiscoursePost;
+      if (post.topic_id !== topicId || post.post_number !== floor) return undefined;
+      const posts = mapPosts(topicId, [post]);
+      return posts?.[0];
+    });
   }
 
   async replies(topicId: number, ids: number[]): Promise<NetworkResult<PublicPost[]>> {

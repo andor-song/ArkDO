@@ -7,6 +7,14 @@ const BAR_FILL_CHOSEN: string = '#2563EB';
 const SUBTLE_RADIUS: number = 6;
 const BUTTON_RADIUS: number = 4;
 
+// PostActions 在请求前就会改写共享的 Poll。按对象而非投票名同步忙态，避免重挂载把乐观选项当成已确认。
+type PollWriteListener = (pending: boolean) => void;
+class PollWriteState {
+  pending: boolean = false;
+  listeners: Set<PollWriteListener> = new Set();
+}
+const pollWrites: Map<Poll, PollWriteState> = new Map();
+
 // discourse-poll:一个投票的可交互卡片。两态:vote(选项圈,可投/已投) 与 results(百分比进度条)。
 // 显示的可变数据(已投项 chosen / 投票人数 voters / 各选项票数 votes)都由本组件 @State 承载:
 // 深层嵌套下 @ObjectLink 对 poll 深层字段变更重渲染不可靠,故点击时同步乐观改 @State(必定重渲染),
@@ -29,8 +37,52 @@ export struct PollView {
   // 各选项票数,下标与 poll.options 对齐。
   @State private votes: number[] = [];
 
+  private readonly onSharedWrite: PollWriteListener = (pending: boolean): void => {
+    if (!pending) {
+      // PostActions 已应用服务端校正或回滚，其他卡片重新读取同一个模型。
+      this.syncFromPoll();
+    }
+    this.operationPending = pending;
+  };
+
   aboutToAppear(): void {
+    const state: PollWriteState = pollWrites.get(this.poll) ?? new PollWriteState();
+    pollWrites.set(this.poll, state);
+    state.listeners.add(this.onSharedWrite);
+    this.operationPending = state.pending;
     this.syncFromPoll();
+  }
+
+  aboutToDisappear(): void {
+    const state: PollWriteState | undefined = pollWrites.get(this.poll);
+    if (state) {
+      state.listeners.delete(this.onSharedWrite);
+      if (!state.pending && state.listeners.size === 0) {
+        pollWrites.delete(this.poll);
+      }
+    }
+  }
+
+  private isAttached(poll: Poll): boolean {
+    return pollWrites.get(poll)?.listeners.has(this.onSharedWrite) === true;
+  }
+
+  private setWritePending(poll: Poll, pending: boolean): void {
+    const state: PollWriteState | undefined = pollWrites.get(poll);
+    if (!state) {
+      return;
+    }
+    state.pending = pending;
+    state.listeners.forEach((listener: PollWriteListener) => {
+      if (listener === this.onSharedWrite) {
+        this.operationPending = pending;
+      } else {
+        listener(pending);
+      }
+    });
+    if (!pending && state.listeners.size === 0) {
+      pollWrites.delete(poll);
+    }
   }
 
   private syncFromPoll(): void {
@@ -57,7 +109,7 @@ export struct PollView {
           .margin({ top: 12 })
       }
 
-      if (this.showResults) {
+      if (this.showResults && this.canSeeResults()) {
         this.ResultsList()
         Divider().strokeWidth(1).color($r('app.color.border')).margin({ top: 4 })
         this.ResultsFooter()
@@ -97,7 +149,7 @@ export struct PollView {
         .width('100%')
         .alignItems(VerticalAlign.Center)
         .padding({ top: 9, bottom: 9 })
-        .enabled(!this.operationPending)
+        .enabled(this.isVotable())
         .onClick(() => {
           this.onOptionTap(option.id);
         })
@@ -206,19 +258,23 @@ export struct PollView {
     Row() {
       if (this.canSeeResults()) {
         this.PollButton('chart-bar', '结果', false, () => {
-          this.showResults = true;
+          if (this.canSeeResults()) {
+            this.showResults = true;
+          }
         })
       }
-      if (this.isVoted()) {
+      if (this.canRemove()) {
         if (this.canSeeResults()) {
           Blank().width(10)
         }
         this.PollButton('arrow-rotate-left', '撤消投票', true, () => {
           this.doRemove();
         })
-      } else if (this.isMultiple() && this.pending.length > 0) {
+      } else if (this.isVotable() && this.isMultiple() && this.pending.length > 0) {
         // 多选:选好后统一提交。
-        Blank().width(10)
+        if (this.canSeeResults()) {
+          Blank().width(10)
+        }
         this.PollButton('check', '投票', true, () => {
           this.doVote(this.pending.slice());
         })
@@ -272,11 +328,10 @@ export struct PollView {
     .padding({ left: 16, right: 16, top: 9, bottom: 9 })
     .border({ width: 1, color: $r('app.color.border') })
     .borderRadius(BUTTON_RADIUS)
-    .enabled(!flexible || !this.operationPending)
     .onClick(action)
   }
 
-  // 点选项:regular 立即投票并切结果;multiple 切换本地选中。仅可投时生效。
+  // 点选项:regular 立即投票;multiple 切换本地选中。仅可投时生效。
   private onOptionTap(optionId: string): void {
     if (!this.isVotable()) {
       return;
@@ -288,12 +343,13 @@ export struct PollView {
     this.doVote([optionId]);
   }
 
-  // 乐观投票:同步改本地 @State(必定重渲染),切到结果态;请求回来用服务端值校正,失败回滚。
+  // 乐观更新选项和人数，但不能用待确认的选择解锁 on_vote。
   private async doVote(optionIds: string[]): Promise<void> {
     if (!this.isVotable() || optionIds.length === 0) {
       return;
     }
-    this.operationPending = true;
+    const poll: Poll = this.poll;
+    this.setWritePending(poll, true);
     const prevPending: string[] = this.pending.slice();
     const prevShowResults: boolean = this.showResults;
     const prevChosen: string[] = this.chosen.slice();
@@ -316,32 +372,24 @@ export struct PollView {
     }
     this.chosen = optionIds.slice();
     this.pending = [];
-    this.showResults = true;
+    this.showResults = this.canSeeResults();
 
-    try {
-      const result: PollVoteResult | null = await this.onVote(this.poll, optionIds);
-      if (result) {
-        this.applyServer(result);
-        return;
-      }
-    } catch (_error) {
-      // 和服务返回失败走同一回滚路径。
-    } finally {
-      this.operationPending = false;
-    }
-    this.chosen = prevChosen;
-    this.voters = prevVoters;
-    this.votes = prevVotes;
-    this.pending = prevPending;
-    this.showResults = prevShowResults;
+    await this.submitWrite(poll, optionIds, () => {
+      this.chosen = prevChosen;
+      this.voters = prevVoters;
+      this.votes = prevVotes;
+      this.pending = prevPending;
+      this.showResults = prevShowResults;
+    });
   }
 
   // 乐观撤销:同步改本地 @State 回到未投票态;失败回滚。
   private async doRemove(): Promise<void> {
-    if (this.operationPending || !this.isVoted()) {
+    if (!this.canRemove()) {
       return;
     }
-    this.operationPending = true;
+    const poll: Poll = this.poll;
+    this.setWritePending(poll, true);
     const prevShowResults: boolean = this.showResults;
     const prevChosen: string[] = this.chosen.slice();
     const prevVoters: number = this.voters;
@@ -357,21 +405,34 @@ export struct PollView {
     this.pending = [];
     this.showResults = false;
 
+    await this.submitWrite(poll, undefined, () => {
+      this.chosen = prevChosen;
+      this.voters = prevVoters;
+      this.votes = prevVotes;
+      this.showResults = prevShowResults;
+    });
+  }
+
+  // 先校正或回滚，再解除忙态。发起卡片即使已离开，仍要通知挂载在该模型上的其他卡片。
+  private async submitWrite(poll: Poll, optionIds: string[] | undefined, rollback: () => void): Promise<void> {
+    let confirmed: boolean = false;
     try {
-      const result: PollVoteResult | null = await this.onRemoveVote(this.poll);
-      if (result) {
+      const result: PollVoteResult | null = optionIds ? await this.onVote(poll, optionIds) : await this.onRemoveVote(poll);
+      if (result && this.isAttached(poll)) {
         this.applyServer(result);
-        return;
+        confirmed = true;
+        if (optionIds && poll.results === 'on_vote' && this.isVoted()) {
+          this.showResults = true;
+        }
       }
     } catch (_error) {
       // 和服务返回失败走同一回滚路径。
     } finally {
-      this.operationPending = false;
+      if (!confirmed && this.isAttached(poll)) {
+        rollback();
+      }
+      this.setWritePending(poll, false);
     }
-    this.chosen = prevChosen;
-    this.voters = prevVoters;
-    this.votes = prevVotes;
-    this.showResults = prevShowResults;
   }
 
   // 用服务端真实值校正本地显示(吸收他人并发投票带来的偏差)。
@@ -427,9 +488,17 @@ export struct PollView {
     return this.chosen.length > 0;
   }
 
-  // 可投票:投票未关闭且当前用户尚未投过。
+  // UI 和保留的回调走同一个判断；登录仍交给 PostActions 的 LoginGate。
+  private canWrite(): boolean {
+    return this.isAttached(this.poll) && !this.operationPending && this.poll.status === 'open';
+  }
+
   private isVotable(): boolean {
-    return !this.operationPending && this.poll.status === 'open' && !this.isVoted();
+    return this.canWrite() && !this.isVoted();
+  }
+
+  private canRemove(): boolean {
+    return this.canWrite() && this.isVoted();
   }
 
   // 选项圈是否点亮:已投看 chosen;多选未提交看本地 pending。
@@ -444,9 +513,12 @@ export struct PollView {
     return this.chosen.indexOf(optionId) >= 0;
   }
 
-  // 能否查看结果:results=always、已投、或已关闭。
+  // 没有 staff 授权信息，staff_only 和未知模式均不显示选项统计。
   private canSeeResults(): boolean {
-    return this.poll.results === 'always' || this.isVoted() || this.poll.status === 'closed';
+    const mode: string = this.poll.results;
+    const closed: boolean = this.poll.status === 'closed';
+    return mode === 'always' || (mode === 'on_close' && closed) ||
+      (mode === 'on_vote' && (closed || (!this.operationPending && this.isVoted())));
   }
 
   private votesAt(index: number): number {

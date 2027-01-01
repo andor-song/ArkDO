@@ -25,7 +25,8 @@ import { MathRenderService, MathImage } from '../../services/content/MathRenderS
 import { ContentImageCache } from '../../services/network/ContentImageCache';
 import { publicPhoto } from '../../services/topic/PublicMedia';
 import { PublicPicture } from './PublicPicture';
-import { BlockedImageHosts } from '../../services/network/BlockedImageHosts';
+import { NativeMediaAddress } from '../../services/network/NativeMediaAddress';
+import { LocalPicture } from './LocalPicture';
 import { image } from '@kit.ImageKit';
 import { APP_IS_DARK_STORAGE_KEY } from '../../common/theme/ThemeManager';
 import {
@@ -120,7 +121,7 @@ export struct PostRichContent {
   currentPostNumber: number = 0;
   // 取被引用楼层的全文 cooked:页面先翻已加载楼层,没有再 GET /posts/by_number 拉取。拿不到返回 ''。
   onResolveQuotedPost: (topicId: number, postNumber: number) => Promise<string> = () => Promise.resolve('');
-  // 音视频播放:把媒体 URL 交给页面(经 bridge 下载委托过 CF)下到沙箱,返回本地路径。
+  // 音视频播放:把媒体 URL 交给页面(经原生媒体客户端验证)下到沙箱,返回本地路径。
   onResolveMedia: (url: string) => Promise<string> = () => Promise.reject(new Error('媒体下载未接入'));
   // 该 post 的投票列表(动态票数/已投项);cooked 里的 POLL 块按 name 关联到这里的 Poll 对象。
   polls: Poll[] = [];
@@ -160,14 +161,9 @@ export struct PostRichContent {
   @State private mathImages: Map<string, MathImage> = new Map();
   // 已发起渲染的公式 key,避免重复请求。
   private mathRequested: Set<string> = new Set();
-  // 原生直载失败、改由 host webview 兜底取回的正文图(按 URL)。到手后整体重赋触发重渲染。
-  // 正常网络下这张表恒空:图片一律原生直载,这条兜底路零开销。
-  @State private bridgeImages: Map<string, image.PixelMap> = new Map();
-  // 已向桥发起过取图的 URL(无论成败),避免 onError 与预取重复排队、失败后无限重试。
-  private bridgeRequested: Set<string> = new Set();
-  // 原生直载确实失败过的 URL。只有这些图被桥救回来,才算"该域名原生走不通"的证据——
-  // 预取(域名已判定)取回的图不算数,否则判据会自我印证。
-  private nativeFailed: Set<string> = new Set();
+  // 行内表情只能用 ImageSpan，和块级图片共用受控原生缓存。
+  @State private inlinePictures: Map<string, image.PixelMap> = new Map();
+  private inlineRequested: Set<string> = new Set();
   // 本帖是否已 retain 公式引擎(有公式才 retain,离开时 release)。
   private mathRetained: boolean = false;
   // 本实例的 hero id 前缀(aboutToAppear 领号)。见 heroTokenSeq。
@@ -190,7 +186,7 @@ export struct PostRichContent {
     heroTokenSeq++;
     this.heroToken = heroTokenSeq.toString(36);
     this.prepareMath(this.getRenderableBlocks());
-    this.prepareBlockedImages();
+    this.inlineRequested.clear();
   }
 
   aboutToDisappear(): void {
@@ -255,7 +251,6 @@ export struct PostRichContent {
   }
 
   // 块级 ForEach 的 key。同理:MATH 块位图到位后翻转就绪标记,强制重建以切到 Image。
-  // IMAGE 块同样翻转:桥接兜底取回的 PixelMap 到手后要把 Image 的数据源从 URL 换成位图。
   private blockKey(block: RichBlock, index: number): string {
     const ready: string = this.blockReady(block) ? 'r' : 'p';
     return `${index}-${block.type}-${ready}`;
@@ -264,9 +259,6 @@ export struct PostRichContent {
   private blockReady(block: RichBlock): boolean {
     if (block.type === RichBlockType.MATH) {
       return !!block.text && this.mathImages.has(this.mathLocalKey(block.text, true));
-    }
-    if (block.type === RichBlockType.IMAGE) {
-      return !!block.src && this.bridgeImages.has(block.src);
     }
     return false;
   }
@@ -496,14 +488,20 @@ export struct PostRichContent {
       }
     } else if (token.type === RichInlineType.IMAGE && ContentImageCache.getInstance().publicImages()) {
       Span(token.alt || token.text || '[图片]').fontSize(this.readingBodyFontSize)
-    } else if (token.type === RichInlineType.IMAGE && token.src && token.src.length > 0) {
-      ImageSpan(token.src)
+    } else if (token.type === RichInlineType.IMAGE && token.src && this.inlinePicture(token.src)) {
+      ImageSpan(this.inlinePicture(token.src) as image.PixelMap)
         .width(18)
         .height(18)
         .margin({ left: 1, right: 1 })
         .verticalAlign(ImageSpanAlignment.CENTER)
         .onClick(() => {
           this.openLink(token.href ? token.href : token.src as string);
+        })
+    } else if (token.type === RichInlineType.IMAGE) {
+      Span(token.alt || token.text || '[图片]').fontSize(this.readingBodyFontSize)
+        .onClick(() => {
+          const link = token.href || token.src;
+          if (link) this.openLink(link);
         })
     } else if (token.type === RichInlineType.LINE_BREAK) {
       // 段落分隔:双换行造一个实打实的空行拉开段距(lineHeight 撑换行符不生效)。段内 <br> 折行仍单换行 22。
@@ -867,17 +865,8 @@ export struct PostRichContent {
   @Builder
   private CalloutTitleToken(token: RichInlineNode, path: string, accent: string) {
     if ((token.spoiler && !this.isSpoilerRevealed(path)) || token.type === RichInlineType.MATH ||
-      (token.type === RichInlineType.IMAGE && ContentImageCache.getInstance().publicImages())) {
+      token.type === RichInlineType.IMAGE) {
       this.InlineToken(token, path, 0)
-    } else if (token.type === RichInlineType.IMAGE && token.src && token.src.length > 0) {
-      ImageSpan(token.src)
-        .width(18)
-        .height(18)
-        .margin({ left: 1, right: 1 })
-        .verticalAlign(ImageSpanAlignment.CENTER)
-        .onClick(() => {
-          this.openLink(token.href ? token.href : token.src as string);
-        })
     } else if (token.type === RichInlineType.LINE_BREAK) {
       Span(' ')
     } else if (token.type === RichInlineType.LINK && token.href && token.href.length > 0) {
@@ -1011,7 +1000,8 @@ export struct PostRichContent {
           .copyOption(CopyOptions.LocalDevice)
       }
       .scrollable(ScrollDirection.Horizontal)
-      .scrollBar(BarState.Auto)
+      .edgeEffect(EdgeEffect.None)
+      .scrollBar(BarState.Off)
       .align(Alignment.Start)
       .width('100%')
     }
@@ -1068,91 +1058,26 @@ export struct PostRichContent {
         } else {
           Text(block.alt || '访客模式下未加载此图片').fontSize(14).fontColor($r('app.color.text_secondary'))
         }
-      } else if (this.isSmallImage(block)) {
-        // 小图（如 emoji、图标）：按 cooked 自带的真实尺寸显示，左对齐、不撑满、不显示 alt
-        // 手机 / 宽屏一致,不动。
-        Image(this.imageSourceOf(block))
+      } else if (NativeMediaAddress.parse(block.src, 'image')) {
+        LocalPicture({
+          url: block.src || '', label: block.alt || '帖子图片', compact: this.isSmallImage(block),
+          onPreview: () => { this.openImageLink(block); }
+        })
           .id(this.heroIdOf(block))
-          .width(block.width ? block.width : 20)
-          .height(block.height ? block.height : 20)
-          .objectFit(ImageFit.Contain)
-          .draggable(false)
-          .onError(() => {
-            this.onImageLoadFailed(block);
-          })
-          .onClick(() => {
-            this.openImageLink(block);
-          })
-      } else if (this.appIsWide) {
-        // 宽屏(平板横屏)阅读场景:大图居中 + 宽度封顶(≤手机基准×1.5,防止铺满宽栏被放大)
-        //  + 按屏高限高。手机 / 窄屏永不进此分支。
-        Row() {
-          if (this.hasImageSize(block)) {
-            Image(this.imageSourceOf(block))
-              .id(this.heroIdOf(block))
-              .width('100%')
-              .aspectRatio(this.getImageAspectRatio(block))
-              .constraintSize({ maxWidth: WIDE_IMAGE_MAX_WIDTH, maxHeight: this.wideImageMaxHeight() })
-              .objectFit(ImageFit.Contain)
-              .backgroundColor($r('app.color.post_content_surface_bg'))
-              .onError(() => {
-                this.onImageLoadFailed(block);
-              })
-              .onClick(() => {
-                this.openImageLink(block);
-              })
-          } else {
-            Image(this.imageSourceOf(block))
-              .id(this.heroIdOf(block))
-              .width('100%')
-              .height(260)
-              .constraintSize({ maxWidth: WIDE_IMAGE_MAX_WIDTH })
-              .objectFit(ImageFit.Contain)
-              .backgroundColor($r('app.color.post_content_surface_bg'))
-              .onError(() => {
-                this.onImageLoadFailed(block);
-              })
-              .onClick(() => {
-                this.openImageLink(block);
-              })
-          }
-        }
-        .width('100%')
-        .justifyContent(FlexAlign.Center)
-      } else if (this.hasImageSize(block)) {
-        // 手机 / 窄屏:原逻辑,一字未改(width 100% + maxHeight 520,靠外层 Column 左对齐)。
-        Image(this.imageSourceOf(block))
-          .id(this.heroIdOf(block))
-          .width('100%')
-          .aspectRatio(this.getImageAspectRatio(block))
-          .constraintSize({ maxHeight: 520 })
-          .objectFit(ImageFit.Contain)
+          .width(this.isSmallImage(block) ? block.width : '100%')
+          .height(this.isSmallImage(block) ? block.height : (this.hasImageSize(block) ? undefined : 260))
+          .aspectRatio(!this.isSmallImage(block) && this.hasImageSize(block) ? this.getImageAspectRatio(block) : undefined)
+          .constraintSize({ maxWidth: this.appIsWide ? WIDE_IMAGE_MAX_WIDTH : '100%',
+            maxHeight: this.appIsWide ? this.wideImageMaxHeight() : 520 })
           .backgroundColor($r('app.color.post_content_surface_bg'))
-          .onError(() => {
-            this.onImageLoadFailed(block);
-          })
-          .onClick(() => {
-            this.openImageLink(block);
-          })
       } else {
-        Image(this.imageSourceOf(block))
-          .id(this.heroIdOf(block))
-          .width('100%')
-          .height(260)
-          .objectFit(ImageFit.Contain)
-          .backgroundColor($r('app.color.post_content_surface_bg'))
-          .onError(() => {
-            this.onImageLoadFailed(block);
-          })
-          .onClick(() => {
-            this.openImageLink(block);
-          })
+        Text(block.alt || '在应用内查看外部图片').fontSize(14).fontColor($r('app.color.text_secondary'))
+          .onClick(() => { if (block.src) this.openLink(block.src); })
       }
-
     }
     .width('100%')
     .margin({ top: marginTop })
-    .alignItems(HorizontalAlign.Start)
+    .alignItems(this.appIsWide && !this.isSmallImage(block) ? HorizontalAlign.Center : HorizontalAlign.Start)
   }
 
   @Builder
@@ -1230,14 +1155,13 @@ export struct PostRichContent {
       Column() {
         if (this.hasOneboxHeader(block)) {
           Row() {
-            if (block.faviconUrl && block.faviconUrl.length > 0 && !ContentImageCache.getInstance().publicImages()) {
-              Image(block.faviconUrl)
+            if (block.faviconUrl && NativeMediaAddress.parse(block.faviconUrl, 'image') && !ContentImageCache.getInstance().publicImages()) {
+              LocalPicture({ url: block.faviconUrl, compact: true })
                 .width(16)
                 .height(16)
-                .objectFit(ImageFit.Contain)
                 .borderRadius(3)
                 .margin({ right: 8 })
-                .draggable(false)
+                .hitTestBehavior(HitTestMode.None)
             }
             Text(block.domain ? block.domain : '')
               .fontSize(14)
@@ -1306,14 +1230,14 @@ export struct PostRichContent {
   @Builder
   private AudioBlock(block: RichBlock, marginTop: number) {
     Column() {
-      AudioPlayer({ src: block.src ? block.src : '', onResolveMedia: this.onResolveMedia })
+      AudioPlayer({ src: block.src ? block.src : '', onResolveMedia: this.onResolveMedia, onOpenSource: this.onOpenLink })
     }
     .width('100%')
     .margin({ top: marginTop })
     .alignItems(HorizontalAlign.Start)
   }
 
-  // 视频:点击后经下载委托下到沙箱再用原生 Video 播本地文件(同音频,直连拿不到字节)。
+  // 视频:点击后经受控原生下载器提交到沙箱，再用原生 Video 播本地文件。
   // 有自带宽高时按比例,缺失时退到 16:9。
   @Builder
   private VideoBlock(block: RichBlock, marginTop: number) {
@@ -1321,7 +1245,8 @@ export struct PostRichContent {
       VideoPlayer({
         src: block.src ? block.src : '',
         videoAspectRatio: this.hasImageSize(block) ? this.getImageAspectRatio(block) : 1.78,
-        onResolveMedia: this.onResolveMedia
+        onResolveMedia: this.onResolveMedia,
+        onOpenSource: this.onOpenLink
       })
     }
     .width('100%')
@@ -1343,6 +1268,7 @@ export struct PostRichContent {
             .draggable(false)
         }
         .scrollable(ScrollDirection.Horizontal)
+        .edgeEffect(EdgeEffect.None)
         .scrollBar(BarState.Off)
         .align(Alignment.Center)
         .width('100%')
@@ -1408,7 +1334,8 @@ export struct PostRichContent {
       .clip(true)
     }
     .scrollable(ScrollDirection.Horizontal)
-    .scrollBar(BarState.Auto)
+    .edgeEffect(EdgeEffect.None)
+    .scrollBar(BarState.Off)
     .align(Alignment.Start)
     .width('100%')
     .margin({ top: marginTop })
@@ -1434,13 +1361,13 @@ export struct PostRichContent {
   @Builder
   private UnsupportedBlock(block: RichBlock, marginTop: number) {
     Column() {
-      Text(`待实现：${this.getUnsupportedLabel(block)}`)
+      Text(`暂时无法显示${this.getUnsupportedLabel(block)}`)
         .fontSize(13)
         .fontWeight(FontWeight.Medium)
         .fontColor('#C2410C')
         .width('100%')
 
-      if (block.text && block.text.length > 0 && block.text !== `${this.getUnsupportedLabel(block)}待实现`) {
+      if (block.text && block.text.length > 0) {
         Text(block.text)
           .fontSize(14)
           .lineHeight(20)
@@ -1767,7 +1694,7 @@ export struct PostRichContent {
     if (block.unsupportedKind && block.unsupportedKind.length > 0) {
       return block.unsupportedKind;
     }
-    return '暂未支持内容';
+    return '此内容';
   }
 
   private getDisclosureTitle(block: RichBlock): string {
@@ -1814,115 +1741,22 @@ export struct PostRichContent {
     return width / height;
   }
 
-  // ==================== 正文图片:原生直载 + 桥接兜底 ====================
-
-  /**
-   * 正文图的实际数据源。默认把 URL 交给原生 Image 直载(健康网络下零开销,与改动前完全一致);
-   * 只有两种情况改用桥接取回的 PixelMap:已兜底成功(表里有位图),或该域名已判定原生走不通
-   * 且桥接正在取(给空串等着,别再白等一次注定失败的原生请求)。
-   *
-   * 之所以需要这条兜底:原生 Image 走系统 netstack,吃不到 DoH(setHttpDns 只作用于 ArkWeb 内核),
-   * 域名被污染/封锁的网络里正文图会全白——而同一篇帖子的头像因为走桥接反而正常,极具迷惑性。
-   */
-  private imageSourceOf(block: RichBlock): image.PixelMap | string {
-    const src: string = block.src ? block.src : '';
-    if (src.length === 0) {
-      return '';
-    }
-    const bridged: image.PixelMap | undefined = this.bridgeImages.get(src);
-    if (bridged) {
-      return bridged;
-    }
-    if (BlockedImageHosts.isBlocked(src)) {
-      // 同一张图可能出现在多个楼层/多次挂载,共享缓存里有就直接用(只读,不在 build 期写状态)。
-      const shared: image.PixelMap | undefined = ContentImageCache.getInstance().getCached(src);
-      if (shared) {
-        return shared;
-      }
-      if (this.bridgeRequested.has(src)) {
-        return '';
-      }
-    }
-    return src;
-  }
-
-  // 原生直载失败:让桥接兜底取一次。是否把整个域名判定为走不通,要等桥真的取到了才算数
-  // (见 BlockedImageHosts:onError 分不清封锁与 404,而 404 桥也取不到)。
-  private onImageLoadFailed(block: RichBlock): void {
-    const src: string = block.src ? block.src : '';
-    if (src.length === 0 || this.bridgeRequested.has(src)) {
-      return;
-    }
-    Log.i(`${LOG_TAG} native image failed, falling back to bridge url=${src}`);
-    this.nativeFailed.add(src);
-    this.requestBridgeImage(src);
-  }
-
-  // 进楼层时把已知走不通域名上的图直接预取,免得每张都先白等一次原生失败。
-  // 健康网络下没有任何域名被判定过,这里一次 Set.size 检查就返回,不遍历、不分配、零成本。
-  private prepareBlockedImages(): void {
-    if (!BlockedImageHosts.hasAny() || ContentImageCache.getInstance().publicImages()) {
-      return;
-    }
-    const images: ViewerImage[] = this.collectImages();
-    for (let i: number = 0; i < images.length; i++) {
-      // 正文里显示的是优化图(collectImages 的 fallbackUrl),没有优化图时才是原图。
-      const displayed: string = images[i].fallbackUrl.length > 0 ? images[i].fallbackUrl : images[i].url;
-      if (BlockedImageHosts.isBlocked(displayed)) {
-        this.requestBridgeImage(displayed);
-      }
-    }
-  }
-
-  // 经 host webview 取图字节解码成 PixelMap。每个 URL 只发起一次;桥未就绪时不记账,留给下次 onError 重试。
-  private requestBridgeImage(src: string): void {
-    if (src.length === 0 || this.bridgeRequested.has(src)) {
-      return;
-    }
-    const cache: ContentImageCache = ContentImageCache.getInstance();
-    if (!cache.isReady()) {
-      return;
-    }
-    // 只走异步一条路(load 命中缓存也是立即 resolve):同步写 @State 有可能落在渲染中途。
-    this.bridgeRequested.add(src);
-    cache.load(src)
-      .then((pixelMap: image.PixelMap | undefined) => {
-        if (!pixelMap) {
-          this.onBridgeImageFailed(src);
-          return;
-        }
-        // 原生取不到、桥取到了 —— 这才是"该域名原生走不通"的一条证据。
-        if (this.nativeFailed.has(src)) {
-          BlockedImageHosts.markBridgeRescued(src);
-        }
-        this.applyBridgeImage(src, pixelMap);
-      })
-      .catch(() => {
-        this.onBridgeImageFailed(src);
-      });
-  }
-
-  private applyBridgeImage(src: string, pixelMap: image.PixelMap): void {
-    if (!this.isActive) {
-      return;
-    }
-    const next: Map<string, image.PixelMap> = new Map(this.bridgeImages);
-    next.set(src, pixelMap);
-    this.bridgeImages = next;
-  }
-
-  /**
-   * 桥也取不到:多半是跨源图床不回 ACAO(而非网络被封),撤销该域名的"只走桥"标记,
-   * 并原样重赋一次状态触发重渲染——占位的空串要换回 URL,让原生再试一次(它可能只是某几张 404)。
-   * 该 URL 已在 bridgeRequested 里,原生这次再失败也不会又去排队,不会来回抖。
-   */
-  private onBridgeImageFailed(src: string): void {
-    Log.i(`${LOG_TAG} bridge image failed url=${src}`);
-    BlockedImageHosts.clearBlocked(src);
-    if (!this.isActive) {
-      return;
-    }
-    this.bridgeImages = new Map(this.bridgeImages);
+  // 在已揭示的行内节点首次渲染时才取图；先用替代文字，绝不交给 ImageSpan 直接联网。
+  private inlinePicture(url: string): image.PixelMap | undefined {
+    const cache = ContentImageCache.getInstance();
+    if (cache.publicImages() || !NativeMediaAddress.parse(url, 'image')) return undefined;
+    const pixels = this.inlinePictures.get(url) ?? cache.getCached(url);
+    if (pixels || !this.isActive || this.inlineRequested.has(url) || this.inlineRequested.size >= 64) return pixels;
+    const owner = cache.captureOwner();
+    const instance = this.heroToken;
+    this.inlineRequested.add(url);
+    cache.load(url).then((first: image.PixelMap | undefined) => {
+      if (!first || !this.isActive || instance !== this.heroToken || !owner()) return;
+      const next = new Map(this.inlinePictures);
+      next.set(url, first);
+      this.inlinePictures = next;
+    }).catch(() => {});
+    return undefined;
   }
 
   private openImageLink(block: RichBlock): void {
@@ -2020,13 +1854,8 @@ export struct PostRichContent {
       const visible = publicPhoto(block.src);
       return visible ? (publicPhoto(block.href) ?? visible) : '';
     }
-    if (block.href && block.href.length > 0) {
-      return block.href;
-    }
-    if (block.src && block.src.length > 0) {
-      return block.src;
-    }
-    return '';
+    if (!NativeMediaAddress.parse(block.src, 'image')) return '';
+    return NativeMediaAddress.parse(block.href, 'image') ? (block.href ?? '') : (block.src ?? '');
   }
 
   // 取某个链接的点击数,0 表示不挂角标。

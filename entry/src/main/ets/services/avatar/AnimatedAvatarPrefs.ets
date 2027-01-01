@@ -11,14 +11,9 @@ const PREF: BooleanPref =
 /**
  * 「动态头像」开关：控制头像与 flair 角标是否播放动图。
  *
- * 关：       头像一律取首帧渲染成静态图 —— 走 host webview 取字节 + createPixelMap 的路径，
- *          PixelMap 天然只有一帧，不会动；flair 角标同理。
- * 开(默认)：  linux.do 的 avatar_template 在 CDN(ldstatic.com)上本身常是动图内容，
- *          交给原生 Image 直载即会自动播放；同时优先使用 animated_avatar 候选。
- *
- * 代价是列表里多个头像同时播动图会让渲染树每帧变脏；若遇掉帧，可在「设置 → 外观」里关掉作对照
- * (这个开关也是排查掉帧的对照工具)。注意：关闭时头像改走 webview 桥取字节，首次加载会比
- * 原生 Image 慢(缓存命中后无差别)。
+ * 关：头像与图片型 flair 只解码一帧，不请求单独的动画候选。
+ * 开：优先 animated_avatar；可安全解码的动图使用本地帧，其余回退首帧。
+ * 两种模式均通过原生图片服务加载，不允许组件直接访问远端 URL。
  *
  * 持久化 + AppStorage 响应式镜像的通用实现见 BooleanPref;本类只是保留静态门面。
  */

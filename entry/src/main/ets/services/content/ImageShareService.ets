@@ -1,55 +1,46 @@
 import { Log } from '../logging/Log';
-import { DownloadService } from './DownloadService';
 import { common } from '@kit.AbilityKit';
 import { fileIo as fs, fileUri } from '@kit.CoreFileKit';
-import { http } from '@kit.NetworkKit';
 import { systemShare } from '@kit.ShareKit';
 import { uniformTypeDescriptor as utd } from '@kit.ArkData';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { util } from '@kit.ArkTS';
 import { ContentImageCache } from '../network/ContentImageCache';
-import { BlockedImageHosts } from '../network/BlockedImageHosts';
 
 const LOG_TAG: string = '[ArkDO][ImageShare]';
-// 分享暂存目录（cacheDir 下,系统可回收）。每次分享前整目录清空,不累积。
 const SHARE_DIR_NAME: string = 'share_images';
-const REQUEST_TIMEOUT_MS: number = 20000;
-// 分享面板走 IPC 传 uri,文件本身不过 IPC;但过大的图下载本身就不合理,超过即放弃。
-const MAX_IMAGE_BYTES: number = 32 * 1024 * 1024;
+const MAX_IMAGE_BYTES: number = 4 * 1024 * 1024;
+const MAX_DIR_BYTES: number = 64 * 1024 * 1024;
+const SHARE_TTL_MS: number = 5 * 60 * 1000;
 
-// MIME → UTD。系统分享面板按 utd 决定能出现哪些目标应用,给准了微信/相册才认得是图片。
-const UTD_BY_MIME: Record<string, string> = {
-  'image/png': utd.UniformDataType.PNG,
-  'image/jpeg': utd.UniformDataType.JPEG,
-  'image/gif': utd.UniformDataType.GIF,
-  'image/webp': utd.UniformDataType.IMAGE,
-  'image/bmp': utd.UniformDataType.BMP
+// 接收方按 URI 后缀和 UTD 判断类型。上游已验证 MIME、文件头及尺寸，不能信 URL 的扩展名。
+const UTD_BY_SUFFIX: Record<string, string> = {
+  'png': utd.UniformDataType.PNG,
+  'jpg': utd.UniformDataType.JPEG,
+  'gif': utd.UniformDataType.GIF,
+  'webp': utd.UniformDataType.IMAGE
 };
 
-/**
- * 大图预览的「分享当前这张图」。
- *
- * 图片必须先落到本地再交给系统分享面板——面板要的是 uri,直接把 https 链接塞进去只会
- * 被当成一条文本链接分享出去,而不是一张图。落地目标是 cacheDir(非 filesDir):这是
- * 一次性的分享中转件,不是用户资产,跟 DownloadService 经手的附件不是一回事,故不共用
- * 目录、也不进「文件」App 可见的下载区,只复用它的扩展名 → MIME 推断。
- *
- * 首选普通 http:帖子里的图本来就是原生 Image 组件直接加载的公开资源,不需要会话 Cookie,
- * 没必要为此依赖 webview 就绪。但原生栈吃不到 DoH(setHttpDns 只作用于 ArkWeb 内核),
- * 域名被污染/封锁的网络里这一路必然失败——那种情况下正文图本身也已改走 host webview,
- * 分享同样退到桥上取字节(见 downloadViaBridge),否则会出现"图看得见却分享不出去"。
- */
 export class ImageShareService {
-  /** 下载图片到沙箱并拉起系统分享面板。返回是否成功走到面板。 */
-  static async share(context: common.UIAbilityContext, url: string, title: string): Promise<boolean> {
-    if (url.length === 0) {
-      return false;
+  // 仅在用户仍在当前预览且身份未变时向系统交付缓存文件，不另行发起网络请求。
+  static async share(context: common.UIAbilityContext, url: string, title: string,
+    visible: () => boolean = (): boolean => true): Promise<boolean> {
+    if (!url) return false;
+    let path: string | undefined;
+    try {
+      const cache = ContentImageCache.getInstance();
+      const owns = cache.captureOwner();
+      if (!visible() || !owns()) return false;
+      const bytes = await cache.shareBytes(url);
+      if (!bytes || !visible() || !owns()) return false;
+      path = ImageShareService.writeToShareDir(context, bytes);
+      if (!path) return false;
+      if (visible() && owns() && await ImageShareService.present(context, path, title)) return true;
+    } catch (_) {
+      Log.i(`${LOG_TAG} image share failed`);
     }
-    const path: string | undefined = await ImageShareService.download(context, url);
-    if (path === undefined) {
-      return false;
-    }
-    return ImageShareService.present(context, path, title);
+    if (path) ImageShareService.discard(path);
+    return false;
   }
 
   /**
@@ -80,113 +71,53 @@ export class ImageShareService {
     }
   }
 
-  /**
-   * 下载到 cacheDir/share_images,返回沙箱绝对路径;失败返回 undefined。
-   * 域名已判定原生走不通就直接走桥,否则先 http、失败再退到桥(桥能过 SNI 封锁、吃得到 DoH)。
-   */
-  private static async download(context: common.UIAbilityContext, url: string): Promise<string | undefined> {
-    const guest = ContentImageCache.getInstance().publicImages();
-    if (guest) {
-      const bytes = await guest.shareBytes(url);
-      return bytes ? ImageShareService.writeToShareDir(context, url, bytes) : undefined;
-    }
-    if (!BlockedImageHosts.isBlocked(url)) {
-      const viaHttp: string | undefined = await ImageShareService.downloadViaHttp(context, url);
-      if (viaHttp !== undefined) {
-        return viaHttp;
-      }
-    }
-    return await ImageShareService.downloadViaBridge(context, url);
-  }
-
-  // 经 host webview 取原图字节(与正文兜底同一条路)。桥未就绪/跨源不回 ACAO 时返回 undefined。
-  private static async downloadViaBridge(context: common.UIAbilityContext, url: string): Promise<string | undefined> {
-    try {
-      const base64: string = await ContentImageCache.getInstance().fetchBase64(url);
-      if (base64.length === 0) {
-        return undefined;
-      }
-      const bytes: Uint8Array = new util.Base64Helper().decodeSync(base64, util.Type.BASIC);
-      // 切出精确字节区间:base64 解码结果可能带偏移/多余尾字节,整块 buffer 写进去文件会坏。
-      const body: ArrayBuffer = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
-      return ImageShareService.writeToShareDir(context, url, body);
-    } catch (err) {
-      const error: BusinessError = err as BusinessError;
-      Log.i(`${LOG_TAG} bridge download error code=${error.code}`);
-      return undefined;
-    }
-  }
-
-  // 把字节写进分享中转目录,返回沙箱绝对路径;超限/写失败返回 undefined。
-  private static writeToShareDir(context: common.UIAbilityContext, url: string, body: ArrayBuffer): string | undefined {
-    if (body.byteLength === 0 || body.byteLength > MAX_IMAGE_BYTES) {
-      Log.i(`${LOG_TAG} download rejected bytes=${body.byteLength}`);
-      return undefined;
-    }
+  private static writeToShareDir(context: common.UIAbilityContext, body: ArrayBuffer): string | undefined {
+    if (body.byteLength < 12 || body.byteLength > MAX_IMAGE_BYTES) return undefined;
+    const first = new Uint8Array(body, 0, 1)[0];
+    const suffix = first === 137 ? 'png' : first === 255 ? 'jpg' : first === 71 ? 'gif' : first === 82 ? 'webp' : '';
+    if (!suffix) return undefined;
     let file: fs.File | undefined = undefined;
     let path: string = '';
-    let complete: boolean = false;
+    let opened = false;
+    let complete = false;
     try {
-      const dir: string = ImageShareService.prepareDir(context);
-      path = `${dir}/${ImageShareService.fileNameOf(url)}`;
-      file = fs.openSync(path, fs.OpenMode.CREATE | fs.OpenMode.READ_WRITE | fs.OpenMode.TRUNC);
-      // 短写须继续写剩余字节；失败时不向系统分享面板交付半张图片。
-      let offset: number = 0;
+      const dir = ImageShareService.prepareDir(context, body.byteLength);
+      if (!dir) return undefined;
+      path = `${dir}/${util.generateRandomUUID()}.${suffix}`;
+      if (fs.accessSync(path)) return undefined;
+      file = fs.openSync(path, fs.OpenMode.CREATE | fs.OpenMode.READ_WRITE);
+      opened = true;
+      let offset = 0;
       while (offset < body.byteLength) {
         const written = fs.writeSync(file.fd, offset === 0 ? body : body.slice(offset));
-        if (written <= 0) return undefined;
+        if (!Number.isSafeInteger(written) || written <= 0 || written > body.byteLength - offset) return undefined;
         offset += written;
       }
+      fs.fsyncSync(file.fd);
+      const finished = file;
+      file = undefined;
+      fs.closeSync(finished);
       complete = true;
-      Log.i(`${LOG_TAG} downloaded bytes=${body.byteLength}`);
       return path;
-    } catch (err) {
-      const error: BusinessError = err as BusinessError;
-      Log.i(`${LOG_TAG} write error code=${error.code}`);
+    } catch (_) {
+      Log.i(`${LOG_TAG} share storage failed`);
       return undefined;
     } finally {
       if (file) {
-        try {
-          fs.closeSync(file);
-        } catch (err) {
-          Log.e(`${LOG_TAG} close failed: ${JSON.stringify(err)}`);
-        }
-        if (!complete) {
-          try { fs.unlinkSync(path); } catch (_) { Log.w(`${LOG_TAG} incomplete share cleanup failed`); }
-        }
+        try { fs.closeSync(file); } catch (_) { Log.w(`${LOG_TAG} close failed`); }
       }
+      if (opened && !complete) ImageShareService.discard(path);
     }
   }
 
-  private static async downloadViaHttp(context: common.UIAbilityContext, url: string): Promise<string | undefined> {
-    const request: http.HttpRequest = http.createHttp();
-    try {
-      request.enableAutoCookie(false);
-      const response: http.HttpResponse = await request.request(url, {
-        maxLimit: MAX_IMAGE_BYTES,
-        method: http.RequestMethod.GET,
-        connectTimeout: REQUEST_TIMEOUT_MS,
-        readTimeout: REQUEST_TIMEOUT_MS,
-        expectDataType: http.HttpDataType.ARRAY_BUFFER
-      });
-      if (response.responseCode !== http.ResponseCode.OK) {
-        Log.i(`${LOG_TAG} download failed code=${response.responseCode}`);
-        return undefined;
-      }
-      return ImageShareService.writeToShareDir(context, url, response.result as ArrayBuffer);
-    } catch (err) {
-      const error: BusinessError = err as BusinessError;
-      Log.i(`${LOG_TAG} download error code=${error.code}`);
-      return undefined;
-    } finally {
-      request.destroy();
-    }
+  private static discard(path: string): void {
+    try { fs.unlinkSync(path); } catch (_) { Log.w(`${LOG_TAG} share cleanup failed`); }
   }
 
   private static async present(context: common.UIAbilityContext, path: string, title: string): Promise<boolean> {
     try {
       const record: systemShare.SharedRecord = {
-        utd: ImageShareService.utdOf(path),
+        utd: UTD_BY_SUFFIX[path.substring(path.lastIndexOf('.') + 1)],
         uri: fileUri.getUriFromPath(path),
         title: title
       };
@@ -203,58 +134,27 @@ export class ImageShareService {
     }
   }
 
-  // 建目录并清空历史中转件:上一次分享早已完成,留着只会白占缓存。
-  private static prepareDir(context: common.UIAbilityContext): string {
-    const dir: string = `${context.cacheDir}/${SHARE_DIR_NAME}`;
+  // 面板 show 返回时接收方不一定读完。近期文件保留一段时间，超预算不覆盖其他面板的图片。
+  private static prepareDir(context: common.UIAbilityContext, bytes: number): string | undefined {
     try {
-      if (fs.accessSync(dir)) {
-        const stale: string[] = fs.listFileSync(dir);
-        for (let i: number = 0; i < stale.length; i++) {
-          try {
-            fs.unlinkSync(`${dir}/${stale[i]}`);
-          } catch (err) {
-            Log.e(`${LOG_TAG} unlink stale failed: ${JSON.stringify(err)}`);
-          }
+      const dir = `${context.cacheDir}/${SHARE_DIR_NAME}`;
+      if (!fs.accessSync(dir)) fs.mkdirSync(dir);
+      let count = 0;
+      let total = bytes;
+      const cutoff = Date.now() - SHARE_TTL_MS;
+      for (const name of fs.listFileSync(dir)) {
+        const path = `${dir}/${name}`;
+        const stat = fs.statSync(path);
+        if (stat.mtime * 1000 < cutoff) {
+          ImageShareService.discard(path);
+          if (!fs.accessSync(path)) continue;
         }
-        return dir;
+        total += stat.size;
+        count++;
       }
-      fs.mkdirSync(dir);
-    } catch (err) {
-      Log.e(`${LOG_TAG} prepare dir failed: ${JSON.stringify(err)}`);
+      return total <= MAX_DIR_BYTES && count < 64 ? dir : undefined;
+    } catch (_) {
+      return undefined;
     }
-    return dir;
-  }
-
-  // 文件名取 URL 末段(去掉 query/fragment),脏字符换成下划线;没有可用扩展名时补 .jpg,
-  // 否则部分接收方按扩展名认类型会拿不准。
-  private static fileNameOf(url: string): string {
-    let tail: string = url;
-    const query: number = tail.indexOf('?');
-    if (query >= 0) {
-      tail = tail.substring(0, query);
-    }
-    const hash: number = tail.indexOf('#');
-    if (hash >= 0) {
-      tail = tail.substring(0, hash);
-    }
-    const slash: number = tail.lastIndexOf('/');
-    if (slash >= 0) {
-      tail = tail.substring(slash + 1);
-    }
-    tail = tail.replace(/[^A-Za-z0-9._-]/g, '_');
-    if (tail.length === 0) {
-      tail = 'image';
-    }
-    if (tail.indexOf('.') < 0) {
-      tail = `${tail}.jpg`;
-    }
-    return tail;
-  }
-
-  // 扩展名 → MIME 复用 DownloadService 的表,再映射到 UTD;认不出的一律 general.image。
-  private static utdOf(path: string): string {
-    const mime: string = DownloadService.mimeOf(path);
-    const mapped: string | undefined = UTD_BY_MIME[mime];
-    return mapped !== undefined ? mapped : utd.UniformDataType.IMAGE;
   }
 }

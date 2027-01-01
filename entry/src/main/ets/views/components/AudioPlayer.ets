@@ -4,35 +4,31 @@ import { BusinessError } from '@kit.BasicServicesKit';
 import { fileIo as fs } from '@kit.CoreFileKit';
 import { MediaPlaybackCoordinator } from '../../services/content/MediaPlaybackCoordinator';
 import { MediaSource } from '../../services/content/MediaSource';
-import { AppConstants } from '../../common/constants/AppConstants';
+import { WebAddress } from '../../services/content/WebAddress';
 import { BRAND_BLUE, ON_DARK_FG } from '../../common/theme/Palette';
 
 const LOG_TAG: string = '[ArkDO][AudioPlayer]';
 
-// 直连外站媒体时补的浏览器请求头:第三方文件床常按 UA/Referer 防盗链挡非浏览器客户端(浏览器里能放、
-// 原生 AVPlayer 默认 UA/无 Referer 就被 403)。补上浏览器 UA + linux.do Referer 以过盾。
-const REMOTE_MEDIA_UA: string =
-  'Mozilla/5.0 (Linux; Android 13; HarmonyOS) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36';
-
 // 帖子内联音频播放条。首次点播放时才惰性创建 AVPlayer(一个长帖可能有很多条音频,不提前占资源)。
-// 媒体源分两类:linux.do 自家上传件(/uploads/short-url/*.xz,302 到跨源 CDN 且 CF 挡非浏览器,AVPlayer/http/fetch
-// 都拿不到)须先经 onResolveMedia(→ bridge.downloadMedia via host webview 下载委托)下到沙箱、再用 fdSrc 播本地;
-// 外站公开直链(第三方文件床等)是普通 mp3,直接 avPlayer.url 流式播放,不走下载委托(见 MediaSource)。
-// 组件销毁时释放 player 并关闭文件句柄(仅本地播放路径持有)。
+// 所有源均经受控原生下载器处理，再用 fdSrc 播放本地文件；不支持的源由用户手动打开应用内网页。
+// 组件销毁时释放 player 并关闭文件句柄。
 @Component
 export struct AudioPlayer {
   src: string = '';
-  // 把媒体 URL 交给页面(经 bridge 的下载委托)下到沙箱,返回本地文件路径。
+  // 把媒体 URL 交给页面的受控原生下载器，返回已提交的本地文件路径。
   onResolveMedia: (url: string) => Promise<string> = () => Promise.reject(new Error('媒体下载未接入'));
+  onOpenSource: (url: string) => void = () => {};
   private player?: media.AVPlayer;
   // 播本地文件用的文件句柄(fdSrc),释放时须一并 close。
   private mediaFile?: fs.File;
   // idle=未开始 / loading=创建+准备中 / playing / paused / error。
   @State private status: string = 'idle';
+  @State private failureHint: string = '';
   @State private currentMs: number = 0;
   @State private durationMs: number = 0;
   // 拖动进度条期间暂停 timeUpdate 回写,避免滑块与播放头打架。
   @State private seeking: boolean = false;
+  private beforeSeekMs: number = 0;
   // 全局播放协调器分配的 id:开始播放时通知其它播放器停止;收到他人开始则自己停。
   private coordinatorId: number = 0;
 
@@ -88,6 +84,8 @@ export struct AudioPlayer {
       .height(40)
       .borderRadius(20)
       .backgroundColor(this.status === 'error' ? '#DC2626' : BRAND_BLUE)
+      .accessibilityText(this.status === 'error' ? '重试播放' : this.status === 'playing' ? '暂停音频' :
+        this.status === 'loading' ? '音频加载中' : '播放音频')
       .onClick(() => {
         this.onPrimaryTap();
       })
@@ -119,6 +117,20 @@ export struct AudioPlayer {
             .fontColor($r('app.color.text_secondary'))
         }
         .width('100%')
+
+        if (this.status === 'error') {
+          Text(this.failureHint)
+            .fontSize(12)
+            .fontColor($r('app.color.text_secondary'))
+            .margin({ top: 4 })
+          Button('在应用内查看')
+            .fontSize(12)
+            .height(28)
+            .margin({ top: 4 })
+            .onClick(() => {
+              this.openSource();
+            })
+        }
       }
       .layoutWeight(1)
       .margin({ left: 12 })
@@ -139,6 +151,11 @@ export struct AudioPlayer {
       this.pause();
       return;
     }
+    if (!canIUse('SystemCapability.Multimedia.Media.Core') || !canIUse('SystemCapability.Multimedia.Media.AVPlayer')) {
+      this.failureHint = '此设备不支持音频播放';
+      this.status = 'error';
+      return;
+    }
     // 本播放器开始/恢复播放前,先让其它播放器停下。
     MediaPlaybackCoordinator.notifyStarted(this.coordinatorId);
     if (this.status === 'paused' && this.player) {
@@ -148,8 +165,13 @@ export struct AudioPlayer {
     this.startPlayback();
   }
 
-  // linux.do 上传件:先下载到沙箱(http 带 cookie 跟 302 过 CF)再用 fdSrc 播本地;外站直链:直接 avPlayer.url
-  // 流式播放。两条路都进 bindEvents 的 initialized→prepared→playing 状态机。
+  private openSource(): void {
+    if (this.coordinatorId === 0) return;
+    const address: string | undefined = WebAddress.resolve(this.src);
+    if (address) this.onOpenSource(address);
+  }
+
+  // 先完成受控原生下载，校验本地路径后才分配播放器与文件句柄。
   private async startPlayback(): Promise<void> {
     if (this.src.length === 0) {
       return;
@@ -157,38 +179,40 @@ export struct AudioPlayer {
     // 注册号只在本次挂载有效。正在下载或创建时可能已经离帖，不能再占用文件和播放器。
     const owner: number = this.coordinatorId;
     this.status = 'loading';
+    this.failureHint = '';
     this.currentMs = 0;
     this.durationMs = 0;
     this.seeking = false;
     try {
-      const local: boolean = MediaSource.needsDownloadBridge(this.src);
-      const source: string = local ? await this.onResolveMedia(this.src) : this.src;
+      const source: string = await this.onResolveMedia(this.src);
       if (owner !== this.coordinatorId) {
         return;
       }
-      const avPlayer: media.AVPlayer = await media.createAVPlayer();
+      if (!MediaSource.isLocalFile(source)) {
+        throw new Error('invalid local media file');
+      }
+      const avPlayer: media.AVPlayer = await this.createPlayer();
       if (owner !== this.coordinatorId) {
         this.disposePlayer(avPlayer);
         return;
       }
       this.player = avPlayer;
       this.bindEvents(avPlayer);
-      if (local) {
-        const file: fs.File = fs.openSync(source, fs.OpenMode.READ_ONLY);
-        this.mediaFile = file;
-        avPlayer.fdSrc = { fd: file.fd };
-      } else {
-        const headers: Record<string, string> = {
-          'User-Agent': REMOTE_MEDIA_UA,
-          'Referer': AppConstants.BASE_URL
-        };
-        avPlayer.setMediaSource(media.createMediaSourceWithUrl(source, headers));
-      }
+      const file: fs.File = fs.openSync(source, fs.OpenMode.READ_ONLY);
+      this.mediaFile = file;
+      avPlayer.fdSrc = { fd: file.fd };
     } catch (error) {
       if (owner === this.coordinatorId) {
         this.handleError('start playback failed', error);
       }
     }
+  }
+
+  private async createPlayer(): Promise<media.AVPlayer> {
+    if (canIUse('SystemCapability.Multimedia.Media.Core') && canIUse('SystemCapability.Multimedia.Media.AVPlayer')) {
+      return media.createAVPlayer();
+    }
+    throw new Error('此设备不支持音频播放');
   }
 
   private bindEvents(avPlayer: media.AVPlayer): void {
@@ -260,17 +284,25 @@ export struct AudioPlayer {
   }
 
   private onSliderChange(value: number, mode: SliderChangeMode): void {
-    if (this.durationMs <= 0) {
+    if (this.durationMs <= 0 || !Number.isFinite(value)) {
       return;
     }
-    const target: number = Math.round((value / 100) * this.durationMs);
+    const target: number = Math.round((Math.max(0, Math.min(100, value)) / 100) * this.durationMs);
     if (mode === SliderChangeMode.Begin || mode === SliderChangeMode.Moving) {
+      if (!this.seeking) this.beforeSeekMs = this.currentMs;
       this.seeking = true;
       this.currentMs = target;
     } else {
+      if (this.seeking) this.currentMs = this.beforeSeekMs;
       this.seeking = false;
-      if (this.player && (this.status === 'playing' || this.status === 'paused')) {
-        this.player.seek(target, media.SeekMode.SEEK_CLOSEST);
+      if (this.player && (this.status === 'playing' || this.status === 'paused') &&
+        canIUse('SystemCapability.Multimedia.Media.Core') && canIUse('SystemCapability.Multimedia.Media.AVPlayer')) {
+        try {
+          this.player.seek(target, media.SeekMode.SEEK_CLOSEST);
+          this.currentMs = target;
+        } catch (_) {
+          Log.e(`${LOG_TAG} seek failed`);
+        }
       }
     }
   }
@@ -281,8 +313,9 @@ export struct AudioPlayer {
     }
     const err: BusinessError = error as BusinessError;
     const code: number | undefined = err ? err.code : undefined;
-    Log.e(`${LOG_TAG} ${context}: code=${code}`);
+    Log.e(`${LOG_TAG} ${context}: code=${Number.isInteger(code) ? code : 'unknown'}`);
     this.releasePlayer();
+    this.failureHint = MediaSource.failureHint(error, '播放失败，点左侧按钮重试');
     this.status = 'error';
   }
 
@@ -306,7 +339,7 @@ export struct AudioPlayer {
       try {
         fs.closeSync(file);
       } catch (error) {
-        Log.e(`${LOG_TAG} close media file failed: ${JSON.stringify(error)}`);
+        Log.e(`${LOG_TAG} close media file failed`);
       }
     }
   }

@@ -281,15 +281,24 @@ export default function cookedHtmlParserTest() {
       expect(rows[0].cells[0].inlines[0].text).assertEqual('A');
     });
 
-    // UNSUPPORTED 通道本身仍在用(iframe 类嵌入等),继续覆盖:占位块要带类型名与正文摘要。
-    it('marksUnsupportedDiscourseBlocksAsTodo', 0, () => {
-      const html: string = '<iframe src="https://www.youtube.com/embed/abc">B</iframe>';
-
+    it('rendersFrameAsOneboxOpeningOnlyItsValidatedLink', 0, () => {
+      const html: string = '<iframe src="https://www.youtube.com/embed/abc" title="演示视频">B</iframe>';
       const blocks: RichBlock[] = CookedHtmlParser.parse(html);
 
       expect(blocks.length).assertEqual(1);
+      expect(blocks[0].type).assertEqual(RichBlockType.ONEBOX);
+      expect(blocks[0].href).assertEqual('https://www.youtube.com/embed/abc');
+      expect(blocks[0].domain).assertEqual('www.youtube.com');
+      expect(blocks[0].title).assertEqual('演示视频');
+    });
+
+    it('keepsInvalidFrameNonInteractive', 0, () => {
+      const blocks: RichBlock[] = CookedHtmlParser.parse('<iframe src="data:text/plain,hello"></iframe>');
+
+      expect(blocks.length).assertEqual(1);
       expect(blocks[0].type).assertEqual(RichBlockType.UNSUPPORTED);
-      expect(blocks[0].unsupportedKind).assertEqual('视频/嵌入内容');
+      expect(blocks[0].unsupportedKind).assertEqual('嵌入内容');
+      expect(blocks[0].href === undefined).assertTrue();
     });
 
     it('parsesAudioIntoAudioBlockWithResolvedSource', 0, () => {

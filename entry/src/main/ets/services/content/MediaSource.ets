@@ -1,35 +1,27 @@
-import { AppConstants } from '../../common/constants/AppConstants';
-
-// 帖子媒体源分流。linux.do 自家上传件(/uploads/short-url/*.xz)被 CF 挡且 302 到跨源 CDN,AVPlayer/http
-// 都拿不到字节,唯有 host webview 下载委托能过盾,须先下到沙箱再播;其余外站绝对直链(第三方文件床等)
-// 是普通公开文件,AVPlayer / Video 组件直接喂 URL 流式播放即可,不必也不该走下载委托(会因跨源无上下文而挂死)。
+// 播放器只消费受控下载器已提交的本地文件，绝不自行发起网络请求。
 export class MediaSource {
-  // 该媒体 URL 是否需要走 host webview 下载委托过盾。判定:属于 linux.do 源(与 BASE_URL 同域)才需要;
-  // 其它绝对 http(s) URL 直连。空串或相对路径 / 其它 scheme 一律按需要过盾处理——相对路径几乎只可能是
-  // linux.do 自家资源,保守走下载委托更安全。
-  static needsDownloadBridge(url: string): boolean {
-    const src: string = url ? url.trim() : '';
-    if (src.length === 0) {
-      return true;
+  static readonly STORAGE: string = '文件保存失败，请检查存储空间';
+  static readonly CACHE_READ: string = '无法读取媒体缓存，请稍后重试';
+  static readonly CACHE_FULL: string = '媒体缓存已满，请重启应用后重试';
+  static readonly BUSY: string = '正在下载其他文件，请稍后重试';
+  static readonly DNS: string = '域名解析失败，请检查 DoH 设置';
+  static readonly VERIFY: string = '请先完成站点验证，再重试';
+
+  // 只显示应用内定义的提示，文件路径、请求地址及 SDK 异常均不进入界面。
+  static failureHint(error: Object, fallback: string): string {
+    const message = (error as Error)?.message;
+    for (const hint of [MediaSource.STORAGE, MediaSource.CACHE_READ, MediaSource.CACHE_FULL,
+      MediaSource.BUSY, MediaSource.DNS, MediaSource.VERIFY]) {
+      if (message === hint) return hint;
     }
-    const lower: string = src.toLowerCase();
-    if (lower.startsWith('http://') || lower.startsWith('https://')) {
-      return MediaSource.hostOf(lower) === MediaSource.hostOf(AppConstants.BASE_URL.toLowerCase());
-    }
-    return true;
+    return fallback;
   }
 
-  // 从绝对 URL 抽出主机名(去 scheme、路径与端口),用于同域判定。
-  private static hostOf(url: string): string {
-    const schemeEnd: number = url.indexOf('://');
-    const start: number = schemeEnd >= 0 ? schemeEnd + 3 : 0;
-    let end: number = url.length;
-    const slash: number = url.indexOf('/', start);
-    if (slash >= 0) {
-      end = slash;
+  static isLocalFile(path: string): boolean {
+    if (path.length < 2 || path.length > 4096 || !path.startsWith('/') ||
+      path.startsWith('//') || path.endsWith('/') || /[\\:?#\u0000-\u001f\u007f]/.test(path)) {
+      return false;
     }
-    const authority: string = url.substring(start, end);
-    const colon: number = authority.indexOf(':');
-    return colon >= 0 ? authority.substring(0, colon) : authority;
+    return !path.split('/').some((part: string) => part === '.' || part === '..');
   }
 }

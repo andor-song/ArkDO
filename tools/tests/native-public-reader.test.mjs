@@ -14,10 +14,10 @@ function fixture() {
     };
   } };
   const f = uiFixture({ http, url: { URL: { parseURL: address => new URL(address) } }, LINUX_DO_HOST: 'linux.do', AppConstants: { BASE_URL: 'https://linux.do' } });
-  for (const path of ['network/NetworkTypes', 'network/NetworkResults', 'content/HtmlContentUtils',
+  for (const path of ['network/NetworkTypes', 'network/ChallengeDetector', 'network/NetworkResults', 'content/HtmlContentUtils',
     'content/html/HtmlLexer', 'content/html/HtmlAttrs', 'content/RichContentTypes', 'content/InlineHtmlParser',
     'credit/RedEnvelopeLink', 'content/WebAddress', 'content/LinkRouter', 'topic/PublicMedia', 'topic/PublicPostText', 'topic/PublicPageValidator',
-    'network/PublicForumPath', 'network/PublicDnsPolicy', 'network/DohResolver', 'network/StrictDohRequest', 'network/PublicJsonRequest', 'topic/PublicTopicReader']) {
+    'network/PublicForumPath', 'network/PublicDnsPolicy', 'network/PublicReadTask', 'network/DohResolver', 'network/StrictDohRequest', 'network/PublicJsonRequest', 'topic/PublicTopicReader']) {
     f.load(`services/${path}`);
   }
   f.run('DohResolver.prototype.resolve = async () => []');
@@ -40,9 +40,9 @@ function checkFixture() {
   Object.assign(s.f.context, { DohProfiles: { publicReadDns: () => s.settings.dns }, CARD_GAP: 8, CARD_PADDING: 12,
     DohManager: { setMode() {}, setEnabled() {}, setActive() {} } });
   const page = s.f.run(`new class Page { ${['ForumCheck', 'checkForum', 'resetForumCheck', 'aboutToDisappear',
-    'setMode', 'toggleEnabled', 'selectServer'].map(name => lower(method(source, name))).join('\n')} }()`);
-  Object.assign(page, { accent: {}, rows: [], forumChecking: false, forumResult: '', hostContext: () => ({}),
-    onDohApplied() {}, refreshSiteScope() {}, showToast() {} });
+    'cancelSpeedJobs', 'setMode', 'toggleEnabled', 'selectServer'].map(name => lower(method(source, name))).join('\n')} }()`);
+  Object.assign(page, { accent: {}, rows: [], speedJobs: new Map(), forumChecking: false, forumResult: '', hostContext: () => ({}),
+    onDohApplied() {}, refreshSiteScope() {}, reload() {}, showToast() {} });
   const render = () => { s.f.nodes.length = 0; page.ForumCheck(); return s.f.nodes; };
   return { ...s, page, render };
 }
@@ -91,7 +91,7 @@ test('public list, topic and subsequent posts use only local GETs with no shared
   for (const { cookie, options, destroyed } of requests) {
     assert.equal(cookie, false); assert.equal(destroyed, 1);
     assert.equal(options.method, 'GET'); assert.deepEqual(Object.keys(options.header), ['Accept']);
-    assert.equal(options.maxRedirects, 0); assert.equal(options.usingCache, false);
+    assert.equal(options.maxRedirects, 0); assert.equal(options.usingCache, false); assert.equal(options.usingProxy, false);
     assert.ok(options.maxLimit > 0 && options.readTimeout > 0 && options.connectTimeout > 0);
   }
 });
@@ -345,7 +345,7 @@ test('guest posts retain readable styled runs and only safe cross-topic IDs, not
   assert.match(row.text, /看这里 提示\n  a < b 相关话题 :smile:/);
   assert.equal(row.runs.find(r => r.bold).text, '这里'); assert.equal(row.runs.find(r => r.italic).text, '提示');
   assert.equal(row.runs.find(r => r.code).text, '  a < b');
-  assert.deepEqual([...row.runs.filter(r => r.topicId).map(r => r.topicId)], [73]);
+  assert.deepEqual([...row.runs.filter(r => r.topicId).map(r => [r.topicId, r.floor])], [[73, undefined], [99, 33]]);
   assert.doesNotMatch(JSON.stringify(row), /private|ref=reader|other\.test|src=|href=/);
   assert.equal(requests.length, 1);
 });
@@ -386,4 +386,118 @@ test('guest media ignores code, spoilers, external images and attachment targets
     const row = (await reader.replies(42, [88])).data[0];
     assert.equal(row.avatar, undefined); assert.equal(row.runs.filter(r => r.photo).length, cooked === img.repeat(12) ? 8 : 0);
   }
+});
+
+test('guest mixed search keeps title-only hits and pairs each snippet with its first ranked public floor', async () => {
+  const { reader, respond, requests } = fixture();
+  respond({ topics: [topic, { ...topic, id: 43 }, { ...topic, id: 44 }, { ...topic, id: 45 }],
+    posts: [{ id: 1, topic_id: 43, post_number: 12, blurb: '早期' }, { id: 2, topic_id: 43, post_number: 92, blurb: '<b>命中</b>' },
+      { id: 3, topic_id: 45, post_number: -4 }, { id: 4, topic_id: 95, post_number: 7 }],
+    grouped_search_result: { post_ids: [2, 3, 1, 4] } });
+  const { data } = await reader.search('搜索', 1);
+  assert.deepEqual(Array.from(data.topics, t => [t.id, t.hitFloor, t.blurb]), [
+    [43, 92, '命中'], [45, undefined, undefined], [42, undefined, undefined], [44, undefined, undefined]
+  ]);
+  assert.equal(requests.length, 1);
+});
+
+test('guest floor lookup uses one scoped GET and refuses wrong topics, wrong floors and malformed IDs', async () => {
+  const { reader, respond, requests } = fixture();
+  for (const invalid of [0, -1, 1.5, '1', NaN, 1e18]) {
+    assert.equal((await reader.floor(42, invalid)).success, false);
+    assert.equal((await reader.floor(invalid, 1)).success, false);
+  }
+  assert.equal(requests.length, 0);
+  respond(post);
+  const result = await reader.floor(42, 1);
+  assert.equal(result.data.text, 'Hello & 你好\n第二段');
+  assert.equal(requests[0].url, 'https://linux.do/posts/by_number/42/1');
+  assert.equal(requests[0].cookie, false);
+  assert.equal(requests[0].options.method, 'GET');
+  for (const invalid of [{ topic_id: 99 }, { topic_id: undefined }, { post_number: 2 }, { id: 0 }, { cooked: null }]) {
+    respond({ ...post, ...invalid });
+    assert.equal((await reader.floor(42, 1)).success, false);
+  }
+});
+
+function floorFixture(topicId = 42) {
+  const fx = pageFixture(topicId), src = readEts('views/pages/PublicReaderPage');
+  const Reader = fx.f.run('PublicTopicReader');
+  const methods = ['showFloor', 'fetchFloor', 'closeFloor', 'TopicRow', 'FloorLookup', 'FloorSheet', 'InlineRun'];
+  const View = fx.f.run('class View { ' + methods.map(name => lower(method(src, name))).join('\n') + ' }; View');
+  Object.setPrototypeOf(View.prototype, Object.getPrototypeOf(fx.page));
+  Object.setPrototypeOf(fx.page, View.prototype);
+  Object.assign(fx.page, { floorReader: new Reader(() => ''), floorEpoch: 0, floorOpen: false, floorBusy: false,
+    floorInput: '', accent: { color: 'ink', fill: 'accent' }, getUIContext: () => ({ getFocusController: () => ({ clearFocus() {} }) }) });
+  Object.assign(fx.f.context, { CARD_PADDING: 12, PAGE_MARGIN: 16, Span: fx.f.component('Span'), TextDecorationType: {}, FontStyle: {}, TextInput: fx.f.component('TextInput'),
+    EnterKeyType: { Done: 1 }, InputType: { Number: 2 } });
+  fx.f.load('common/theme/TopicListStylePrefs');
+  return fx;
+}
+
+test('direct guest floor preview reuses loaded posts and never consumes pages or replaces reading state', async () => {
+  const { page, respond, requests, f } = floorFixture();
+  respond({ ...topic, post_stream: { posts: [post], stream: [88, 89] } });
+  await page.load(true);
+  const cursor = page.remaining, rows = page.posts;
+  page.FloorLookup();
+  const input = f.nodes.find(n => n.name === 'TextInput');
+  input.props.onChange('1'); input.props.onSubmit();
+  assert.equal(page.floorOpen, true); assert.equal(page.floorPost, rows[0]); assert.equal(requests.length, 1);
+  page.closeFloor();
+  respond({ ...post, id: 89, post_number: 10 }); await page.showFloor(42, 10);
+  assert.equal(page.floorPost.floor, 10); assert.equal(requests.length, 2);
+  assert.equal(page.remaining, cursor); assert.equal(page.posts, rows); assert.equal(page.more, true);
+  page.closeFloor();
+  respond({ post_stream: { posts: [{ ...post, id: 89, post_number: 10 }] } }); await page.load(false);
+  assert.deepEqual(Array.from(page.posts, p => p.floor), [1, 10]);
+});
+
+test('the guest search preview button opens its match without navigating, supports retry, and ignores old responses', async () => {
+  const { f, page, respond, requests, queue } = floorFixture(0);
+  page.searchTerm = '命中';
+  const opened = [];
+  page.onTopic = id => opened.push(id);
+  const hit = { ...topic, count: 42, hitFloor: 29, blurb: '命中' };
+  page.TopicRow(hit);
+  const button = f.nodes.find(n => n.name === 'Button' && n.args[0].includes('29'));
+  respond({}, 404); button.props.onClick(); await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(opened, []); assert.equal(page.floorOpen, true); assert.ok(page.floorError);
+  assert.equal(requests[0].url, 'https://linux.do/posts/by_number/42/29');
+  page.FloorSheet();
+  const retry = f.nodes.find(n => n.name === 'Button' && n.args[0] === '重试');
+  let resolveOld;
+  queue.push(() => new Promise(resolve => { resolveOld = resolve; }));
+  retry.props.onClick(); retry.props.onClick(); assert.equal(requests.length, 2);
+  page.closeFloor(); assert.equal(requests[1].destroyed, 1);
+  respond({ ...post, id: 100, post_number: 40 }); await page.showFloor(42, 40);
+  resolveOld({ responseCode: 503 }); await new Promise(resolve => setImmediate(resolve));
+  assert.equal(page.floorPost.floor, 40); assert.equal(page.floorError, '');
+  page.closeFloor();
+  let finish;
+  queue.push(() => new Promise(resolve => { finish = resolve; }));
+  const pending = page.showFloor(42, 7); page.aboutToDisappear();
+  assert.equal(requests.at(-1).destroyed, 1);
+  finish({ responseCode: 404 }); await pending;
+  assert.equal(page.floorOpen, false); assert.equal(page.floorPost, undefined); assert.equal(page.floorError, '');
+});
+
+test('guest reply links use the exact topic and floor without changing the reading stack', async () => {
+  const { f, page, respond, requests } = floorFixture();
+  const cooked = '<a href="/t/42/7">第七楼</a> <a href="/t/demo/55/4">另一帖</a>' +
+    '<a href="/t/99/8?filter=summary">带条件</a> <a href="https://else.test/t/42/2">外站</a>';
+  respond({ ...topic, post_stream: { posts: [{ ...post, cooked }, { ...post, id: 92, post_number: 7 }] } });
+  await page.load(true);
+  const runs = page.posts[0].runs.filter(r => r.topicId);
+  assert.deepEqual(Array.from(runs, r => [r.topicId, r.floor]), [[42, 7], [55, 4]]);
+  const open = run => {
+    page.InlineRun(run);
+    f.nodes.at(-1).props.onClick();
+  };
+  open(runs[0]); assert.equal(page.floorPost.floor, 7); assert.equal(requests.length, 1);
+  respond({ ...post, id: 91, topic_id: 55, post_number: 4 });
+  open(runs[1]); await new Promise(resolve => setImmediate(resolve));
+  assert.equal(page.floorPost.id, 91); assert.equal(page.topicId, 42);
+  assert.equal(requests.at(-1).url, 'https://linux.do/posts/by_number/55/4');
+  page.closeFloor(); assert.equal(page.posts.length, 2);
 });

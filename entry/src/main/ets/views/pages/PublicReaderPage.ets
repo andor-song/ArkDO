@@ -47,6 +47,15 @@ export struct PublicReaderPage {
   @State private loading: boolean = false;
   @State private more: boolean = false;
   @State private message: string = '';
+  @State private floorInput: string = '';
+  @State private floorOpen: boolean = false;
+  @State private floorBusy: boolean = false;
+  @State private floorError: string = '';
+  @State private floorPost?: PublicPost = undefined;
+  @State private floorNumber: number = 0;
+  private floorTopic: number = 0;
+  private floorEpoch: number = 0;
+  private floorReader?: PublicTopicReader;
   private scroller: Scroller = new Scroller();
   private reader?: PublicTopicReader;
   private pictures?: PublicImageLoader;
@@ -60,13 +69,20 @@ export struct PublicReaderPage {
     const context = this.getUIContext().getHostContext();
     const dns = (): PublicDnsPolicy => context ? DohProfiles.publicReadDns(context) : undefined;
     this.reader = new PublicTopicReader(dns);
-    if (this.topicId) this.pictures = new PublicImageLoader(dns);
+    if (this.topicId || this.searchTerm) {
+      this.pictures = new PublicImageLoader(dns);
+      this.floorReader = new PublicTopicReader(dns);
+    }
     this.load(true);
   }
 
   aboutToDisappear(): void {
     this.epoch++;
     this.reader?.cancel();
+    if (this.floorReader) {
+      this.closeFloor();
+      this.floorReader = undefined;
+    }
     this.pictures?.dispose();
     this.pictures = undefined;
     this.reader = undefined;
@@ -158,6 +174,50 @@ export struct PublicReaderPage {
     this.more = this.remaining.length > 0;
   }
 
+  // 预览使用独立的请求生命周期，保留当前搜索结果、阅读位置和下一批回复游标。
+  private async showFloor(topicId: number, floor: number): Promise<void> {
+    if (!this.floorReader || this.floorBusy || !Number.isSafeInteger(floor) || floor < 1) return;
+    if (this.floorOpen && this.floorTopic === topicId && this.floorNumber === floor) return;
+    this.getUIContext().getFocusController().clearFocus();
+    this.floorTopic = topicId;
+    this.floorNumber = floor;
+    this.floorPost = topicId === this.topicId ?
+      this.posts.find((post: PublicPost): boolean => post.floor === floor) : undefined;
+    this.floorError = '';
+    this.floorOpen = true;
+    if (!this.floorPost) await this.fetchFloor();
+  }
+
+  private async fetchFloor(): Promise<void> {
+    if (!this.floorOpen || this.floorBusy || !this.floorReader) return;
+    const epoch = ++this.floorEpoch;
+    this.floorBusy = true;
+    this.floorError = '';
+    try {
+      const result = await this.floorReader.floor(this.floorTopic, this.floorNumber);
+      if (epoch !== this.floorEpoch) return;
+      if (result.success && result.data) {
+        this.floorPost = result.data;
+      } else {
+        this.floorError = result.statusCode === 404 ? '该楼层不存在或未公开。' :
+          (result.error?.userReason || '无法加载此楼层。');
+      }
+    } catch (_) {
+      if (epoch === this.floorEpoch) this.floorError = '无法加载此楼层。';
+    } finally {
+      if (epoch === this.floorEpoch) this.floorBusy = false;
+    }
+  }
+
+  private closeFloor(): void {
+    this.floorEpoch++;
+    this.floorReader?.cancel();
+    this.floorOpen = false;
+    this.floorBusy = false;
+    this.floorPost = undefined;
+    this.floorError = '';
+  }
+
   private submitSearch(): void {
     const term: string = this.draft.trim();
     if (term && term.length <= PUBLIC_QUERY_LIMIT) {
@@ -198,6 +258,7 @@ export struct PublicReaderPage {
             if (this.title) {
               Text(this.title).fontWeight(FontWeight.Bold).fontSize(readingHeadingFontSize(this.fontSize, 1))
                 .fontColor($r('app.color.text_primary')).width('100%').margin({ bottom: 10 })
+              this.FloorLookup()
             }
           }.padding({ top: 8, left: 4, right: 4 })
         }
@@ -208,25 +269,7 @@ export struct PublicReaderPage {
         }, (topic: PublicTopic) => `topic:${this.revision}:${topic.id}`)
         ForEach(this.posts, (post: PublicPost) => {
           ListItem() {
-            Column({ space: 10 }) {
-              Row({ space: 8 }) {
-                PublicPicture({ loader: this.pictures, url: post.avatar || '', label: post.username, avatar: true })
-                Text(post.username || '匿名').fontSize(14).fontColor(this.accent.color).layoutWeight(1)
-                Text(`#${post.floor}`).fontSize(13).fontColor($r('app.color.text_secondary'))
-              }.width('100%')
-              ForEach(publicBlocks(post.runs, post.text), (block: PublicBlock) => {
-                if (block.photo) {
-                  PublicPicture({ loader: this.pictures, url: block.photo, label: block.label || '图片' })
-                } else {
-                  Text() {
-                    ForEach(block.runs, (run: PublicRun) => {
-                      this.InlineRun(run)
-                    }, (_run: PublicRun, index: number) => `${index}`)
-                  }.fontSize(this.fontSize).lineHeight(readingBodyLineHeight(this.fontSize, this.lineRatio))
-                  .fontColor($r('app.color.text_primary')).copyOption(CopyOptions.InApp).width('100%')
-                }
-              }, (_block: PublicBlock, index: number) => `${index}`)
-            }.width('100%').padding(CARD_PADDING)
+            this.PostCard(post)
           }.borderRadius(CARD_RADIUS).backgroundColor($r('app.color.surface_card'))
         }, (post: PublicPost) => `post:${this.revision}:${post.id}`)
         ListItem() {
@@ -246,6 +289,11 @@ export struct PublicReaderPage {
         backIcon: { icon: $r('sys.symbol.chevron_left'), label: '返回', action: () => { this.onBack(); } }
       }
     })
+    .bindSheet($$this.floorOpen, this.FloorSheet, {
+      height: SheetSize.MEDIUM, detents: [SheetSize.MEDIUM, SheetSize.LARGE],
+      dragBar: true, showClose: true,
+      onDisappear: () => { this.closeFloor(); }
+    })
     .bindToScrollable([this.scroller])
     .titleMode(HdsNavigationTitleMode.MINI).mode(NavigationMode.Stack)
     .ignoreLayoutSafeArea([LayoutSafeAreaType.SYSTEM], [LayoutSafeAreaEdge.TOP, LayoutSafeAreaEdge.BOTTOM])
@@ -253,21 +301,83 @@ export struct PublicReaderPage {
   }
 
   @Builder
-  private TopicRow(topic: PublicTopic) {
-    Row({ space: 12 }) {
-      Column({ space: blurbGap(this.rowPadding) }) {
-        Text(topic.title).fontSize(clampTitleFontSize(this.titleSize)).fontWeight(normalizeTitleFontWeight(this.titleWeight))
-          .lineHeight(titleLineHeight(this.titleSize, this.titleRatio))
-          .fontColor($r('app.color.text_primary')).width('100%')
-        if (topic.blurb) {
-          Text(topic.blurb).fontSize(secondaryFontSize(this.titleSize)).fontColor($r('app.color.text_secondary'))
-            .width('100%').maxLines(3).textOverflow({ overflow: TextOverflow.Ellipsis })
+  private FloorLookup() {
+    Row({ space: 8 }) {
+      TextInput({ text: this.floorInput, placeholder: '输入楼层号' })
+        .type(InputType.Number).enterKeyType(EnterKeyType.Done).maxLength(10)
+        .height(44).layoutWeight(1).fontSize(15).backgroundColor($r('app.color.surface_card'))
+        .onChange((value: string) => { this.floorInput = value; })
+        .onSubmit(() => { this.showFloor(this.topicId, Number(this.floorInput)); })
+      Button('查看楼层').fontSize(15).height(44).backgroundColor(this.accent.fill)
+        .enabled(Number(this.floorInput) > 0)
+        .onClick(() => { this.showFloor(this.topicId, Number(this.floorInput)); })
+    }.width('100%').margin({ bottom: 6 })
+  }
+
+  @Builder
+  private FloorSheet() {
+    Column({ space: 12 }) {
+      Text(`第 ${this.floorNumber} 楼`).fontSize(18).fontWeight(FontWeight.Medium)
+        .fontColor($r('app.color.text_primary')).width('100%').padding({ right: 48 })
+      if (this.floorBusy) {
+        LoadingProgress().width(30).height(30).color(this.accent.color)
+      } else if (this.floorError) {
+        Text(this.floorError).fontSize(15).fontColor($r('app.color.text_secondary'))
+        Button('重试').height(44).backgroundColor(this.accent.fill).onClick(() => { this.fetchFloor(); })
+      } else if (this.floorPost) {
+        Scroll() {
+          this.PostCard(this.floorPost)
+        }.width('100%').layoutWeight(1).align(Alignment.TopStart)
+      }
+    }.width('100%').height('100%').padding({ top: 20, bottom: 24, left: PAGE_MARGIN, right: PAGE_MARGIN })
+  }
+
+  @Builder
+  private PostCard(post: PublicPost) {
+    Column({ space: 10 }) {
+      Row({ space: 8 }) {
+        PublicPicture({ loader: this.pictures, url: post.avatar || '', label: post.username, avatar: true })
+        Text(post.username || '匿名').fontSize(14).fontColor(this.accent.color).layoutWeight(1)
+        Text(`#${post.floor}`).fontSize(13).fontColor($r('app.color.text_secondary'))
+      }.width('100%')
+      ForEach(publicBlocks(post.runs, post.text), (block: PublicBlock) => {
+        if (block.photo) {
+          PublicPicture({ loader: this.pictures, url: block.photo, label: block.label || '图片' })
+        } else {
+          Text() {
+            ForEach(block.runs, (run: PublicRun) => {
+              this.InlineRun(run)
+            }, (_run: PublicRun, index: number) => `${index}`)
+          }.fontSize(this.fontSize).lineHeight(readingBodyLineHeight(this.fontSize, this.lineRatio))
+          .fontColor($r('app.color.text_primary')).copyOption(CopyOptions.InApp).width('100%')
         }
-      }.layoutWeight(1)
-      Text(`${Math.max(0, topic.count - 1)} 回复`).fontSize(unreadBadgeFontSize(this.titleSize))
-        .fontColor($r('app.color.text_secondary'))
-    }.width('100%').padding({ top: clampRowPadding(this.rowPadding) + 7, bottom: clampRowPadding(this.rowPadding) + 7,
-      left: CARD_PADDING, right: CARD_PADDING }).onClick(() => { this.onTopic(topic.id); })
+      }, (_block: PublicBlock, index: number) => `${index}`)
+    }.width('100%').padding(CARD_PADDING)
+  }
+
+  @Builder
+  private TopicRow(topic: PublicTopic) {
+    Column() {
+      Row({ space: 12 }) {
+        Column({ space: blurbGap(this.rowPadding) }) {
+          Text(topic.title).fontSize(clampTitleFontSize(this.titleSize)).fontWeight(normalizeTitleFontWeight(this.titleWeight))
+            .lineHeight(titleLineHeight(this.titleSize, this.titleRatio))
+            .fontColor($r('app.color.text_primary')).width('100%')
+          if (topic.blurb) {
+            Text(topic.blurb).fontSize(secondaryFontSize(this.titleSize)).fontColor($r('app.color.text_secondary'))
+              .width('100%').maxLines(3).textOverflow({ overflow: TextOverflow.Ellipsis })
+          }
+        }.layoutWeight(1)
+        Text(`${Math.max(0, topic.count - 1)} 回复`).fontSize(unreadBadgeFontSize(this.titleSize))
+          .fontColor($r('app.color.text_secondary'))
+      }.width('100%').padding({ top: clampRowPadding(this.rowPadding) + 7, bottom: clampRowPadding(this.rowPadding) + 7,
+        left: CARD_PADDING, right: CARD_PADDING }).onClick(() => { this.onTopic(topic.id); })
+      if (topic.hitFloor) {
+        Button(`查看命中楼层 #${topic.hitFloor}`).height(44).fontSize(14)
+          .backgroundColor(Color.Transparent).fontColor(this.accent.color)
+          .onClick(() => { this.showFloor(topic.id, topic.hitFloor!); })
+      }
+    }.width('100%').alignItems(HorizontalAlign.Start)
   }
 
   @Builder
@@ -277,7 +387,14 @@ export struct PublicReaderPage {
         .fontWeight(run.bold ? FontWeight.Bold : FontWeight.Normal)
         .fontStyle(run.italic ? FontStyle.Italic : FontStyle.Normal)
         .decoration({ type: TextDecorationType.Underline })
-        .onClick(() => { this.onTopic(run.topicId!); })
+        .onClick(() => {
+          if (run.floor) {
+            this.showFloor(run.topicId!, run.floor);
+            return;
+          }
+          if (this.floorOpen) this.closeFloor();
+          this.onTopic(run.topicId!);
+        })
     } else if (run.code) {
       Span(run.text).fontFamily('monospace').fontSize(readingInlineCodeFontSize(this.fontSize))
         .backgroundColor($r('app.color.page_bg_gray'))

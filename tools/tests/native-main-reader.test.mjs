@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { lower, method, readEts, uiFixture } from './helpers/arkui-vm.mjs';
+import { rootSheetDisappear, lower, method, readEts, uiFixture } from './helpers/arkui-vm.mjs';
+import { startupFixture, renderLoginPage } from './helpers/native-root-account.mjs';
 
 const response = (result = '{"topic_list":{"topics":[]}}', responseCode = 200, type = 'application/json') =>
   ({ responseCode, result, header: { 'content-type': type } });
@@ -19,10 +20,10 @@ function fixture() {
   const f = uiFixture({ http, LINUX_DO_HOST: 'linux.do', CurrentSite: state,
     SessionEventBus: { getCurrentVersion: () => state.version }, Log: { i() {} },
     AppConstants: { BASE_URL: 'https://linux.do', HAS_ACTIVE_SITE: true } });
-  for (const file of ['network/NetworkTypes', 'network/NetworkResults', 'topic/PublicMedia', 'topic/PublicPageValidator',
-    'network/PublicForumPath', 'network/PublicDnsPolicy', 'network/DnsWire', 'network/DohResolver', 'network/StrictDohRequest',
+  for (const file of ['network/NetworkTypes', 'network/ChallengeDetector', 'network/NetworkResults', 'topic/PublicMedia', 'topic/PublicPageValidator',
+    'network/PublicForumPath', 'network/PublicDnsPolicy', 'network/DnsWire', 'network/PublicReadTask', 'network/DohResolver', 'network/StrictDohRequest',
     'network/PublicJsonRequest', 'topic/PublicImageLoader', 'network/NativeForumClient',
-    'network/ArkWebNetworkBridge']) f.load('services/' + file);
+    'network/NativeRcpTransport', 'network/NativeAccountReadRoute', 'network/ArkWebNetworkBridge']) f.load('services/' + file);
   const bridge = f.run('new ArkWebNetworkBridge()');
   const Client = f.run('NativeForumClient');
   const client = new Client(() => state.dns);
@@ -58,9 +59,20 @@ test('guest channel rejects writes, alternate origins, malformed paths, session 
     const result = await bridge.getJson(path);
     assert.equal(result.error?.failureKind, 'local_abort', path);
   }
-  for (const method of ['postForm', 'postJson', 'putJson', 'deleteForm', 'putForm', 'getJsonWithHeaders']) {
-    assert.equal((await bridge[method]('/latest.json', '', '')).error?.failureKind, 'local_abort');
+  // These are valid account write routes: a guest lacks authority even when the
+  // route itself is allowlisted. Load and exercise the real native path policy.
+  for (const [name, verb, path, args] of [
+    ['postForm', 'POST', '/bookmarks.json', ['post_id=7']],
+    ['postJson', 'POST', '/posts', ['{"raw":"guest"}']],
+    ['putJson', 'PUT', '/bookmarks/7', []],
+    ['deleteForm', 'DELETE', '/posts/7', ['']],
+    ['putForm', 'PUT', '/t/7.json', ['title=guest']]
+  ]) {
+    assert.equal(f.context.isNativeAccountRead(path, verb), true, `${verb} ${path}`);
+    assert.equal((await bridge[name](path, ...args)).error?.failureKind, 'local_abort', name);
   }
+  assert.equal((await bridge.uploadImage('AQID', 'guest.png', 'image/png')).error?.failureKind, 'local_abort');
+  assert.equal(bridge.getJsonWithHeaders, undefined, 'the arbitrary-header browser escape hatch is retired');
   assert.equal(calls.length, 0); assert.equal(scripts.length, 0);
 });
 
@@ -116,6 +128,82 @@ test('requests straddling a session change cannot join the same transfer', async
   assert.equal((await next).success, true);
 });
 
+const beforeCallback = task => Promise.race([task, new Promise(resolve => setImmediate(() => resolve('pending')))]);
+
+for (const change of ['visible confirmation', 'network change']) {
+  test(`guest reads after ${change} cannot join an older GET, even at capacity`, async () => {
+    const { f, bridge, calls, held } = fixture();
+    const context = f.run('NativeClearanceContext');
+    const previous = [bridge.getJson('/latest.json'), bridge.getJson('/latest.json')];
+    for (let id = 1; id <= 11; id++) previous.push(bridge.getJson(`/t/${id}.json`));
+    assert.equal(calls.length, 12);
+    if (change === 'visible confirmation') {
+      assert.equal(context.accept({ ...context.ticket(), value: 'user-confirmed', userAgent: 'Visible UA' }), true);
+    } else context.networkChanged();
+    const next = bridge.getJson('/latest.json', { notifyChallenge: false });
+    const peer = bridge.getJson('/latest.json');
+    assert.equal(calls.length, 13, 'new context gets one fresh transfer');
+    assert.ok(calls.slice(0, 12).every(call => call.destroyed === 1));
+    assert.equal(calls[12].options.header.Cookie, change === 'visible confirmation' ? 'cf_clearance=user-confirmed' : undefined);
+    for (const read of previous) assert.equal((await beforeCallback(read)).error?.failureKind, 'local_abort');
+    for (const release of held.slice(0, 12)) release(response('{"stale":true}'));
+    await new Promise(resolve => setImmediate(resolve));
+    const late = bridge.getJson('/latest.json');
+    assert.equal(calls.length, 13, 'stale completions must not remove the new GET');
+    held[12](response());
+    for (const read of [next, peer, late]) assert.equal((await read).data, '{"topic_list":{"topics":[]}}');
+    assert.ok(calls.every(call => call.destroyed === 1));
+  });
+}
+
+test('disposing a guest client releases every reader even if SDK completion never arrives', async () => {
+  const { bridge, client, calls } = fixture();
+  const page = bridge.bindAudience(true);
+  const tasks = [bridge.getJson('/latest.json'), page.getJson('/latest.json'), page.getJson('/site.json')];
+  client.dispose(); client.dispose();
+  for (const read of tasks) assert.equal((await beforeCallback(read)).error?.failureKind, 'local_abort');
+  assert.deepEqual(calls.map(call => call.destroyed), [1, 1]);
+});
+
+test('leaving a topic releases its guest GET before the SDK responds; immediate reopen gets a new transfer', async () => {
+  const { bridge, calls, held } = fixture(), old = bridge.bindAudience(true);
+  const first = old.getJson('/t/demo/42.json');
+  old.cancelGuestReads(); old.cancelGuestReads();
+  const next = bridge.bindAudience(true), retry = next.getJson('/t/demo/42.json');
+  assert.deepEqual(calls.map(r => r.destroyed), [1, 0]);
+  assert.equal((await beforeCallback(first)).error?.failureKind, 'local_abort');
+  assert.equal((await beforeCallback(old.getJson('/t/demo/42.json'))).error?.failureKind, 'local_abort');
+  held[0](response('old', 503)); await new Promise(resolve => setImmediate(resolve));
+  const joined = next.getJson('/t/demo/42.json'); assert.equal(calls.length, 2);
+  held[1](response('{"id":42}'));
+  for (const read of [retry, joined]) assert.equal((await read).data, '{"id":42}');
+  next.cancelGuestReads(); assert.deepEqual(calls.map(r => r.destroyed), [1, 1]);
+});
+
+for (const owner of ['other page', 'home']) test(`guest topic leave retains a shared GET for ${owner}`, async () => {
+  const { bridge, calls, held } = fixture(), parent = bridge.bindAudience();
+  const page = parent.bindAudience(true), peer = owner === 'home' ? bridge : parent.bindAudience(true);
+  const reads = [page.getJson('/t/42.json'), page.getJson('/t/42.json')];
+  const other = peer.getJson('/t/42.json'); assert.equal(calls.length, 1);
+  page.cancelGuestReads();
+  for (const task of reads) assert.equal((await beforeCallback(task)).error?.failureKind, 'local_abort');
+  assert.equal(calls[0].destroyed, 0);
+  held[0](response()); assert.ok((await other).success); assert.equal(calls[0].destroyed, 1);
+});
+
+test('guest page exit frees all occupied slots synchronously without rebinding a stale audience', async () => {
+  const { bridge, calls, held, state } = fixture(), page = bridge.bindAudience(true);
+  const reads = Array.from({length: 12}, (_, i) => page.getJson(`/t/${i + 1}.json`));
+  assert.equal((await bridge.getJson('/site.json')).error.failureKind, 'local_abort');
+  page.cancelGuestReads(); const fresh = bridge.getJson('/site.json'); assert.equal(calls.length, 13);
+  assert.ok(calls.slice(0, 12).every(r => r.destroyed === 1));
+  held[12](response()); assert.ok((await fresh).success);
+  for (const task of reads) assert.equal((await beforeCallback(task)).error?.failureKind, 'local_abort');
+  const retained = bridge.bindAudience(); state.version++;
+  assert.equal((await beforeCallback(retained.bindAudience(true).getJson('/site.json'))).error?.failureKind, 'local_abort');
+  assert.equal(calls.length, 13);
+});
+
 test('main guest avatar and body never reuse account pixels or fall back to a URL outside the loader', async () => {
   const { f, bridge, scripts } = fixture();
   f.load('services/network/BridgeImageLoader');
@@ -126,10 +214,11 @@ test('main guest avatar and body never reuse account pixels or fall back to a UR
   images.load = async url => url === 'approved' ? pixel : undefined;
   assert.equal(await cache.load('approved'), pixel); assert.equal(cache.cache.has('approved'), false);
   assert.deepEqual(scripts, []);
-  f.context.AvatarImageCache = { getInstance: () => cache };
-  const avatar = f.run(`new class Avatar { ${method(readEts('views/components/UserAvatar'), 'avatarRoute')}
-    currentAvatarUrl() { return 'https://elsewhere.test/untrusted'; } }()`);
-  assert.equal(avatar.avatarRoute(), 'bridge'); avatar.triedBridge = true; assert.equal(avatar.avatarRoute(), 'none');
+  const {avatar, requests} = avatarFixture(cache);
+  avatar.user = {avatarTemplate:'https://elsewhere.test/untrusted'};
+  avatar.aboutToAppear(); await new Promise(setImmediate);
+  assert.equal(avatar.avatarPicture,undefined); assert.deepEqual(requests,['https://elsewhere.test/untrusted']);
+  assert.equal(cache.cache.has('https://elsewhere.test/untrusted'), false);
   bridge.setPublicClient(undefined); assert.equal(cache.getCached('private'), undefined);
 });
 
@@ -154,77 +243,137 @@ test('guest article pictures use the lazy retryable viewer, external images and 
   assert.ok(f.nodes.some(n=>n.args[0]==='站外图')); assert.ok(f.nodes.some(n=>n.args[0]===':emoji:'));
 });
 
-function rootFixture(entries = []) {
-  const { f, state, bridge, calls } = fixture();
-  const prefs = new Map(entries), events = [];
-  const store = { getSync: (k, d) => prefs.has(k) ? prefs.get(k) : d,
-    putSync: (k, v) => prefs.set(k, v), async flush() {} };
-  Object.assign(f.context, {
-    preferences: { getPreferencesSync: () => store },
-    webview: { WebviewController: { initializeWebEngine: () => events.push('init'), setHttpDns: () => events.push('dns') },
-      SecureDnsMode: { OFF: 0, AUTO: 1, SECURE_ONLY: 2 } },
-    LoginGate: { isLoggedIn: () => state.loggedIn === true },
-    EmojiCatalogService: { ensureLoaded() {} }, RootSheet: { NONE: 0, LOGIN: 1 },
-    WebSessionManager: { getCookiePresenceForUrl() { throw Error('unexpected cookie check'); } }
-  });
-  f.context.SessionEventBus.notifySessionChanged = () => events.push('refresh');
-  for (const file of ['network/DohProfiles', 'network/DohManager', 'session/NativeGuestPolicy']) f.load('services/' + file);
-  const policy = f.run('NativeGuestPolicy'), manager = f.run('DohManager');
-  const source = readEts('views/pages/RootTabPage');
-  const Root = f.run(`class Root { ${['prepareTransport', 'startGuestClient', 'shouldRunSessionWatchdog', 'openLoginPage',
-    'closeLoginPage', 'handleLoginSuccess', 'reloadHostForDoh', 'checkCurrentUser', 'scheduleNetworkSessionRecheck',
-    'handleChallengeRequired', 'handleSessionChanged'].map(n => method(source, n)).join('\n')} }; Root`);
-  const root = Object.assign(new Root(), { activeRoot: true, bridge, hostContext: () => ({}),
-    loadIdentitySnapshot: () => state.snapshot, nativeGuest: false, handledSessionVersion: -1 });
-  bridge.setPublicClient(undefined); bridge.executor = undefined;
-  policy.initialize({}); manager.init({}, true);
-  return { f, root, prefs, state, events, calls, bridge, manager, policy };
+test('visitor session maintenance and DoH changes recreate only native transports, not a Web host', async () => {
+  const f = await startupFixture(null);
+  f.page.prepareTransport();
+  await f.page.nativeSessionTask;
+  assert.ok(f.page.nativeGuest && f.page.isArkWebReady && f.page.hasCheckedSession && f.bridge.canFetch());
+  assert.equal(f.page.shouldRunSessionWatchdog(), false);
+  f.page.scheduleNetworkSessionRecheck('test');
+  await f.page.checkCurrentUser();
+  const images = f.bridge.publicImages();
+  f.config.dns = { endpoint: 'https://new-dns.test/dns-query' };
+  f.page.reloadHostForDoh();
+  await f.page.nativeSessionTask;
+  assert.equal(images.closed, true);
+  assert.notEqual(f.bridge.publicImages(), images);
+  assert.equal(f.effects.webInit, 0);
+  assert.equal(f.effects.cookieReads, 0);
+  assert.equal(f.timers.size, 0);
+  assert.deepEqual(f.wire, []);
+  assert.deepEqual(f.web, []);
+});
+
+test('cancelled visible login retains the native visitor; successful login destroys guest transport and verifies natively', async () => {
+  const f = await startupFixture(null);
+  f.page.prepareTransport();
+  await f.page.nativeSessionTask;
+  const images = f.bridge.publicImages();
+  f.page.openLoginPage();
+  assert.equal(f.page.isSheetVisible, true);
+  assert.equal(f.effects.webInit, 0, 'Root opens the sheet without prewarming Web; the visible page owns its gate');
+  assert.equal(f.page.nativeGuest, true);
+  assert.equal(images.closed, false);
+  assert.equal(f.effects.cookieReads, 0);
+  assert.deepEqual(f.wire, []);
+  f.page.closeLoginPage();
+  assert.equal(f.page.nativeGuest, true);
+  assert.equal(images.closed, false);
+  assert.equal(f.context.LoginGate.isLoggedIn(), false);
+  assert.equal(f.effects.cookieReads, 0);
+  rootSheetDisappear(f)();
+  f.page.openLoginPage();
+  await renderLoginPage(f).signalLoginSuccess('pageEnd');
+  await f.page.nativeSessionTask;
+  assert.equal(f.page.isSheetVisible, false);
+  assert.equal(images.closed, true);
+  assert.equal(f.page.nativeGuest, false);
+  assert.equal(f.context.LoginGate.isLoggedIn(), true);
+  assert.equal(f.effects.cookieReads, 1);
+  assert.equal(f.wire.length, 1);
+  assert.equal(f.wire[0].url, 'https://linux.do/session/current.json');
+  assert.equal(f.wire[0].verb, 'GET');
+  assert.equal(f.effects.webInit, 0);
+  assert.deepEqual(f.web, []);
+});
+
+function avatarFixture(cache) {
+  const source = readEts('views/components/UserAvatar');
+  const requests=[], f = uiFixture({AppConstants:{BASE_URL:'https://linux.do'},
+    AvatarImageCache:{getInstance:()=>cache}, localFrame:(pixels,motion)=>motion??pixels});
+  const methods=[...source.matchAll(/^  (?:private )?(?:async )?([a-z]\w*)\(/gm)]
+    .map(m=>m[1]).filter(name=>name!=='build').map(name=>method(source,name));
+  const avatar=f.run(`new class Avatar { ${methods.join('\n')} }()`);
+  Object.assign(avatar,{avatarSize:40,avatarImageSize:'96',flairMinAvatarSize:32,animatedAvatarEnabled:true,
+    avatarEpoch:0,flairEpoch:0});
+  const load=cache.load.bind(cache);cache.load=url=>{requests.push(url);return load(url);};
+  return {avatar,requests};
 }
 
-test('ordinary launcher starts fresh visitors without initializing a Web engine or probing credentials', async () => {
-  const entry = readEts('entryability/EntryAbility'), page = readEts('views/pages/RootTabPage');
-  assert.match(entry, /NativeGuestPolicy\.initialize\(this\.context\);\s*DohManager.init\(this\.context, true\)/);
-  assert.doesNotMatch(entry, /initializeWebEngine/);
-  assert.match(page, /if \(!this\.nativeGuest\) \{\s*ArkWebHost\(/);
-  assert.match(method(page, 'aboutToAppear'), /this.prepareTransport\(\)/);
-  const { root, events, calls, bridge, prefs, manager } = rootFixture([['native_forums', '[]']]);
-  root.prepareTransport();
-  assert.ok(root.nativeGuest && root.isArkWebReady && root.hasCheckedSession && bridge.canFetch());
-  assert.equal(root.shouldRunSessionWatchdog(), false);
-  root.scheduleNetworkSessionRecheck('test'); await root.checkCurrentUser();
-  root.handleChallengeRequired({ version: 1 }); root.handleSessionChanged(4);
-  assert.equal(calls.length, 0); assert.deepEqual(events, []);
-  const images = bridge.publicImages(); manager.setEnabled({}, true); root.reloadHostForDoh();
-  assert.ok(images.closed); assert.notEqual(bridge.publicImages(), images);
-  assert.deepEqual(events, ['refresh']);
-  const denied = await bridge.getJson('/latest.json');
-  assert.match(denied.error.userReason, /DoH/); assert.equal(calls.length, 0);
-  const restarted = rootFixture(prefs); restarted.root.prepareTransport(); assert.ok(restarted.root.nativeGuest);
+test('avatar candidates, animation preference, insignia size and delayed callbacks use local frames only', async () => {
+  const delayed=Promise.withResolvers(), pixel={}, motion={}, badge={}; let current=true, animated=true;
+  const {avatar,requests}=avatarFixture({captureOwner:()=>()=>current,
+    setAnimationEnabled:yes=>{animated=yes;},getAnimation:()=>animated?motion:undefined,
+    load:async url=>url.endsWith('animation.gif')?delayed.promise:url.endsWith('badge.png')?badge:pixel});
+  avatar.user={animatedAvatar:'//cdn.ldstatic.com/original/animation.gif', avatarTemplate:'/user_avatar/linux.do/u/{size}/1.png',
+    flairUrl:'//cdn.ldstatic.com/original/badge.png'};
+  avatar.aboutToAppear(); await new Promise(setImmediate);
+  assert.equal(avatar.flairPicture,motion);
+  avatar.animatedAvatarEnabled=false;avatar.onAnimatedAvatarToggled();await new Promise(setImmediate);
+  assert.equal(avatar.avatarPicture,pixel);assert.equal(avatar.flairPicture,badge);
+  avatar.avatarSize=20;avatar.onAvatarSizeChanged();assert.equal(avatar.flairPicture,undefined);
+  delayed.resolve({});await new Promise(setImmediate);assert.equal(avatar.avatarPicture,pixel);
+  assert.equal(requests.filter(x=>x.includes('/96/')).length,1);
+  avatar.animatedAvatarEnabled=true; avatar.onAnimatedAvatarToggled();current=false;
+  await new Promise(setImmediate);assert.equal(avatar.avatarPicture,undefined);
+  current=true; avatar.onAnimatedAvatarToggled();avatar.aboutToDisappear();await new Promise(setImmediate);
+  assert.equal(avatar.avatarPicture,undefined);
 });
 
-test('legacy installation, account marker, identity snapshot and login gate keep the existing account flow', () => {
-  for (const kind of ['legacy', 'account', 'snapshot', 'gate']) {
-    const { root, state, events, policy, bridge } = rootFixture(kind === 'legacy' ? [['doh_servers', '[]']] : []);
-    if (kind === 'snapshot') state.snapshot = { id: 1 };
-    if (kind === 'gate') state.loggedIn = true;
-    if (kind === 'account') policy.remember({}, false);
-    root.prepareTransport();
-    assert.equal(root.nativeGuest, false, kind); assert.equal(bridge.canFetch(), false);
-    assert.deepEqual(events, ['init', 'dns']);
-    policy.remember({}, true); assert.equal(policy.eligible({}), true);
-  }
+test('an unavailable animated avatar advances once to a distinct native template, never to ArkUI networking', async () => {
+  const pixel={};const {avatar, requests}=avatarFixture({captureOwner:()=>()=>true,
+    setAnimationEnabled(){},getAnimation(){},load:async url=>url.endsWith('.gif')?undefined:pixel});
+  avatar.user={animatedAvatar:'/a.gif',avatarTemplate:'/b.png'};avatar.aboutToAppear(); await new Promise(setImmediate);
+  assert.deepEqual(requests,['https://linux.do/a.gif','https://linux.do/b.png']);assert.equal(avatar.avatarPicture,pixel);
+  avatar.user={animatedAvatar:'/a.gif',avatarTemplate:'/a.gif'};avatar.onAnimatedAvatarToggled();await new Promise(setImmediate);
+  assert.equal(avatar.avatarPicture,undefined);assert.equal(requests.length,3);
 });
 
-test('cancelled login stays in guest mode; only successful login switches and cancels, never restores old credentials', () => {
-  const { root, bridge, events, policy, state } = rootFixture();
-  root.prepareTransport(); const images = bridge.publicImages();
-  root.openLoginPage(); root.closeLoginPage();
-  assert.ok(policy.eligible({}) && root.nativeGuest && !images.closed);
-  assert.deepEqual(events, ['init', 'dns']);
-  root.openLoginPage(); root.handleLoginSuccess();
-  assert.equal(policy.eligible({}), false); assert.ok(images.closed);
-  assert.equal(root.nativeGuest, false); assert.equal(bridge.canFetch(), false);
-  assert.equal(root.hasCheckedSession, false); assert.equal(root.isArkWebReady, false);
-  assert.ok(root.authRestoreTask); assert.equal(root.authRestoreSiteEpoch, state.epoch);
-  assert.deepEqual(events, ['init', 'dns', 'dns', 'refresh']);
+test('no native article or avatar builder supplies an unvetted network string to ArkUI', () => {
+  assert.doesNotMatch(readEts('views/components/UserAvatar'),/BlockedImageHosts|Image\(this\.(?:currentAvatarUrl|flairImageUrl)/);
+  assert.doesNotMatch(readEts('views/components/PostRichContent'),/BlockedImageHosts|ImageSpan\(token\.src|Image\(block\.|Image\(this\.imageSourceOf/);
+});
+
+function localCard(cache) {
+  const source=readEts('views/components/LocalPicture');
+  const f=uiFixture({ContentImageCache:{getInstance:()=>cache},AnimatedDrawableDescriptor:class{
+    constructor(frames,options){this.frames=frames;this.options=options;}
+  }});
+  const methods=[...source.matchAll(/^  (?:private )?(?:async )?([a-z]\w*)\(/gm)]
+    .map(m=>m[1]).filter(name=>name!=='build').map(name=>method(source,name));
+  const view=f.run(`${source.slice(source.indexOf('export function localFrame'),source.indexOf('@Component')).replace('export ','')}
+    new class Card { ${methods.join('\n')} }()`);
+  return Object.assign(view,{url:'one',epoch:0,visible:false});
+}
+
+test('only visible native pictures load; failures wait for one user retry and replaced URLs cannot publish', async () => {
+  const delayed=Promise.withResolvers(), ok={}, calls=[];
+  const view=localCard({captureOwner:()=>()=>true,publicImages:()=>undefined,
+    load:async url=>{calls.push(url);if(url==='one')return delayed.promise; if(calls.length===2)throw Error('offline');return ok;},
+    getAnimation(){}});
+  view.setVisible(true);view.setVisible(true);view.url='two';view.onUrlChanged();await new Promise(setImmediate);
+  assert.equal(view.failed,true);assert.equal(view.picture,undefined);
+  delayed.resolve({});await new Promise(setImmediate);assert.equal(view.failed,true);
+  await Promise.all([view.load(),view.load()]);assert.equal(view.picture,ok);assert.equal(view.failed,false);
+  assert.deepEqual(calls,['one','two','two']); view.aboutToDisappear();assert.equal(view.picture,undefined);
+});
+
+test('native article imagery uses decoded animated frames; changing identity or leaving drops them', async () => {
+  let current=true;const frames=[{},{}];
+  const view=localCard({captureOwner:()=>()=>current,publicImages:()=>undefined,
+    load:async()=>frames[0],getAnimation:()=>({frames,duration:270})});
+  view.setVisible(true);await new Promise(setImmediate);assert.equal(view.picture.frames,frames);
+  assert.equal(view.picture.options.duration,270);assert.equal(view.picture.options.iterations,-1);
+  view.setVisible(false);assert.equal(view.picture,undefined);view.setVisible(true);current=false;
+  await new Promise(setImmediate);assert.equal(view.picture,undefined);
 });

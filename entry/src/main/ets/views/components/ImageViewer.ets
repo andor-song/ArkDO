@@ -7,7 +7,6 @@ import { FaIconView, getFaIcon, FaIconDefinition } from './FaIcon';
 import { ImageShareService } from '../../services/content/ImageShareService';
 import { showToast } from '../../common/utils/Toast';
 import { ContentImageCache } from '../../services/network/ContentImageCache';
-import { BlockedImageHosts } from '../../services/network/BlockedImageHosts';
 import { image } from '@kit.ImageKit';
 
 /**
@@ -86,13 +85,12 @@ export struct ImageViewer {
   @Param backTick: number = 0;
 
   @Local currentIndex: number = 0;
-  // 原生直载失败、改由 host webview 兜底取回的图(按 URL)。与正文里的兜底同一套缓存,
-  // 从帖子里点开的图多半已在 ContentImageCache 里,秒出。正常网络下这张表恒空。
+  // 缓存已通过当前身份、资源和 DNS 校验的图像，不将远程 URL 交给 ArkUI。
   @Local bridgeImages: Map<string, image.PixelMap> = new Map();
   // 已向桥发起过取图的 URL(无论成败),避免重复排队与失败后无限重试。
   private bridgeRequested: Set<string> = new Set();
   @Local failedIndexes: number[] = [];
-  // 访客原图和优化图并行加载，完成顺序不固定。两条路径都失败才显示重试。
+  // 原图和优化图并行加载，完成顺序不固定。两条路径都失败才显示重试。
   @Local unavailableUrls: string[] = [];
   // 高清原图已加载完成的页下标（隐藏该页 loading 指示）
   @Local loadedIndexes: number[] = [];
@@ -156,6 +154,10 @@ export struct ImageViewer {
     this.backdropAlpha = 0;
   }
 
+  aboutToDisappear(): void {
+    this.closing = true;
+  }
+
   build() {
     Stack({ alignContent: Alignment.TopStart }) {
       Swiper(this.swiperController) {
@@ -181,9 +183,6 @@ export struct ImageViewer {
                 .width('100%')
                 .height('100%')
                 .draggable(false)
-                .onError(() => {
-                  this.requestBridgeImage(this.placeholderUrl(ri.index));
-                })
 
               Image(this.sourceFor(this.resolveUrl(ri.index)))
                 .objectFit(ImageFit.Contain)
@@ -192,15 +191,6 @@ export struct ImageViewer {
                 .draggable(false)
                 .onComplete(() => {
                   this.markLoaded(ri.index);
-                })
-                .onError(() => {
-                  if (ContentImageCache.getInstance().publicImages()) return;
-                  this.markFailed(ri.index);
-                  // 回退到优化图后也算「已就绪」，隐藏 loading
-                  this.markLoaded(ri.index);
-                  // 再让桥接兜底取一次「回退之后真正要显示的那张」(有优化图就是它,没有就还是原图)——
-                  // 受限网络下优化图同样是原生直载,不兜底一样白。放在 markFailed 之后是为了不白取原图。
-                  this.requestBridgeImage(this.resolveUrl(ri.index));
                 })
             }
             .width('100%')
@@ -490,14 +480,18 @@ export struct ImageViewer {
       return;
     }
     this.sharing = true;
-    ImageShareService.share(context, url, SHARE_TITLE).then((ok: boolean) => {
+    const index = this.currentIndex;
+    const visible = (): boolean => !this.closing && this.currentIndex === index && this.resolveUrl(index) === url;
+    ImageShareService.share(context, url, SHARE_TITLE, visible).then((ok: boolean) => {
+      if (this.closing) return;
       this.sharing = false;
-      if (!ok) {
-        showToast(this.getUIContext(), '分享失败,请稍后重试');
+      if (!ok && visible()) {
+        showToast(this.getUIContext(), '分享失败，请稍后重试');
       }
     }).catch(() => {
+      if (this.closing) return;
       this.sharing = false;
-      showToast(this.getUIContext(), '分享失败,请稍后重试');
+      if (visible()) showToast(this.getUIContext(), '分享失败，请稍后重试');
     });
   }
 
@@ -625,38 +619,17 @@ export struct ImageViewer {
     return item.fallbackUrl;
   }
 
-  /**
-   * 这张图的实际数据源:默认仍是 URL 交原生 Image 直载;桥接兜底取回过就用 PixelMap。
-   * 已知走不通的域名(BlockedImageHosts)直接给空串并发起桥接,不再白等一次注定失败的原生请求。
-   * 原因见 PostRichContent.imageSourceOf:原生 Image 走系统 netstack,吃不到 DoH。
-   */
   private sourceFor(url: string): image.PixelMap | string {
-    if (url.length === 0) {
-      return '';
-    }
-    const bridged: image.PixelMap | undefined = this.bridgeImages.get(url);
-    if (bridged) {
-      return bridged;
-    }
-    if (ContentImageCache.getInstance().publicImages() || BlockedImageHosts.isBlocked(url)) {
-      // 帖子里刚兜底过的图多半还在共享缓存里,同步命中即可秒出(只读,不在 build 期写状态)。
-      const shared: image.PixelMap | undefined = ContentImageCache.getInstance().getCached(url);
-      if (shared) {
-        return shared;
-      }
-      this.requestBridgeImage(url);
-      return '';
-    }
-    return url;
+    if (!url) return '';
+    const pixels = this.bridgeImages.get(url) ?? ContentImageCache.getInstance().getCached(url);
+    if (pixels) return pixels;
+    this.requestBridgeImage(url);
+    return '';
   }
 
-  /**
-   * 访客用 NetworkKit，账号用 host 兜底。每个 URL 只发起一次，手动重试时解除去重。
-   * 注意这里只消费 BlockedImageHosts 的判定、不往里记失败:预览的原图 href 加载失败本就是常态
-   * (设计上就要回退优化图),拿它当"域名走不通"的证据会误伤。判定统一由正文那边攒。
-   */
+  // 两种身份都复用原生取图。每个地址只排队一次，失败后等用户显式重试。
   private requestBridgeImage(url: string): void {
-    if (url.length === 0 || this.bridgeRequested.has(url)) {
+    if (this.closing || url.length === 0 || this.bridgeRequested.has(url)) {
       return;
     }
     const cache: ContentImageCache = ContentImageCache.getInstance();
@@ -667,6 +640,7 @@ export struct ImageViewer {
     this.bridgeRequested.add(url);
     cache.load(url)
       .then((pixelMap: image.PixelMap | undefined) => {
+        if (this.closing) return;
         if (!pixelMap) {
           this.onBridgeImageFailed(url);
           return;
@@ -687,19 +661,12 @@ export struct ImageViewer {
     this.bridgeImages = next;
   }
 
-  // 桥也取不到(多半是跨源图床不回 ACAO):撤销该域名标记并原样重赋状态触发重渲染,
-  // 把占位的空串换回 URL 让原生再试一次。URL 已在 bridgeRequested 里,不会来回抖。
   private onBridgeImageFailed(url: string): void {
-    if (ContentImageCache.getInstance().publicImages()) {
-      if (this.unavailableUrls.includes(url)) return;
-      this.unavailableUrls = this.unavailableUrls.concat([url]);
-      for (let index = 0; index < this.images.length; index++) {
-        if (this.images[index].url === url) this.markFailed(index);
-      }
-      return;
+    if (this.closing || this.unavailableUrls.includes(url)) return;
+    this.unavailableUrls = this.unavailableUrls.concat([url]);
+    for (let index = 0; index < this.images.length; index++) {
+      if (this.images[index].url === url) this.markFailed(index);
     }
-    BlockedImageHosts.clearBlocked(url);
-    this.bridgeImages = new Map(this.bridgeImages);
   }
 
   private canRetryImage(index: number): boolean {
@@ -709,7 +676,7 @@ export struct ImageViewer {
   }
 
   private retryImage(index: number): void {
-    if (this.closing || !this.canRetryImage(index) || !ContentImageCache.getInstance().publicImages()) return;
+    if (this.closing || !this.canRetryImage(index)) return;
     const fallback = this.placeholderUrl(index);
     const original = this.images[index].url || fallback;
     this.bridgeRequested.delete(original);
@@ -725,7 +692,7 @@ export struct ImageViewer {
   }
 
   private markLoaded(index: number): void {
-    if (this.loadedIndexes.indexOf(index) >= 0) {
+    if (this.closing || this.loadedIndexes.indexOf(index) >= 0) {
       return;
     }
     this.loadedIndexes = this.loadedIndexes.concat([index]);

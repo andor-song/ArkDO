@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
-import { closeSync, existsSync, mkdtempSync, mkdirSync, openSync, readFileSync, readdirSync,
+import { randomUUID } from 'node:crypto';
+import { forumImage, mediaFixture, reply, bytes } from './helpers/native-media-network.mjs';
+import { closeSync, fsyncSync, statSync, utimesSync, existsSync, mkdtempSync, mkdirSync, openSync, readFileSync, readdirSync,
   renameSync, rmSync, unlinkSync, writeSync } from 'node:fs';
 import { stripTypeScriptTypes } from 'node:module';
 import { tmpdir } from 'node:os';
@@ -23,9 +25,9 @@ function loadProduction(context, name, path) {
 
 // SDK-only shims: real services perform routing, validation, caching and disk writes.
 // No network request leaves this process and no real share recipient is available.
-function harness(t) {
+function harness(t, { bind = true } = {}) {
   const directory = mkdtempSync(join(tmpdir(), 'arkdo-image-share-'));
-  const state = { requests: [], panels: [], handles: new Set(), toasts: [], showError: undefined,
+  const state = { direct: 0, closes: 0, scope: 1, requests: [], panels: [], handles: new Set(), toasts: [], showError: undefined,
     downloadError: undefined, writeError: undefined, show: async () => {} };
   const openFile = path => {
     const file = { fd: openSync(path, 'w') };
@@ -34,32 +36,32 @@ function harness(t) {
   };
   const writeFile = (fd, body) => {
     if (state.writeError) throw state.writeError;
+    if (state.fakeWrite !== undefined) return state.fakeWrite;
     return writeSync(fd, Buffer.from(body).subarray(0, state.writeLimit ?? body.byteLength));
   };
-  const closeFile = file => { closeSync(file.fd); state.handles.delete(file.fd); };
+  const closeFile = file => {
+    state.closes++; closeSync(file.fd); state.handles.delete(file.fd);
+    state.afterClose?.();
+    if (state.closeError) throw state.closeError;
+  };
   const context = vm.createContext({ ArrayBuffer, Uint8Array,
     console: { info() {}, warn() {}, error() {} },
     fs: { OpenMode: { CREATE: 1, READ_WRITE: 2, TRUNC: 4 },
       accessSync: existsSync, mkdirSync, listFileSync: readdirSync, unlinkSync,
+      statSync: path => ({ mtime: statSync(path).mtimeMs / 1000, size: statSync(path).size }),
+      fsyncSync: fd => { if (state.syncError) throw state.syncError; fsyncSync(fd); },
       openSync: openFile, writeSync: writeFile, closeSync: closeFile,
       open: async path => openFile(path), write: async (fd, body) => writeFile(fd, body),
       close: async file => closeFile(file), rename: async (from, to) => renameSync(from, to)
     },
     fileUri: { getUriFromPath: path => pathToFileURL(path).href },
-    http: { RequestMethod: { GET: 'GET' }, HttpDataType: { ARRAY_BUFFER: 'arraybuffer' }, ResponseCode: { OK: 200 },
-      createHttp() {
-        const request = { destroyed: false, enableAutoCookie(value) { this.autoCookie = value; },
-          async request(url, options) {
-            state.requests.push({ url, options, request });
-            if (state.downloadError) throw state.downloadError;
-            return { responseCode: 200, result: Uint8Array.from(png).buffer, resultType: 'arraybuffer',
-              header: { 'content-type': 'image/png' }, cookies: '' };
-          },
-          destroy() { request.destroyed = true; }
-        };
-        return request;
-      }
-    },
+    BlockedImageHosts: { isBlocked: () => false },
+    http: { RequestMethod: {GET: 'GET'}, HttpDataType: {ARRAY_BUFFER: 1}, ResponseCode: {OK: 200},
+      createHttp() { state.direct++; return { enableAutoCookie() {}, destroy() {},
+        async request() { return {responseCode: 200, result: Uint8Array.from(png).buffer}; } }; } },
+    util: { generateRandomUUID: randomUUID, Type: { BASIC: 0 }, Base64Helper: class {
+      decodeSync(value) { return Buffer.from(value, 'base64'); }
+    } },
     utd: { UniformDataType: { PNG: 'general.png', JPEG: 'general.jpeg', GIF: 'general.gif',
       IMAGE: 'general.image', BMP: 'com.microsoft.bmp', PLAIN_TEXT: 'general.plain-text' } },
     systemShare: {
@@ -85,16 +87,26 @@ function harness(t) {
   });
   for (const [name, path] of [
     ['FileLogger', 'logging/FileLogger.ets'], ['Log', 'logging/Log.ets'],
-    ['DownloadService', 'content/DownloadService.ets'], ['BlockedImageHosts', 'network/BlockedImageHosts.ets'],
+    ['DownloadService', 'content/DownloadService.ets'],
     ['BridgeImageLoader', 'network/BridgeImageLoader.ets'], ['ContentImageCache', 'network/ContentImageCache.ets'],
     ['ImageShareService', 'content/ImageShareService.ets']
   ]) loadProduction(context, name, path);
   const device = { cacheDir: directory };
+  const cache = context.ContentImageCache.getInstance();
+  const client = {
+    mediaScope: () => String(state.scope), publicImages: () => state.guest,
+    async getImageBase64(url) {
+      state.requests.push(url);
+      if (state.downloadError) throw state.downloadError;
+      return { ok: true, contentType: 'image/png', base64: png.toString('base64') };
+    }
+  };
+  if (bind) cache.attachBridge(client);
   t.after(() => {
     for (const fd of state.handles) closeSync(fd);
     rmSync(directory, { recursive: true, force: true });
   });
-  return { state, context, device, Service: context.ImageShareService, directory };
+  return { state, context, client, cache, device, Service: context.ImageShareService, directory };
 }
 
 function viewer(h) {
@@ -199,7 +211,7 @@ test('image download failure does not open a panel and a subsequent attempt reco
   h.state.downloadError = { code: 2300006, message: 'controlled timeout' };
   assert.equal(await h.Service.share(h.device, publicUrl, '原图'), false);
   assert.equal(h.state.panels.length, 0);
-  assert.equal(h.state.requests[0].request.destroyed, true);
+  assert.deepEqual(h.state.requests, [publicUrl]); assert.equal(h.state.direct, 0);
   h.state.downloadError = undefined;
   assert.equal(await h.Service.share(h.device, publicUrl, '原图'), true);
   assert.equal(h.state.requests.length, 2);
@@ -243,7 +255,7 @@ for (const limit of [0, 7]) {
   test(`share handles ${limit}-byte filesystem writes without exposing a truncated image`, async t => {
     const h = harness(t); h.state.writeLimit = limit;
     assert.equal(await h.Service.share(h.device, publicUrl, '原图'), limit > 0);
-    assert.equal(h.state.requests[0].request.autoCookie, false);
+    assert.deepEqual(h.state.requests, [publicUrl]); assert.equal(h.state.direct, 0);
     assert.equal(h.state.handles.size, 0);
     if (limit === 0) {
       assert.equal(h.state.panels.length, 0);
@@ -253,3 +265,88 @@ for (const limit of [0, 7]) {
     }
   });
 }
+
+for (const fault of ['syncError', 'closeError', 1.25, -2, Infinity, NaN, png.length + 1]) {
+  test(`share discards unconfirmed disk output: ${fault}`, async t => {
+    const h = harness(t);
+    if (typeof fault === 'string') h.state[fault] = new Error('private location');
+    else h.state.fakeWrite = fault;
+    assert.equal(await h.Service.share(h.device, publicUrl, '原图'), false);
+    assert.equal(h.state.panels.length, 0); assert.equal(h.state.closes, 1);
+    assert.equal(h.state.handles.size, 0); assert.deepEqual(readdirSync(join(h.directory, 'share_images')), []);
+  });
+}
+
+for (const change of ['scope', 'viewer', 'page', 'rebind', 'guest', 'after-close']) {
+  test(`picture share cannot outlive its origin: ${change}`, async t => {
+    const h = harness(t);
+    if (change === 'guest') h.state.guest = { shareBytes: async () => Uint8Array.from(png).buffer };
+    if (change === 'after-close') h.state.afterClose = () => h.state.scope++;
+    const view = viewer(h); view.shareCurrent();
+    if (change === 'scope') h.state.scope++;
+    if (change === 'viewer') view.closing = true;
+    if (change === 'page') view.currentIndex = 1;
+    if (change === 'rebind') { h.cache.attachBridge({ ...h.client }); h.cache.attachBridge(h.client); }
+    if (change === 'guest') h.state.guest = undefined;
+    await flush();
+    assert.equal(h.state.direct, 0); assert.equal(h.state.panels.length, 0);
+    if (change === 'viewer' || change === 'page') assert.deepEqual(h.state.toasts, []);
+    const dir = join(h.directory, 'share_images');
+    if (existsSync(dir)) assert.deepEqual(readdirSync(dir), []);
+  });
+}
+
+test('guest share uses only the active public loader, and an unbound origin never downloads', async t => {
+  const h = harness(t, { bind: false });
+  assert.equal(await h.Service.share(h.device, publicUrl, ''), false);
+  h.cache.attachBridge(h.client);
+  const guestUrls = [];
+  h.state.guest = { async shareBytes(url) { guestUrls.push(url); return guestUrls.length === 1 ? undefined : Uint8Array.from(png).buffer; } };
+  assert.equal(await h.Service.share(h.device, publicUrl, ''), false);
+  assert.equal(await h.Service.share(h.device, publicUrl, ''), true);
+  assert.deepEqual(guestUrls, [publicUrl, publicUrl]); assert.deepEqual(h.state.requests, []);
+  assert.equal(h.state.direct, 0); assert.equal(h.state.panels.length, 1);
+});
+
+test('account shares pass the real media policy, strict DNS, raster and dimension gates without a secondary HTTP client', async t => {
+  const h = harness(t), f = mediaFixture(t);
+  h.cache.attachBridge(f.bridge);
+  const share = url => h.Service.share(h.device, url, '原图');
+  assert.equal(await share('https://example.org/sample.png'), false);
+  assert.equal(f.lookups.length, 0);
+  f.state.addresses = [];
+  assert.equal(await share(forumImage), false);
+  assert.equal(f.lookups.length, 1); assert.equal(f.wire.length, 0);
+  f.state.addresses = ['192.0.2.42'];
+  f.control.reply = () => reply(bytes(1,2,3), 'image/png');
+  assert.equal(await share(forumImage), false);
+  f.control.reply = () => reply(Uint8Array.from(png).buffer, 'image/png');
+  f.control.info = () => ({size: {width: 8193, height: 1}});
+  assert.equal(await share(forumImage), false); assert.equal(h.state.panels.length, 0);
+  f.control.info = undefined;
+  assert.equal(await share(forumImage), true);
+  assert.equal(f.wire.length, 3); assert.equal(f.web.length, 0); assert.equal(h.state.direct, 0);
+  assert.deepEqual(readFileSync(fileURLToPath(h.state.panels[0].data.getRecords()[0].uri)), png);
+});
+
+test('each panel retains a distinct short URI based on the image bytes, not a URL filename; stale files expire', async t => {
+  const h = harness(t);
+  const url = `https://linux.do/uploads/default/original/1X/${'private'.repeat(50)}.jpg?secret=1`;
+  assert.deepEqual(await Promise.all([1,2].map(() => h.Service.share(h.device, url, '原图'))), [true,true]);
+  const [a,b] = h.state.panels.map(panel => panel.data.getRecords()[0]);
+  assert.notEqual(a.uri, b.uri); assert.doesNotMatch(a.uri, /private|secret/); assert.equal(a.utd, 'general.png');
+  for (const record of [a,b]) assert.deepEqual(readFileSync(fileURLToPath(record.uri)), png);
+  utimesSync(fileURLToPath(a.uri), 100, 100);
+  assert.equal(await h.Service.share(h.device, url, '原图'), true);
+  assert.equal(existsSync(fileURLToPath(a.uri)), false); assert.equal(existsSync(fileURLToPath(b.uri)), true);
+});
+
+test('a filename collision cannot truncate or delete the image handed to another panel', async t => {
+  const h = harness(t);
+  const id = randomUUID(); h.context.util.generateRandomUUID = () => id;
+  assert.equal(await h.Service.share(h.device, publicUrl, ''), true);
+  h.state.writeLimit = 0;
+  assert.equal(await h.Service.share(h.device, publicUrl, ''), false);
+  assert.deepEqual(readFileSync(fileURLToPath(h.state.panels[0].data.getRecords()[0].uri)), png);
+  assert.equal(h.state.closes, 1);
+});

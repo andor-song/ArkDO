@@ -12,6 +12,7 @@ export interface PublicRun {
   italic?: boolean;
   code?: boolean;
   topicId?: number;
+  floor?: number;
   photo?: string;
 }
 
@@ -48,14 +49,23 @@ interface PublicText {
   runs: PublicRun[];
 }
 
-function linkedTopic(node: RichInlineNode, current: number): number | undefined {
+interface PublicTopicLink {
+  id: number;
+  floor?: number;
+}
+
+function linkedTopic(node: RichInlineNode, current: number): PublicTopicLink | undefined {
   if (node.type !== RichInlineType.LINK || !node.href?.startsWith(`${AppConstants.BASE_URL}/t/`) || node.attachment) {
     return undefined;
   }
   const target = LinkRouter.resolve(node.href);
-  // 访客详情从首楼开始；不把指向特定回复的链接悄悄改成跳到首楼。
-  return target.kind === LinkTargetKind.TOPIC && target.topicId !== current && (target.postNumber ?? 1) === 1 ?
-    target.topicId : undefined;
+  if (target.kind !== LinkTargetKind.TOPIC || !target.topicId) return undefined;
+  if (target.postNumber) {
+    // 预览只接受明确的楼层号，不把附有筛选条件或锚点的链接解释成独立回复。
+    if (/[?#]/.test(node.href)) return undefined;
+    return { id: target.topicId, floor: target.postNumber };
+  }
+  return target.topicId === current ? undefined : { id: target.topicId };
 }
 
 export function publicPostText(cooked: string, topicId: number): PublicText {
@@ -88,10 +98,10 @@ export function publicPostText(cooked: string, topicId: number): PublicText {
         continue;
       }
     }
-    const id = linkedTopic(node, topicId);
+    const link = linkedTopic(node, topicId);
     const code: boolean = node.type === RichInlineType.CODE || node.type === RichInlineType.MATH;
-    runs.push({ text, bold: node.bold, italic: node.italic, code, topicId: id });
-    styled = styled || !!node.bold || !!node.italic || code || id !== undefined;
+    runs.push({ text, bold: node.bold, italic: node.italic, code, topicId: link?.id, floor: link?.floor });
+    styled = styled || !!node.bold || !!node.italic || code || link !== undefined;
   }
   return { text: runs.map((run: PublicRun): string => run.text).join(''), runs: styled ? runs : [] };
 }

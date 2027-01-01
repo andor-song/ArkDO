@@ -46,6 +46,8 @@ export struct TopicScrubber {
   @State private trackHeightPx: number = 0;
 
   aboutToAppear(): void {
+    this.dragging = false;
+    this.jumping = false;
     this.sliderValue = this.clamp(this.currentPostNumber);
     this.trackAlignRules = smartReachCenterAlignRules(this.smartReachLeftHanded);
   }
@@ -62,8 +64,6 @@ export struct TopicScrubber {
   aboutToDisappear(): void {
     this.jumpEpoch++;
     this.clearJumpTimer();
-    this.dragging = false;
-    this.jumping = false;
   }
 
   // currentPostNumber / highestPostNumber 变更回调:仅非拖动/非跳转态才把滑块同步到当前楼号。

@@ -2,7 +2,8 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { uiFixture, lower, method, readEts } from './helpers/arkui-vm.mjs';
 
-const f = uiFixture({ AppConstants: { BASE_URL: 'https://linux.do' } });
+const f = uiFixture({ AppConstants: { BASE_URL: 'https://linux.do' }, url: { URL: { parseURL: address => new URL(address) } } });
+f.load('services/content/WebAddress');
 f.load('services/credit/RedEnvelopeLink');
 for (const name of ['html/HtmlLexer', 'html/HtmlAttrs', 'RichContentTypes', 'HtmlContentUtils', 'InlineHtmlParser', 'CookedHtmlParser']) {
   f.load(`services/content/${name}`);
@@ -37,11 +38,12 @@ test('the forum embed and its adjacent linked picture become a single tappable c
   assert.equal(blocks[1].thumbnailUrl, undefined);
   assert.equal(parse(picture)[0].href, communityEnvelope);
   const unrelated = parse(frame.replace('linux.do', 'video.example') + picture);
-  assert.deepEqual(Array.from(unrelated, b => b.type), ['unsupported', 'onebox']);
+  assert.deepEqual(Array.from(unrelated, b => b.href), ['https://video.example/embed/test?theme=light', communityEnvelope]);
   const ordinaryImage = parse(frame + picture.replace('href="' + communityEnvelope, 'href="https://other.example/photo'));
-  assert.deepEqual(Array.from(ordinaryImage, b => b.type), ['unsupported', 'image']);
+  assert.deepEqual(Array.from(ordinaryImage, b => b.type), ['onebox', 'image']);
+  assert.equal(ordinaryImage[0].href, 'https://linux.do/embed/test?theme=light');
   const [before, concealed] = parse(frame + `<div class="spoiler">${picture}</div>`);
-  assert.equal(before.type, 'unsupported');
+  assert.equal(before.href, 'https://linux.do/embed/test?theme=light');
   assert.equal(concealed.type, 'spoiler');
   assert.equal(concealed.blocks[0].href, communityEnvelope);
 });
@@ -59,12 +61,68 @@ test('only an exact HTTPS public share address is recovered from a community env
     communityEnvelope.replace('https://', '//'),
     communityEnvelope + '?next=https://other.example',
     communityEnvelope + '/claim',
-    'https://hb.unsnow.org/',
-    'https://video.example/embed/abc'
+    'https://hb.unsnow.org/'
   ]) {
     const [frame] = parse(`<iframe src="${href}"><a href="${href}">other</a></iframe>`);
     assert.equal(frame.type, 'unsupported');
     assert.equal(frame.href, undefined);
+  }
+});
+
+test('a frame becomes a native card showing the resolved host, with navigation only on tap', () => {
+  const [card] = parse('<aside class="onebox"><iframe title="原声 &amp; 现场" src="//Video.Example/embed/abc?a=1&amp;b=2">' +
+    '<a href="https://other.example"><img src="https://other.example/tracker"></a></iframe></aside>');
+  assert.deepEqual({ ...card }, { type: 'onebox', domain: 'video.example', title: '原声 & 现场',
+    href: 'https://Video.Example/embed/abc?a=1&b=2' });
+  const source = readEts('views/components/PostRichContent');
+  const ui = uiFixture({ Log: { i() {} }, LOG_TAG: '' });
+  ui.context.Span = ui.component('Span');
+  const methods = ['OneboxBlock', 'hasOneboxHeader', 'openTrackedLink', 'openLink', 'safeLinkLabel'];
+  const code = methods.map(name => method(source, name)).join('\n').replace(/\bText\(\)\s*\{/g, 'Column() {');
+  const view = ui.run('new class Card { ' + lower(code) + ' }()');
+  const opened = [], tracked = [];
+  Object.assign(view, { linkClicksOf: () => 0, ClicksBadgeTag() {}, onOpenLink: href => opened.push(href),
+    onTrackLink: href => tracked.push(href) });
+  view.OneboxBlock(card, 0);
+  assert.deepEqual(opened, []);
+  assert.deepEqual(tracked, []);
+  assert.ok(ui.nodes.some(node => node.args.includes(card.domain)));
+  assert.ok(ui.nodes.some(node => node.args.includes(card.title)));
+  ui.nodes.find(node => node.props.onClick).props.onClick();
+  assert.deepEqual(opened, [card.href]);
+  assert.deepEqual(tracked, [card.href]);
+});
+
+test('paragraphs and lists keep embedded cards and their surrounding content in document order', () => {
+  const frame = '<iframe src="/t/42"></iframe>';
+  const blocks = parse('<p>前文' + frame + '后文<iframe src="https://video.example/embed/abc"></iframe></p>');
+  assert.deepEqual(Array.from(blocks, b => b.inlines?.[0].text ?? b.href),
+    ['前文', 'https://linux.do/t/42', '后文', 'https://video.example/embed/abc']);
+  assert.equal(blocks[1].title, '打开嵌入内容');
+  assert.equal(parse('<ul><li>' + frame + '</li></ul>')[0].items[0].blocks[0].href, blocks[1].href);
+});
+
+test('frame titles and links inside block and inline spoilers are revealed only with their parent', () => {
+  const frame = '<iframe title="谜底" src="https://video.example/embed/abc"></iframe>';
+  for (const html of ['<div class="spoiler">' + frame + '</div>', '<p><span class="spoiled">' + frame + '</span></p>',
+    '<p class="spoiler">' + frame + '</p>', frame.replace('<iframe ', '<iframe class="spoiler" ')]) {
+    const blocks = parse(html);
+    assert.equal(blocks.length, 1);
+    assert.equal(blocks[0].type, 'spoiler');
+    assert.equal(blocks[0].blocks[0].title, '谜底');
+    assert.equal(blocks[0].blocks[0].href, 'https://video.example/embed/abc');
+  }
+});
+
+test('invalid or missing frame URLs cannot expose arbitrary fallback markup or navigation', () => {
+  const [incomplete] = parse('<iframe src="https://video.example"><img src="https://fallback.example/x">');
+  assert.deepEqual({ ...incomplete }, { type: 'unsupported', unsupportedKind: '嵌入内容' });
+  for (const src of ['', 'javascript:alert(1)', 'file:///a', 'data:text/html,hello', 'upload://x', '///bad.example',
+    'https://linux.do@other.example/', 'https://bad.example:65536/', 'https://bad.example/a&#10;b', '/\\bad.example']) {
+    const blocks = parse('<p><iframe data-src="https://other.example" src="' + src + '">' +
+      '<a href="https://fallback.example"><img src="https://fallback.example/x">隐藏内容</a></iframe></p>');
+    assert.equal(blocks.length, 1, src);
+    assert.deepEqual({ ...blocks[0] }, { type: 'unsupported', unsupportedKind: '嵌入内容' }, src);
   }
 });
 

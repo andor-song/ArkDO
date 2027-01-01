@@ -91,8 +91,9 @@ export class VideoTranscoder {
   private context: common.Context;
   private active?: media.AVTranscoder;
   private cancelled: boolean = false;
-  // 当前这遍的等待句柄:取消时要主动把它拒掉,否则 'complete' 不会来,await 永远挂着。
-  private abortPass?: (reason: Error) => void;
+  private stopping?: Promise<void>;
+  // 取消后不会再有 complete。用完成信号中断等待，避免 prepare 期间出现未处理的拒绝。
+  private abortPass?: () => void;
 
   constructor(context: common.Context) {
     this.context = context;
@@ -108,6 +109,10 @@ export class VideoTranscoder {
   async fit(sourceUri: string, targetBytes: number, hooks?: VideoTranscodeHooks,
     known?: VideoProbe): Promise<VideoTranscodeResult> {
     this.cancelled = false;
+    if (!canIUse('SystemCapability.Multimedia.Media.Core') || !canIUse('SystemCapability.Multimedia.Media.AVTranscoder') ||
+      (!known && !canIUse('SystemCapability.Multimedia.Media.AVMetadataExtractor'))) {
+      return { error: '此设备不支持视频压缩，请选择较小的视频' };
+    }
 
     let probe: VideoProbe;
     if (known !== undefined) {
@@ -116,11 +121,12 @@ export class VideoTranscoder {
       try {
         probe = await VideoTranscoder.probeVideo(sourceUri);
       } catch (error) {
-        const err: BusinessError = error as BusinessError;
-        Log.i(`${LOG_TAG} probe failed code=${err.code} msg=${err.message}`);
+        if (this.cancelled) return { error: '' };
+        Log.i(`${LOG_TAG} probe failed`);
         return { error: '读不出这个视频的信息，无法压缩' };
       }
     }
+    if (this.cancelled) return { error: '' };
     if (probe.durationSeconds <= 0 || probe.width <= 0 || probe.height <= 0) {
       return { error: '读不出这个视频的时长或尺寸，无法压缩' };
     }
@@ -165,13 +171,14 @@ export class VideoTranscoder {
       let produced: number = -1;
       try {
         produced = await this.runPass(sourceUri, outputPath, size, Math.round(videoBps), pass, hooks);
+        // complete 事件后仍有异步 release 窗口。即使编码已完成，取消也不得交付或上传文件。
+        if (this.cancelled || !Number.isSafeInteger(produced) || produced <= 0) throw new Error('无有效压缩产物');
       } catch (error) {
-        const err: BusinessError = error as BusinessError;
         VideoTranscoder.discard(outputPath);
         if (this.cancelled) {
           return { error: '' };
         }
-        Log.i(`${LOG_TAG} pass=${pass} failed code=${err.code} msg=${err.message}`);
+        Log.i(`${LOG_TAG} pass=${pass} failed`);
         lastError = '视频压缩失败';
         break;
       }
@@ -201,21 +208,18 @@ export class VideoTranscoder {
   async cancel(): Promise<void> {
     this.cancelled = true;
     const transcoder: media.AVTranscoder | undefined = this.active;
-    // 顺序要紧:先让引擎真的停下,再拒掉等待句柄。
-    // 反过来的话,runPass 的 finally 会在 cancel() 还在飞的时候去 release() 并关掉 fd,
-    // 等于在编码器仍可能写盘时抽走文件描述符。
-    if (transcoder) {
-      try {
-        await transcoder.cancel();
-      } catch (error) {
-        // 已经结束/还没 start 时 cancel 会报 5400102,忽略即可。
-      }
+    if (!transcoder) return;
+    if (!this.stopping) this.stopping = this.stopEngine(transcoder);
+    await this.stopping;
+  }
+
+  private async stopEngine(transcoder: media.AVTranscoder): Promise<void> {
+    try {
+      await transcoder.cancel();
+    } catch (_) {
+      // 已结束或尚未 start 的引擎可能拒绝取消，仍要终止等待并走 release。
     }
-    const abort: ((reason: Error) => void) | undefined = this.abortPass;
-    if (abort) {
-      // cancel() 之后 'complete' 不会再来,不主动拒就永远挂着。
-      abort(new Error('cancelled'));
-    }
+    if (this.active === transcoder) this.abortPass?.();
   }
 
   /** 删掉沙箱里的临时产物。上传完成、失败、取消都要调。 */
@@ -268,10 +272,16 @@ export class VideoTranscoder {
     let transcoder: media.AVTranscoder | undefined;
     try {
       dstFile = fs.openSync(outputPath, fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE);
-      transcoder = await media.createAVTranscoder();
+      if (canIUse('SystemCapability.Multimedia.Media.Core') && canIUse('SystemCapability.Multimedia.Media.AVTranscoder')) {
+        transcoder = await media.createAVTranscoder();
+      }
+      if (this.cancelled || !transcoder) throw new Error('转码已取消或不可用');
       this.active = transcoder;
       await this.driveTranscode(transcoder, srcFile, dstFile, size, videoBps, pass, hooks);
     } finally {
+      // complete 与 cancel 可能同时返回，不能在引擎仍写入时释放描述符。
+      if (this.stopping) await this.stopping;
+      this.stopping = undefined;
       this.abortPass = undefined;
       this.active = undefined;
       if (transcoder) {
@@ -304,42 +314,52 @@ export class VideoTranscoder {
   /** @throws { Error } 准备或启动失败由 runPass 清理，fit 报告失败。 */
   private async driveTranscode(transcoder: media.AVTranscoder, srcFile: fs.File, dstFile: fs.File,
     size: VideoSize | undefined, videoBps: number, pass: number, hooks?: VideoTranscodeHooks): Promise<void> {
-    // 完成信号只从 'complete' 事件来(start() 只是把任务发出去就返回了)。
-    const finished: Promise<void> = new Promise<void>((resolve: () => void, reject: (reason: Error) => void) => {
-      this.abortPass = reject;
-      transcoder.on('complete', () => {
-        resolve();
-      });
-      transcoder.on('error', (err: BusinessError) => {
-        reject(new Error(`transcode error ${err.code}: ${err.message}`));
-      });
+    // 错误事件可能早于 prepare/start 的结算。信号只履行不拒绝，所有阶段都能被中断。
+    let failed = false;
+    const interrupted = new Promise<void>((resolve: () => void) => {
+      this.abortPass = (): void => { failed = true; resolve(); };
+    });
+    let complete: () => void = (): void => {};
+    const finished = new Promise<void>((resolve: () => void) => { complete = resolve; });
+    transcoder.on('complete', complete);
+    transcoder.on('error', (_err: BusinessError) => {
+      if (this.active === transcoder) this.abortPass?.();
     });
     if (hooks?.onProgress) {
       const report: (percent: number, pass: number) => void = hooks.onProgress;
       transcoder.on('progressUpdate', (percent: number) => {
-        report(percent, pass);
+        if (!failed && !this.cancelled && this.active === transcoder) report(percent, pass);
       });
     }
 
     transcoder.fdSrc = { fd: srcFile.fd };
     transcoder.fdDst = dstFile.fd;
-    const config: media.AVTranscoderConfig = {
-      fileFormat: media.ContainerFormatType.CFT_MPEG_4,
-      videoCodec: media.CodecMimeType.VIDEO_AVC,
-      videoBitrate: videoBps,
-      audioCodec: media.CodecMimeType.AUDIO_AAC,
-      audioBitrate: AUDIO_BITRATE,
-      // B 帧显著降体积(SDK 原话 "reduce file size"),正是我们要的。
-      enableBFrame: true
-    };
+    const config = VideoTranscoder.makeConfig(videoBps);
     // 只在真要缩小时才给分辨率。不缩就整个不传,由转码器沿用源尺寸(见 scaleTo)。
     if (size) {
       config.videoFrameWidth = size.width;
       config.videoFrameHeight = size.height;
     }
-    await transcoder.prepare(config);
-    await transcoder.start();
-    await finished;
+    await Promise.race<void>([transcoder.prepare(config), interrupted]);
+    if (failed || this.cancelled) throw new Error('转码准备中断');
+    await Promise.race<void>([transcoder.start(), interrupted]);
+    if (failed || this.cancelled) throw new Error('转码启动中断');
+    await Promise.race<void>([finished, interrupted]);
+    if (failed || this.cancelled) throw new Error('转码中断');
+  }
+
+  private static makeConfig(videoBps: number): media.AVTranscoderConfig {
+    if (canIUse('SystemCapability.Multimedia.Media.Core')) {
+      return {
+        fileFormat: media.ContainerFormatType.CFT_MPEG_4,
+        videoCodec: media.CodecMimeType.VIDEO_AVC,
+        videoBitrate: videoBps,
+        audioCodec: media.CodecMimeType.AUDIO_AAC,
+        audioBitrate: AUDIO_BITRATE,
+        enableBFrame: true
+      };
+    }
+    throw new Error('设备不支持视频压缩');
   }
 
   /**
@@ -359,6 +379,9 @@ export class VideoTranscoder {
    * @throws { Error } 探测失败交给 fit 或上传入口报告，不伪造元数据。
    */
   static async probeVideo(sourceUri: string): Promise<VideoProbe> {
+    if (!canIUse('SystemCapability.Multimedia.Media.Core') || !canIUse('SystemCapability.Multimedia.Media.AVMetadataExtractor')) {
+      throw new Error('此设备不支持视频信息读取');
+    }
     // fd 先开、extractor 后建,两者的清理必须各自挂在能覆盖到它的 finally 上 ——
     // 与 runPass 同一条规则:把 createAVMetadataExtractor() 留在 try 外面的话,
     // 它一旦 reject,已经开着的 src fd 就再也关不掉了(每传一个视频泄一个)。

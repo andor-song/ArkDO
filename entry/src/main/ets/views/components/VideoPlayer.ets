@@ -2,22 +2,24 @@ import { Log } from '../../services/logging/Log';
 import { fileUri } from '@kit.CoreFileKit';
 import { MediaPlaybackCoordinator } from '../../services/content/MediaPlaybackCoordinator';
 import { MediaSource } from '../../services/content/MediaSource';
+import { WebAddress } from '../../services/content/WebAddress';
 import { ON_DARK_FG } from '../../common/theme/Palette';
 
 const LOG_TAG: string = '[ArkDO][VideoPlayer]';
 
-// 帖子内联视频。媒体源分两类:linux.do 上传件(/uploads/short-url/*.xz,302 到跨源 CDN、CF 挡非浏览器)须先经
-// onResolveMedia(→ host webview 下载委托过盾)下到沙箱再用 Video 播本地;外站公开直链直接把网络地址喂给 Video
-// 组件流式播放,不走下载委托(见 MediaSource)。首帧显示黑底 + 播放按钮,点击后加载并自动播放;参与全局播放协调器。
+// 帖子内联视频。所有源先经受控原生下载器提交到沙箱，Video 只接收本地文件 URI。
+// 首帧显示黑底 + 播放按钮；不支持的源仅允许用户手动在应用内网页查看。
 @Component
 export struct VideoPlayer {
   src: string = '';
   videoAspectRatio: number = 1.78;
   onResolveMedia: (url: string) => Promise<string> = () => Promise.reject(new Error('媒体下载未接入'));
+  onOpenSource: (url: string) => void = () => {};
   // 本地文件 uri(下载完成后填);为空时显示占位。
   @State private localUri: string = '';
   // idle=未开始 / loading=下载中 / ready=已就绪(交给 Video) / error。
   @State private status: string = 'idle';
+  @State private failureHint: string = '';
   // 下载完成时是否自动播放:仅当仍是活跃者(未被其它播放器抢占)才自动播,否则停在首帧等用户点。
   @State private autoPlay: boolean = true;
   private controller: VideoController = new VideoController();
@@ -40,7 +42,7 @@ export struct VideoPlayer {
     try {
       this.controller.pause();
     } catch (error) {
-      Log.e(`${LOG_TAG} pause on coordinator failed: ${JSON.stringify(error)}`);
+      Log.e(`${LOG_TAG} pause on coordinator failed`);
     }
   }
 
@@ -60,6 +62,7 @@ export struct VideoPlayer {
             }
           })
           .onError(() => {
+            this.failureHint = '视频播放失败';
             this.status = 'error';
             this.localUri = '';
           })
@@ -78,10 +81,24 @@ export struct VideoPlayer {
               .renderMode(ImageRenderMode.Template)
               .fillColor(ON_DARK_FG)
               .draggable(false)
-            Text('加载失败，点击重试')
+            Text(this.failureHint)
               .fontSize(13)
               .fontColor(ON_DARK_FG)
               .margin({ top: 10 })
+            Button('重试加载')
+              .fontSize(13)
+              .height(32)
+              .margin({ top: 10 })
+              .onClick(() => {
+                this.start();
+              })
+            Button('在应用内查看')
+              .fontSize(13)
+              .height(32)
+              .margin({ top: 10 })
+              .onClick(() => {
+                this.openSource();
+              })
           } else {
             Image($rawfile('fa_icons/play.svg'))
               .width(30)
@@ -97,7 +114,8 @@ export struct VideoPlayer {
         .width('100%')
         .height('100%')
         .onClick(() => {
-          this.start();
+          // 错误态使用两个独立按钮；祖先点击不能把「查看网页」解释为原生重试。
+          if (this.status !== 'error') this.start();
         })
       }
     }
@@ -109,35 +127,40 @@ export struct VideoPlayer {
     .clip(true)
   }
 
-  private start(): void {
+  private openSource(): void {
+    if (this.coordinatorId === 0) return;
+    const address: string | undefined = WebAddress.resolve(this.src);
+    if (address) this.onOpenSource(address);
+  }
+
+  private async start(): Promise<void> {
     const owner: number = this.coordinatorId;
     if (owner === 0 || this.status === 'loading') {
       return;
     }
     this.status = 'loading';
+    this.failureHint = '';
     // 点击加载即抢占播放:先让其它播放器停下。
     MediaPlaybackCoordinator.notifyStarted(this.coordinatorId);
-    // 外站公开直链:Video 组件直接播网络地址,不经下载委托。
-    if (!MediaSource.needsDownloadBridge(this.src)) {
-      this.autoPlay = MediaPlaybackCoordinator.isActive(this.coordinatorId);
-      this.localUri = this.src;
-      this.status = 'ready';
-      return;
-    }
-    this.onResolveMedia(this.src).then((path: string) => {
+    try {
+      const path: string = await this.onResolveMedia(this.src);
       if (owner !== this.coordinatorId) {
         return;
+      }
+      if (!MediaSource.isLocalFile(path)) {
+        throw new Error('invalid local media file');
       }
       // 下载竞态:加载期间若已被别的播放器抢占,则不自动播,停在首帧等用户点。
       this.autoPlay = MediaPlaybackCoordinator.isActive(this.coordinatorId);
       this.localUri = fileUri.getUriFromPath(path);
       this.status = 'ready';
-    }).catch((error: Object) => {
+    } catch (error) {
       if (owner !== this.coordinatorId) {
         return;
       }
       Log.e(`${LOG_TAG} resolve media failed`);
+      this.failureHint = MediaSource.failureHint(error, '视频加载失败');
       this.status = 'error';
-    });
+    }
   }
 }

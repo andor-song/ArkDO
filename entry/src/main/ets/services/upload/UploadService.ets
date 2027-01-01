@@ -3,7 +3,6 @@ import { fileIo as fs, picker } from '@kit.CoreFileKit';
 import { photoAccessHelper } from '@kit.MediaLibraryKit';
 import { util } from '@kit.ArkTS';
 import { common } from '@kit.AbilityKit';
-import { BusinessError } from '@kit.BasicServicesKit';
 import { Log } from '../logging/Log';
 import { AppConstants } from '../../common/constants/AppConstants';
 import { NetworkResult } from '../network/NetworkTypes';
@@ -201,8 +200,7 @@ export class UploadService {
       const result: photoAccessHelper.PhotoSelectResult = await galleryPicker.select(options);
       return result.photoUris ? result.photoUris : [];
     } catch (error) {
-      const err: BusinessError = error as BusinessError;
-      Log.i(`[ArkDO][Upload] pick failed code=${err.code} msg=${err.message}`);
+      Log.i('[ArkDO][Upload] pick failed');
       return [];
     }
   }
@@ -234,8 +232,7 @@ export class UploadService {
       const uris: string[] = await documentPicker.select(options);
       return uris ? uris : [];
     } catch (error) {
-      const err: BusinessError = error as BusinessError;
-      Log.i(`[ArkDO][Upload] pickFiles failed code=${err.code} msg=${err.message}`);
+      Log.i('[ArkDO][Upload] pickFiles failed');
       return [];
     }
   }
@@ -254,8 +251,7 @@ export class UploadService {
     try {
       encoded = await this.encodeForUpload(uri, settings.maxImageSizeKb);
     } catch (error) {
-      const err: BusinessError = error as BusinessError;
-      Log.i(`[ArkDO][Upload] encode failed code=${err.code} msg=${err.message}`);
+      Log.i('[ArkDO][Upload] encode failed');
       return { error: '图片读取失败' };
     }
     // 原样上传的分支已在读盘前判过超限(见 encodeForUpload),这里拿到的是可展示文案。
@@ -420,8 +416,7 @@ export class UploadService {
         fs.closeSync(file);
       }
     } catch (error) {
-      const err: BusinessError = error as BusinessError;
-      Log.i(`[ArkDO][Upload] read failed code=${err.code} msg=${err.message}`);
+      Log.i('[ArkDO][Upload] read failed');
       return { error: '文件读取失败' };
     }
     return this.uploadEncoded(encoded);
@@ -761,6 +756,7 @@ export class UploadService {
     const file: fs.File = fs.openSync(uri, fs.OpenMode.READ_ONLY);
     try {
       const originalSize: number = fs.statSync(file.fd).size;
+      if (!Number.isSafeInteger(originalSize) || originalSize <= 0) return { error: '图片读取失败' };
       const format: string = this.sniffFormat(file);
       const raw: RawDescriptor = UploadService.rawDescriptor(format);
       // 原样上传前的守卫:超限就直接回文案,一个字节都不读进内存。
@@ -790,8 +786,7 @@ export class UploadService {
       try {
         optimized = await this.optimize(file, originalSize);
       } catch (error) {
-        const err: BusinessError = error as BusinessError;
-        Log.i(`[ArkDO][Upload] optimize failed code=${err.code} msg=${err.message}, keeping original`);
+        Log.i('[ArkDO][Upload] optimize failed, keeping original');
       }
       // 退回原图这条路同样要过守卫:压不动的大图(编完反而更大)不该被整个读进内存。
       return optimized !== undefined ? { file: optimized } : rawGuard();
@@ -983,8 +978,11 @@ export class UploadService {
   // 原样读取文件字节并 base64。宽高交给服务端(/uploads.json 响应里带,故这里给 0 即可)。
   /** @throws { Error } 读取失败交给上传入口报告，不上传不完整文件。 */
   private readRaw(file: fs.File, size: number, fileName: string, mimeType: string): EncodedFile {
+    if (!Number.isSafeInteger(size) || size <= 0 || size > CLIENT_MAX_UPLOAD_BYTES) throw new Error('文件大小无效');
     const buffer: ArrayBuffer = new ArrayBuffer(size);
-    fs.readSync(file.fd, buffer, { offset: 0 });
+    // 选择器提供的文件可能还在同步。短读、文件变化都不能把补零或截断的内容当作完整附件提交。
+    const read = fs.readSync(file.fd, buffer, { offset: 0 });
+    if (read !== size || fs.statSync(file.fd).size !== size) throw new Error('文件未完整读取');
     const base64: string = this.base64Helper.encodeToStringSync(new Uint8Array(buffer));
     return { base64: base64, byteLength: size, fileName: fileName, mimeType: mimeType, width: 0, height: 0 };
   }

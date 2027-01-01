@@ -19,13 +19,13 @@ function method(source, name) {
   return source.slice(start, next + 4);
 }
 
-function viewer({ blocked = false, cached, ready = true, load = async () => undefined } = {}) {
-  const requests = [], cleared = [];
+function viewer({ cached, ready = true, load = async () => undefined } = {}) {
+  const requests = [];
   const cache = { getCached: () => cached, isReady: () => ready, publicImages: () => undefined,
     load: async url => { requests.push(url); return load(url); } };
   const context = vm.createContext({
-    ContentImageCache: { getInstance: () => cache },
-    BlockedImageHosts: { isBlocked: () => blocked && cleared.length === 0, clearBlocked: url => cleared.push(url) }
+    BlockedImageHosts: { isBlocked: () => false, clearBlocked() {} },
+    ContentImageCache: { getInstance: () => cache }
   });
   const methods = ['sourceFor', 'requestBridgeImage', 'resolveUrl', 'placeholderUrl', 'isLoaded', 'markLoaded',
     'markFailed', 'applyBridgeImage', 'onBridgeImageFailed', 'canRetryImage', 'retryImage']
@@ -35,17 +35,18 @@ function viewer({ blocked = false, cached, ready = true, load = async () => unde
     images: [{ url: original, fallbackUrl: preview }, { url: preview, fallbackUrl: '' }],
     bridgeImages: new Map(), bridgeRequested: new Set(), failedIndexes: [], loadedIndexes: [], unavailableUrls: [], closing: false
   });
-  return { component, requests, cleared, cache };
+  return { component, requests, cache };
 }
 
 test('Linux.DO preview prefers original, keeps fallback separate and avoids duplicate completion', () => {
   const { component, requests } = viewer();
   assert.equal(component.placeholderUrl(0), preview);
-  assert.equal(component.sourceFor(component.resolveUrl(0)), original);
+  assert.equal(component.resolveUrl(0), original);
+  assert.equal(component.sourceFor(component.resolveUrl(0)), '');
   component.markLoaded(0); component.markLoaded(0);
   assert.equal(component.isLoaded(0), true);
   assert.equal(component.loadedIndexes.length, 1);
-  assert.deepEqual(requests, []);
+  assert.deepEqual(requests, [original]);
 });
 
 test('original image failure switches only its own page to the optimized URL', () => {
@@ -56,16 +57,16 @@ test('original image failure switches only its own page to the optimized URL', (
   assert.deepEqual(component.failedIndexes, [0]);
 });
 
-test('a blocked CDN preview reuses the decoded inline image without making requests', () => {
+test('a vetted CDN preview reuses the decoded inline image without making requests', () => {
   const cached = {};
-  const { component, requests } = viewer({ blocked: true, cached });
+  const { component, requests } = viewer({ cached });
   assert.equal(component.sourceFor(preview), cached);
   assert.deepEqual(requests, []);
 });
 
-test('blocked image retries are deduplicated and a successful bridge decode replaces the URL', async () => {
+test('native image requests are deduplicated and a successful bridge decode replaces the URL', async () => {
   const pixelMap = {};
-  const { component, requests } = viewer({ blocked: true, load: async () => pixelMap });
+  const { component, requests } = viewer({ load: async () => pixelMap });
   assert.equal(component.sourceFor(preview), '');
   component.requestBridgeImage(preview); await flush();
   assert.equal(component.sourceFor(preview), pixelMap);
@@ -81,29 +82,29 @@ test('bridge not ready does not consume the image retry', async () => {
   assert.deepEqual(requests, [original]);
 });
 
-test('a failed bridge fallback restores native image loading without a retry loop', async () => {
-  const { component, requests, cleared } = viewer({ blocked: true, load: async () => { throw new Error('offline'); } });
+test('a failed account request never restores direct URL loading or loops on failure', async () => {
+  const { component, requests } = viewer({ load: async () => { throw new Error('offline'); } });
   component.sourceFor(preview); await flush();
-  assert.deepEqual(cleared, [preview]);
-  assert.equal(component.sourceFor(preview), preview);
+  assert.equal(component.canRetryImage(1), true);
+  assert.equal(component.sourceFor(preview), '');
   component.requestBridgeImage(preview); await flush();
   assert.deepEqual(requests, [preview]);
 });
 
 test('guest preview failure only selects its vetted optimized picture, never retries via ArkUI URL loading', async () => {
-  const { component, requests, cleared, cache } = viewer();
+  const { component, requests, cache } = viewer();
   cache.publicImages = () => ({});
   assert.equal(component.sourceFor(original), ''); await flush();
   assert.equal(component.resolveUrl(0), preview); assert.equal(component.sourceFor(preview), ''); await flush();
-  assert.equal(component.sourceFor(preview), ''); assert.deepEqual(cleared, []);
+  assert.equal(component.sourceFor(preview), '');
   assert.deepEqual(requests, [original, preview]);
 });
 
-test('guest gallery retries both failed layers once regardless of response order, never marks failure as loaded', async () => {
+for (const guest of [false, true]) test(`${guest ? 'guest' : 'account'} gallery retries both failed layers once regardless of response order, never marks failure as loaded`, async () => {
   for (const order of [[preview, original], [original, preview]]) {
     const pending = new Map(), pixel = {};
     const { component, requests, cache } = viewer({load: url => new Promise(resolve => pending.set(url, resolve))});
-    const loader = {}; cache.publicImages = () => loader;
+    const loader = {}; if (guest) cache.publicImages = () => loader;
     component.sourceFor(preview); component.sourceFor(original);
     pending.get(order[0])(); await flush();
     assert.equal(component.canRetryImage(0), false);
@@ -129,19 +130,15 @@ test('a failed single source has a manual retry on its own page with no automati
   assert.deepEqual(requests, [preview, preview]);
 });
 
-test('sharing uses standard HTTP and bridge routing without a special provider', async () => {
-  const calls = [];
-  const context = vm.createContext({ BlockedImageHosts: { isBlocked: url => url === preview },
-    ContentImageCache: { getInstance: () => ({ publicImages: () => undefined }) } });
-  const source = `class ImageShareService { ${method(shareSource, 'download')} }; ImageShareService`;
-  const Service = vm.runInContext(stripTypeScriptTypes(source, { mode: 'transform' }), context);
-  Service.downloadViaHttp = async (_context, url) => { calls.push(['http', url]); return url === original ? '/cache/normal.png' : undefined; };
-  Service.downloadViaBridge = async (_context, url) => { calls.push(['bridge', url]); return '/cache/bridge.png'; };
-  const external = 'https://example.org/other.png';
-  assert.equal(await Service.download({}, original), '/cache/normal.png');
-  assert.equal(await Service.download({}, preview), '/cache/bridge.png');
-  assert.equal(await Service.download({}, external), '/cache/bridge.png');
-  assert.deepEqual(calls, [['http', original], ['bridge', preview], ['http', external], ['bridge', external]]);
-  context.ContentImageCache = {getInstance: () => ({publicImages: () => ({shareBytes: async () => undefined})})};
-  assert.equal(await Service.download({}, original), undefined); assert.equal(calls.length, 4);
+test('neither the preview nor its share action has an alternate direct network path', () => {
+  assert.doesNotMatch(shareSource, /@kit.NetworkKit|createHttp|BlockedImageHosts/);
+  assert.doesNotMatch(viewerSource, /BlockedImageHosts|\.onError\(/);
+});
+
+for (const result of [undefined, {}]) test(`closing a picture suppresses late ${result ? 'pixels' : 'failure'} and new requests`, async () => {
+  const { component, requests } = viewer({ load: async () => result });
+  component.sourceFor(original); component.closing = true;
+  component.sourceFor(preview); await flush();
+  assert.equal(component.bridgeImages.size, 0); assert.equal(component.unavailableUrls.length, 0);
+  assert.deepEqual(requests, [original]);
 });

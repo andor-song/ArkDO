@@ -1,5 +1,6 @@
 import { TopicCategory } from '../../models/Topic';
 import { RedEnvelopeLink } from '../credit/RedEnvelopeLink';
+import { WebAddress } from './WebAddress';
 import { findClosingTag, findOpenTag, findTagEnd, getTagName, isBlockTag, isClosingTag,
   isHeadingTag } from './html/HtmlLexer';
 import { bestSrcFromTag, extractAttr, hasClass, hasClassContaining, parsePositiveNumber } from './html/HtmlAttrs';
@@ -177,12 +178,16 @@ export class CookedHtmlParser {
         continue;
       }
 
-      // 裸露在块之间的剧透 span 也必须完整交给行内解析，不能把内部图片单独提升。
-      if (tagName === 'span' && CookedHtmlParser.isSpoilerTag(openTag)) {
+      // 普通剧透 span 整段交给行内解析。含嵌入卡片时按剧透块解析，卡片随正文一起揭示。
+      const spoilerSpan: boolean = tagName === 'span' && CookedHtmlParser.isSpoilerTag(openTag);
+      if (spoilerSpan) {
         const spanEnd: number = CookedHtmlParser.elementEnd(html, tagEnd, tagName);
-        pendingInlineHtml = `${pendingInlineHtml}${html.substring(nextTagStart, spanEnd)}`;
-        index = spanEnd;
-        continue;
+        const spanHtml: string = html.substring(nextTagStart, spanEnd);
+        if (!/<iframe\b/i.test(spanHtml)) {
+          pendingInlineHtml += spanHtml;
+          index = spanEnd;
+          continue;
+        }
       }
 
       // 无段落包裹时必须在 img 被单独切出之前处理整张分享图；有些图片只提供 source.srcset。
@@ -199,7 +204,7 @@ export class CookedHtmlParser {
         }
       }
 
-      if (!isBlockTag(tagName)) {
+      if (!isBlockTag(tagName) && !spoilerSpan) {
         pendingInlineHtml = `${pendingInlineHtml}${openTag}`;
         index = tagEnd + 1;
         continue;
@@ -223,6 +228,11 @@ export class CookedHtmlParser {
       }
 
       const closeStart: number = findClosingTag(html, tagEnd + 1, tagName);
+      if (closeStart < 0 && (tagName === 'iframe' || spoilerSpan)) {
+        // 无法确定降级内容或剧透边界，不能把后续图片和链接提到正文中。
+        blocks.push({ type: RichBlockType.UNSUPPORTED, unsupportedKind: '嵌入内容' });
+        break;
+      }
       if (closeStart < 0) {
         pendingInlineHtml = `${pendingInlineHtml}${openTag}`;
         index = tagEnd + 1;
@@ -238,7 +248,7 @@ export class CookedHtmlParser {
       const innerHtml: string = html.substring(tagEnd + 1, closeStart);
       // Discourse 会用站内 iframe + 紧邻的独立链接图提供红包预览和降级入口。合为一张卡，
       // 仅打开降级分享地址，既不加载 iframe，也不把预览图误作可放大的正文图片。
-      if (tagName === 'iframe' && innerHtml.trim().length === 0 &&
+      if (tagName === 'iframe' && !CookedHtmlParser.isSpoilerTag(openTag) && innerHtml.trim().length === 0 &&
         /^(?:https:\/\/linux\.do)?\/(?![/\\])[^\\\s]*$/i.test(extractAttr(openTag, 'src'))) {
         const next: number = closeEnd + 1 + html.substring(closeEnd + 1).search(/\S|$/);
         const pEnd: number = findOpenTag(html, 'p', next) === next ? findTagEnd(html, next) : -1;
@@ -263,9 +273,27 @@ export class CookedHtmlParser {
   }
 
   private static blockFromElement(tagName: string, openTag: string, innerHtml: string): RichBlock[] {
+    // iframe 只交给链接卡片处理。先于图片、行内和 onebox 预览提取，避免加载降级内容里的图片。
+    if (tagName === 'iframe') {
+      const frame: RichBlock = CookedHtmlParser.frameBlock(openTag, innerHtml);
+      if (CookedHtmlParser.isSpoilerTag(openTag)) {
+        return [{ type: RichBlockType.SPOILER, blocks: [frame] }];
+      }
+      return [frame];
+    }
+
+    if (CookedHtmlParser.isSpoilerTag(openTag)) {
+      return [{ type: RichBlockType.SPOILER, blocks: CookedHtmlParser.parseBlocks(innerHtml) }];
+    }
+
+    if ((tagName === 'p' || (tagName === 'aside' && !hasClass(openTag, 'quote')) ||
+      (tagName === 'div' && hasClassContaining(openTag, 'onebox'))) &&
+      /<iframe\b/i.test(innerHtml)) {
+      return CookedHtmlParser.parseBlocks(innerHtml);
+    }
+
     if (tagName === 'p') {
-      const envelope: RichBlock | undefined = CookedHtmlParser.isSpoilerTag(openTag)
-        ? undefined : CookedHtmlParser.communityEnvelopePicture(innerHtml);
+      const envelope: RichBlock | undefined = CookedHtmlParser.communityEnvelopePicture(innerHtml);
       if (envelope) {
         return [envelope];
       }
@@ -357,27 +385,10 @@ export class CookedHtmlParser {
       }];
     }
 
-    // discourse-spoiler-alert 块级剧透:<div class="spoiler">(web 端揭示后变 spoiled)。
-    // 内部照常递归解析,遮蔽交给渲染层,避免旧「待实现」占位把明文泄出来。
-    if (CookedHtmlParser.isSpoilerTag(openTag)) {
-      const spoilerBlocks: RichBlock[] = CookedHtmlParser.parseBlocks(innerHtml);
-      return [{
-        type: RichBlockType.SPOILER,
-        blocks: spoilerBlocks
-      }];
-    }
-
     if (tagName === 'audio' || tagName === 'video') {
       const mediaBlock: RichBlock | undefined = CookedHtmlParser.mediaBlockFromElement(tagName, openTag, innerHtml);
       if (mediaBlock) {
         return [mediaBlock];
-      }
-    }
-
-    if (tagName === 'iframe') {
-      const envelope: RichBlock | undefined = CookedHtmlParser.communityEnvelopeFromFrame(openTag, innerHtml);
-      if (envelope) {
-        return [envelope];
       }
     }
 
@@ -719,7 +730,9 @@ export class CookedHtmlParser {
       const itemHtml: string = innerHtml.substring(openEnd + 1, closeStart);
       // 列表项里裹了块级图(lightbox/大图)时,走 mixedBlocks 把文字与图片拆成块级序列;
       // 纯文字/行内(含 emoji)项保持原有的行内快路径。findImageUnit 只认块级图,emoji 不触发。
-      if (CookedHtmlParser.findImageUnit(itemHtml) !== undefined) {
+      if (/<iframe\b/i.test(itemHtml)) {
+        items.push({ inlines: [], blocks: CookedHtmlParser.parseBlocks(itemHtml) });
+      } else if (CookedHtmlParser.findImageUnit(itemHtml) !== undefined) {
         items.push({
           inlines: [],
           blocks: CookedHtmlParser.mixedBlocks(itemHtml)
@@ -803,7 +816,7 @@ export class CookedHtmlParser {
     return {
       type: RichBlockType.UNSUPPORTED,
       unsupportedKind: kind,
-      text: text.length > 0 ? text : `${kind}待实现`
+      text
     };
   }
 
@@ -875,14 +888,33 @@ export class CookedHtmlParser {
     return block;
   }
 
-  private static communityEnvelopeFromFrame(openTag: string, innerHtml: string): RichBlock | undefined {
-    // Discourse 的嵌入代理地址不是领取页。优先使用 iframe 内的公开降级链接，不执行或改写嵌入内容。
+  private static frameBlock(openTag: string, innerHtml: string): RichBlock {
+    // 只认公开红包分享页，优先使用站内嵌入代理提供的降级链接。普通 iframe 不采用内部链接或预览。
     const anchorStart: number = findOpenTag(innerHtml, 'a', 0);
     const anchorEnd: number = anchorStart >= 0 ? findTagEnd(innerHtml, anchorStart) : -1;
-    const fallback: string = anchorEnd >= 0
-      ? decodeHtmlEntities(extractAttr(innerHtml.substring(anchorStart, anchorEnd + 1), 'href')).trim() : '';
-    const src: string = decodeHtmlEntities(extractAttr(openTag, 'src')).trim();
-    return CookedHtmlParser.communityEnvelopeCard(COMMUNITY_ENVELOPE_SHARE.test(fallback) ? fallback : src);
+    const fallback: string = anchorEnd >= 0 && !/spoiler|spoiled/i.test(innerHtml)
+      ? decodeHtmlEntities(extractAttr(innerHtml.substring(anchorStart, anchorEnd + 1), 'href')) : '';
+    const src: string = decodeHtmlEntities(extractAttr(openTag, 'src'));
+    const share: string = COMMUNITY_ENVELOPE_SHARE.test(fallback) ? fallback : src;
+    if (COMMUNITY_ENVELOPE_SHARE.test(share) && WebAddress.absolute(share)) {
+      const envelope: RichBlock | undefined = CookedHtmlParser.communityEnvelopeCard(share);
+      if (envelope) return envelope;
+    }
+
+    const href: string | undefined = WebAddress.resolve(src);
+    const domain: string = href ? WebAddress.host(href) : '';
+    // 红包站点的其他路径（如领取接口）及仿冒域名不能通过通用嵌入链接绕过分享页检查。
+    if (!href || !domain || /(?:^|\.)(?:hb\.unsnow\.org|hb\.lafi\.sh)(?:\.|$)/.test(domain)) {
+      return { type: RichBlockType.UNSUPPORTED, unsupportedKind: '嵌入内容' };
+    }
+
+    const title: string = decodeHtmlEntities(extractAttr(openTag, 'title')).trim();
+    return {
+      type: RichBlockType.ONEBOX,
+      href,
+      domain,
+      title: title || '打开嵌入内容'
+    };
   }
 
   private static communityEnvelopePicture(innerHtml: string): RichBlock | undefined {
@@ -955,11 +987,6 @@ export class CookedHtmlParser {
 
     if (tagName === 'table' || combined.indexOf('<table') >= 0) {
       return '表格';
-    }
-
-    // <video>/<audio> 已由 mediaBlockFromElement 提升为播放块,这里只兜住 iframe 类嵌入(YouTube/B 站等)。
-    if (tagName === 'iframe' || combined.indexOf('<iframe') >= 0) {
-      return '视频/嵌入内容';
     }
 
     if (hasClassContaining(openTag, 'onebox')) {

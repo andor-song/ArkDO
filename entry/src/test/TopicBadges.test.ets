@@ -3,6 +3,8 @@ import { FaIconDefinition, getFaIcon, hasLoadedFaIcons, loadFaIconsFromJson } fr
 import { getCategoryIcon, getTagColor, getTagIcon } from '../main/ets/views/components/TopicBadgeUtils';
 import { getTagIconStyle, hasLoadedTagIcons, loadTagIconsFromJson } from '../main/ets/views/components/TagIconRegistry';
 import { TopicCategory } from '../main/ets/models/Topic';
+import { CurrentSite } from '../main/ets/services/site/CurrentSite';
+import { withSiteBaseUrl } from './LinuxSiteScope';
 
 export default function topicBadgesTest() {
   describe('topicBadgesTest', () => {
@@ -42,20 +44,30 @@ export default function topicBadgesTest() {
 
       expect(count).assertEqual(2);
       expect(hasLoadedTagIcons()).assertTrue();
-      expect(getTagIconStyle('软件开发')?.iconId).assertEqual('file-code');
-      expect(getTagIconStyle('NSFW')?.iconId).assertEqual('triangle-exclamation');
-      expect(getTagIconStyle('ChatGPT')?.iconId).assertEqual(undefined);
+      withSiteBaseUrl(CurrentSite, '', () => {
+        expect(getTagIconStyle('软件开发')).assertEqual(undefined);
+      });
+      withSiteBaseUrl(CurrentSite, 'https://linux.do', () => {
+        expect(getTagIconStyle('软件开发')?.iconId).assertEqual('file-code');
+        expect(getTagIconStyle('NSFW')?.iconId).assertEqual('triangle-exclamation');
+        expect(getTagIconStyle('ChatGPT')?.iconId).assertEqual(undefined);
+      });
     });
 
     it('resolvesTagIconOnlyFromLoadedLinuxDoTagIconResource', 0, () => {
       loadFaIconsFromJson('[{"id":"file-code"},{"id":"code"}]');
       loadTagIconsFromJson('[{"tagName":"软件开发","iconId":"file-code","color":"#669d34"}]');
 
-      const icon: FaIconDefinition | undefined = getTagIcon('软件开发');
-
-      expect(icon?.id).assertEqual('file-code');
-      expect(getTagColor('软件开发')).assertEqual('#669d34');
-      expect(getTagIcon('ChatGPT')?.id).assertEqual(undefined);
+      withSiteBaseUrl(CurrentSite, '', () => {
+        expect(getTagIcon('软件开发')).assertEqual(undefined);
+        expect(getTagColor('软件开发')).assertEqual('#6B7280');
+      });
+      withSiteBaseUrl(CurrentSite, 'https://linux.do', () => {
+        const icon: FaIconDefinition | undefined = getTagIcon('软件开发');
+        expect(icon?.id).assertEqual('file-code');
+        expect(getTagColor('软件开发')).assertEqual('#669d34');
+        expect(getTagIcon('ChatGPT')?.id).assertEqual(undefined);
+      });
     });
 
   });
