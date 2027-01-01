@@ -13,14 +13,16 @@ export const PREF_KEY_MODE: string = 'doh_mode';
 /**
  * 内置 DoH:不可删除,首次启动种子数据,也是删除 active 后的兜底。
  * 新安装默认使用系统 DNS。开关打开后使用所选预设；五条内置项缺失时自动补回。
- * 阿里云/360/DNSPod 为国内国情优选预设(供切进/测速),arkdo 为备用预设。
+ * 预设名称不代表可用性；实际可达性取决于当前网络与服务状态。
  */
 export const DOH_EDGE_ID: string = 'builtin-edge';
-const DOH_EDGE_NAME: string = '论坛优选';
+const DOH_EDGE_NAME: string = '论坛线路 B';
 export const DOH_EDGE_URL: string = 'https://edge.47258.xyz/linuxdo';
 
-// 保留原 id 兼容旧安装(旧版持久化里 active/列表都引用它);现降为第二预设。
+// 保留原 id 兼容旧安装，不能因单次测速结果迁移已保存的选择。
 export const DOH_BUILTIN_ID: string = 'builtin-default';
+// 只用于全新配置的预选项。DoH 仍默认关闭，既有选择不变。
+export const DOH_FRESH_DEFAULT_ID: string = DOH_BUILTIN_ID;
 
 export const DOH_ALI_ID: string = 'builtin-ali';
 const DOH_ALI_NAME: string = '阿里云 DNS';
@@ -34,7 +36,7 @@ export const DOH_DNSPOD_ID: string = 'builtin-dnspod';
 const DOH_DNSPOD_NAME: string = '腾讯 DNSPod';
 const DOH_DNSPOD_URL: string = 'https://doh.pub/dns-query';
 
-const DOH_BUILTIN_NAME: string = '论坛备用';
+const DOH_BUILTIN_NAME: string = '论坛线路 A';
 export const DOH_BUILTIN_URL: string = 'https://arkdo.ddd.oaifree.com/query-dns';
 
 /** DoH 解析模式:AUTO 失败回退系统 DNS(稳妥);SECURE_ONLY 只用 DoH,失败即加载失败。 */
@@ -138,15 +140,14 @@ export class DohProfiles {
     };
   }
 
-  // 内置项顺序:edge(默认激活,唯一保 linux.do 真 IP) → 国内三家(国情优选) → arkdo(备用)。
-  // 种子/兜底统一走这里。edge 保持原位第一位,确保旧安装升级后默认激活项不变。
+  // 新安装先展示预选项。既有配置按保存的顺序展示，不以位置推断当前选择。
   static builtinServers(): DohServer[] {
     return [
-      DohProfiles.edgeServer(),
+      DohProfiles.builtinServer(),
       DohProfiles.aliServer(),
       DohProfiles.server360(),
       DohProfiles.dnspodServer(),
-      DohProfiles.builtinServer()
+      DohProfiles.edgeServer()
     ];
   }
 
@@ -166,13 +167,10 @@ export class DohProfiles {
         const candidate: DohServer = item as DohServer;
         if (typeof candidate.id === 'string' && typeof candidate.name === 'string' &&
           typeof candidate.url === 'string' && typeof candidate.builtin === 'boolean') {
-          result.push({
-            id: candidate.id,
-            name: candidate.id === DOH_BUILTIN_ID && candidate.url === DOH_BUILTIN_URL && candidate.builtin
-              ? DOH_BUILTIN_NAME : candidate.name,
-            url: candidate.url,
-            builtin: candidate.builtin
-          });
+          let name = candidate.name;
+          if (candidate.builtin && candidate.id === DOH_BUILTIN_ID && candidate.url === DOH_BUILTIN_URL) name = DOH_BUILTIN_NAME;
+          if (candidate.builtin && candidate.id === DOH_EDGE_ID && candidate.url === DOH_EDGE_URL) name = DOH_EDGE_NAME;
+          result.push({ id: candidate.id, name, url: candidate.url, builtin: candidate.builtin });
         } else if (!restoreBuiltins) {
           return [];
         }
@@ -187,29 +185,9 @@ export class DohProfiles {
     if (!restoreBuiltins) {
       return result;
     }
-    // 补回缺失的内置项。为保持内置顺序稳定(edge → 阿里 → 360 → DNSPod → arkdo),
-    // 按该顺序用「倒序 unshift」依次补位:后补的会站到更前面。
-    // 对旧安装(仅有 arkdo,甚至只有 edge+arkdo)升级后即补齐全部内置;对新装 seed 已全,这里是无操作。
-    const hasBuiltin: boolean = result.some((s: DohServer) => s.id === DOH_BUILTIN_ID);
-    if (!hasBuiltin) {
-      result.unshift(DohProfiles.builtinServer());
-    }
-    const hasDnspod: boolean = result.some((s: DohServer) => s.id === DOH_DNSPOD_ID);
-    if (!hasDnspod) {
-      result.unshift(DohProfiles.dnspodServer());
-    }
-    const has360: boolean = result.some((s: DohServer) => s.id === DOH_360_ID);
-    if (!has360) {
-      result.unshift(DohProfiles.server360());
-    }
-    const hasAli: boolean = result.some((s: DohServer) => s.id === DOH_ALI_ID);
-    if (!hasAli) {
-      result.unshift(DohProfiles.aliServer());
-    }
-    const hasEdge: boolean = result.some((s: DohServer) => s.id === DOH_EDGE_ID);
-    if (!hasEdge) {
-      result.unshift(DohProfiles.edgeServer());
-    }
-    return result;
+    // 仅展示时补齐缺失项，不覆盖已保存的行，也不把补齐结果用于自动切换。
+    const missing = DohProfiles.builtinServers().filter((preset: DohServer): boolean =>
+      !result.some((saved: DohServer): boolean => saved.id === preset.id));
+    return missing.concat(result);
   }
 }

@@ -1,10 +1,9 @@
 import { common } from '@kit.AbilityKit';
 import { http } from '@kit.NetworkKit';
 import { AppConstants } from '../../common/constants/AppConstants';
-import { DohManager } from '../network/DohManager';
-import { DohServer } from '../network/DohProfiles';
-import { WebSessionManager } from '../web/WebSessionManager';
-import { AuthTokenStore, AuthTokenSnapshot } from '../session/AuthTokenStore';
+import { DohProfiles, DohResolveMode, DohSelection, DohServer } from '../network/DohProfiles';
+import { DohResolver } from '../network/DohResolver';
+import { NativeAccountContext } from '../session/NativeAccountContext';
 import { FileLogger } from '../logging/FileLogger';
 import { Log } from '../logging/Log';
 
@@ -14,15 +13,9 @@ const PROBE_TIMEOUT_MS: number = 6000;
 const TAIL_LINE_LIMIT: number = 25;
 
 /**
- * 一键网络快照：把「当时网络为什么不通」需要的证据一次性采集下来。
- *
- * 起因：用户报「杀掉后台 + 某个 Wi-Fi 下一直刷不出来」，而日志只留 3MB、几小时就滚掉，
- * 隔天再查没有现场。这里把四类信息并排放好，一次点击即可导出/复制：
- *   1) DoH 配置与**实测**（所有 DNS 是否走 DoH、当前条目、能否解析出结果）
- *   2) **直连**实测（绕开 DoH，用来区分「DoH 不通」还是「整条网络不通」）
- *   3) 登录/cookie 现状（`_t` / `cf_clearance` 存在性——掉登录与 CF 都看这两个）
- *   4) 最近的关键日志行（宿主加载、会话判定、网络失败、挑战）
- * 报告只展示给用户，不再回写系统或文件日志。
+ * 手动网络快照：按持久设置测试所选 DoH，仅在关闭或自动模式下允许匿名直连。
+ * 配置不可用时不发请求。报告保留原生会话验证状态和最近的诊断摘要，
+ * 不读取网页 Cookie，不把报告内容写回日志。
  */
 export class NetworkSnapshotService {
   static async collect(context: common.Context): Promise<string> {
@@ -30,25 +23,10 @@ export class NetworkSnapshotService {
     lines.push(`[网络快照] ${new Date().toISOString()}`);
     lines.push(`站点 ${AppConstants.BASE_URL}`);
 
-    const enabled: boolean = DohManager.isEnabled(context);
-    if (enabled) {
-      const mode: string = String(DohManager.getMode(context));
-      const active: DohServer = DohManager.getActiveServer(context);
-      const host: string = NetworkSnapshotService.safeDohHost(active.url);
-      lines.push(`DoH 配置 enabled=true mode=${mode} host=${host}`);
-      if (host !== '无效地址') {
-        lines.push(`DoH 实测 ${await NetworkSnapshotService.probeDoh(active.url)}`);
-      }
-    } else {
-      lines.push('DoH 已关闭，跳过解析服务测试');
-    }
-    lines.push(`直连实测 ${await NetworkSnapshotService.probeDirect()}`);
+    await NetworkSnapshotService.collectProbes(context, lines);
 
-    const cfPresence: string = String(WebSessionManager.getCookiePresenceForUrl(AppConstants.BASE_URL, 'cf_clearance'));
-    lines.push(`Cookie cf_clearance=${cfPresence}`);
-    // 认证 cookie 单独成段(而不是并进上面那行):要说的东西不止"有没有"——还包括
-    // "是哪一枚""备份是不是同一枚""有没有被判死过",一行塞不下,而这几项正是掉登录的判据。
-    lines.push(AuthTokenStoreSummary.describe(await AuthTokenStore.snapshot(context)));
+    lines.push(`原生会话 ${NativeAccountContext.get() ? '已验证' : '未验证'}`);
+    lines.push('网页 Cookie 未读取（原生诊断不访问网页会话仓）');
 
     lines.push('--- 最近关键日志 ---');
     const tail: string[] = FileLogger.tailLines(800);
@@ -70,7 +48,42 @@ export class NetworkSnapshotService {
     return lines.join('\n');
   }
 
-  // DoH 实测：JSON 接口带 name/type，能解析出答案才算通。
+  private static async collectProbes(context: common.Context, lines: string[]): Promise<void> {
+    const selected: DohSelection | undefined = DohProfiles.readSelection(context);
+    if (!selected) {
+      lines.push('DoH 配置不可用，请检查 DoH 设置');
+      lines.push('直连实测 已跳过');
+      return;
+    }
+    const active: DohServer | undefined = selected.server;
+    if (!active) {
+      lines.push('DoH 已关闭，跳过解析服务测试');
+    } else {
+      const host: string = NetworkSnapshotService.safeDohHost(active.url);
+      lines.push(`DoH 配置 enabled=true mode=${selected.mode} host=${host}`);
+      if (host === '无效地址') {
+        lines.push('直连实测 已跳过（DoH 配置不可用，请检查 DoH 设置）');
+        return;
+      }
+      lines.push(`DoH 实测 ${await NetworkSnapshotService.probeDoh(active.url)}`);
+      if (selected.mode !== DohResolveMode.AUTO) {
+        lines.push('直连实测 已跳过（严格 DoH 模式不回退系统 DNS）');
+        return;
+      }
+    }
+
+    // 直连前再次确认仍是同一选择；不借用新配置重试本次诊断。
+    const current: DohSelection | undefined = DohProfiles.readSelection(context);
+    if (!current) {
+      lines.push('直连实测 已跳过（DoH 配置不可用，请检查 DoH 设置）');
+    } else if (current.mode !== selected.mode || current.server?.id !== active?.id || current.server?.url !== active?.url) {
+      lines.push('直连实测 已跳过（DoH 配置已变更）');
+    } else {
+      lines.push(`直连实测 ${await NetworkSnapshotService.probeDirect()}`);
+    }
+  }
+
+  // 仅展示端点主机，不把鉴权查询参数或完整地址写进报告。
   private static safeDohHost(rawUrl: string): string {
     const prefix: string = 'https://';
     if (!rawUrl.startsWith(prefix)) {
@@ -120,65 +133,46 @@ export class NetworkSnapshotService {
   }
 
   private static async probeDoh(baseUrl: string): Promise<string> {
-    if (baseUrl.length === 0) {
-      return '未配置 DoH 条目';
+    const resolver = new DohResolver();
+    const start: number = Date.now();
+    const failure: string = '无解析结果，请检查 DoH 设置';
+    try {
+      // 复用应用真实 RFC8484 解析与响应校验，不以 JSON 关键字猜测成功。
+      const addresses: string[] = await resolver.resolve(baseUrl, 'linux.do');
+      return `耗时=${Date.now() - start}ms ${addresses.length > 0 ? `有效地址=${addresses.length}` : failure}`;
+    } catch (_) {
+      return `耗时=${Date.now() - start}ms ${failure}`;
+    } finally {
+      resolver.dispose();
     }
-    const separator: string = baseUrl.indexOf('?') >= 0 ? '&' : '?';
-    return NetworkSnapshotService.probe(`${baseUrl}${separator}name=linux.do&type=A`, 'application/dns-json', true);
   }
 
-  // 直连实测：复用宿主引导页那个极轻的同源文档，顺带验证会话链路。
+  // 仅关闭/自动模式下手动诊断，无身份凭据、不保存正文、不跟随重定向。
   private static async probeDirect(): Promise<string> {
-    return NetworkSnapshotService.probe(`${AppConstants.BASE_URL}/session/csrf.json`, 'application/json', false);
+    return NetworkSnapshotService.probe(`${AppConstants.BASE_URL}/session/csrf.json`, 'application/json');
   }
 
-  private static async probe(url: string, accept: string, expectDnsAnswer: boolean): Promise<string> {
+  private static async probe(url: string, accept: string): Promise<string> {
     const request: http.HttpRequest = http.createHttp();
     const start: number = Date.now();
     try {
+      request.enableAutoCookie(false);
       const response: http.HttpResponse = await request.request(url, {
         method: http.RequestMethod.GET,
         header: { 'Accept': accept },
+        usingCache: false, usingProxy: false, maxRedirects: 0, maxLimit: 65536,
         connectTimeout: PROBE_TIMEOUT_MS,
         readTimeout: PROBE_TIMEOUT_MS,
         expectDataType: http.HttpDataType.STRING
       });
       const elapsed: number = Date.now() - start;
       const body: string = typeof response.result === 'string' ? response.result as string : '';
-      const detail: string = expectDnsAnswer
-        ? (body.indexOf('"Answer"') >= 0 ? ' 有解析结果' : ' 无解析结果')
-        : ` bodyLength=${body.length}`;
-      return `status=${response.responseCode} 耗时=${elapsed}ms${detail}`;
+      return `status=${response.responseCode} 耗时=${elapsed}ms bodyLength=${body.length}`;
     } catch (error) {
       // 平台异常文本可能回显完整请求 URL 或其查询参数,诊断报告只保留可执行的状态信息。
       return `异常 耗时=${Date.now() - start}ms`;
     } finally {
       request.destroy();
     }
-  }
-}
-/**
- * 把凭据账本翻成一段人话。单独立一个函数（而不是就地拼字符串）是为了让「快照」与
- * 「登录状态页」用同一套措辞 —— 排查时两边说法不一致会让人怀疑自己看错了。
- */
-class AuthTokenStoreSummary {
-  static describe(snapshot: AuthTokenSnapshot): string {
-    const lines: string[] = [];
-    const hasJarToken: boolean = snapshot.jarFingerprint !== '—';
-    const hasBackupToken: boolean = snapshot.backupFingerprint !== '—';
-    const tokensMatch: boolean = hasJarToken && hasBackupToken && snapshot.jarFingerprint === snapshot.backupFingerprint;
-    lines.push(`认证令牌 jar=${snapshot.jarPresence} 备份=${snapshot.backupPresent ? '存在' : '无'}` +
-      ` 一致=${tokensMatch ? '是' : '否'} cookie仓长度=${snapshot.headerLength}`);
-    // 「jar 与备份不是同一枚」本身不是错误 —— 服务端每 10 分钟轮换，备份天然落后。
-    // 它只在同时「被判死」时才危险，所以判死那两行才是重点。
-    if (snapshot.jarMarkedDead || snapshot.backupMarkedDead) {
-      lines.push('⚠ 本机仍有已被服务端拒绝过的令牌（已停止使用它，不会再写回）');
-    }
-    if (snapshot.lastRejectedAt > 0) {
-      lines.push('拒签记录=有');
-    } else {
-      lines.push('拒签记录=无');
-    }
-    return lines.join('\n');
   }
 }

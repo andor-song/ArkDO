@@ -9,9 +9,9 @@ import { ThemeManager } from '../common/theme/ThemeManager';
 import { BreakpointManager } from '../common/utils/BreakpointManager';
 import { ImmersiveWindow } from '../common/utils/ImmersiveWindow';
 import { DohManager } from '../services/network/DohManager';
+import { NativeNetworkLifecycle } from '../services/network/NativeNetworkLifecycle';
 import { FileLogger } from '../services/logging/FileLogger';
 import { AppStateEventBus } from '../services/session/AppStateEventBus';
-import { WebSessionManager } from '../services/web/WebSessionManager';
 import { LINUXDO_FA_SYMBOLS_RAWFILE, loadFaIconsFromRawContent } from '../views/components/FaIcon';
 import { LINUXDO_TAG_ICONS_RAWFILE, loadTagIconsFromRawContent } from '../views/components/TagIconRegistry';
 import { ArkWebNetworkBridge } from '../services/network/ArkWebNetworkBridge';
@@ -40,6 +40,7 @@ const DOMAIN = 0x0000;
 
 export default class EntryAbility extends UIAbility {
   private crashObserverId: number = -1;
+  private releaseNetworkWatch?: () => void;
 
   onCreate(want: Want, launchParam: AbilityConstant.LaunchParam): void {
     // 日志系统须最先初始化,后续经 Log 门面写入的日志才能落盘。
@@ -48,12 +49,11 @@ export default class EntryAbility extends UIAbility {
     // 计时锚点①:应用启动。与首页帖子列表开始加载的日志配对,测量冷启动到首屏拉取的耗时。
     Log.i(`[ArkDO][Startup] stage=appOnCreate ts=${Date.now()}`);
     this.registerCrashHandler();
-    // 当前论坛:必须排在最前面。全 app 的 BASE_URL / LOGIN_URL / HOST_BOOTSTRAP_URL 都由它
-    // 派生,DoH 要按它的域名下发、宿主 webview 要按它的 origin 引导、首页要按它拉列表——
-    // 任何一项跑在它前面都会拿到空地址。未配置论坛时保持未配置状态,由首启引导页接手。
+    // 先初始化 Linux.DO 地址，供深链解析、DoH 配置和首页请求使用。
     CurrentSite.init(this.context);
+    this.releaseNetworkWatch = NativeNetworkLifecycle.acquire();
     // 深链(arkdo://)须在 CurrentSite.init 之后处理:同站相对路径要按当前论坛的 BASE_URL
-    // 才能规整成绝对地址。命中后由 EventBus 挂起,等宿主就绪再消费(冷启动 pending 通路)。
+    // 才能规整成绝对地址。命中后由 EventBus 挂起，等根页就绪再消费。
     this.handleDeepLinkWant(want, 'onCreate');
     // 长按图标的快捷入口同样要在冷启动生效:此刻页面树还没建起来，只能写成待认领的令牌，
     // 由根页挂载时认领(与上面深链的 pending 通路同构)。
@@ -67,8 +67,7 @@ export default class EntryAbility extends UIAbility {
     // 响应式断点监听:决定平板横屏双栏 / 竖屏单栏,须早于首页渲染写入初始值。手机恒为非宽屏。
     BreakpointManager.init();
     HoldingHandManager.init(this.context);
-    // 「首页新话题提醒」开关：读盘并种入 AppStorage 镜像，须早于宿主 webview 与首页挂载，
-    // 保证首个 onPageEnd 的注入决策拿到正确值(默认关⇒不注入长轮询)。
+    // 首页挂载前恢复「首页新话题提醒」开关，供原生实时订阅使用。
     RealtimeTopicsPrefs.load(this.context);
     BadgeFilterPrefs.load(this.context);
     // 「抽奖帖提醒」开关：读盘并种入 AppStorage 镜像，须早于详情页挂载(默认开)，
@@ -91,7 +90,7 @@ export default class EntryAbility extends UIAbility {
     // 领取意图必须在首次页面出现前具备持久化能力；初始化失败时领取流程保持只读。
     RedEnvelopeAttemptStore.init(this.context);
     NativeGuestPolicy.initialize(this.context);
-    DohManager.init(this.context, true);
+    DohManager.init(this.context);
     this.loadIconAssets();
     // 冷启动清空音视频缓存目录,避免下载文件无限堆积占存储。
     ArkWebNetworkBridge.clearMediaCacheDir(this.context);
@@ -117,6 +116,8 @@ export default class EntryAbility extends UIAbility {
   }
 
   onDestroy(): void {
+    this.releaseNetworkWatch?.();
+    this.releaseNetworkWatch = undefined;
     hilog.info(DOMAIN, 'testTag', '%{public}s', 'Ability onDestroy');
     HoldingHandManager.destroy();
     this.unregisterCrashHandler();
@@ -167,10 +168,6 @@ export default class EntryAbility extends UIAbility {
     HoldingHandManager.pause();
     // 退后台可能随即被系统回收,把缓冲日志强制落盘,避免丢最后一段。
     FileLogger.flush();
-    // Discourse 的 `_t` 认证 cookie 每活跃约 10 分钟就被服务端轮换一次,新值先落在 Chromium
-    // 内存 cookie 仓;若进程在后台被回收前未落盘,冷启动会从磁盘恢复过期旧 `_t` → 掉登录。
-    // 退后台是被回收前最后可确定执行代码的时机,在此 flush 一次,保证磁盘快照=最新 `_t`。
-    if (DohManager.isWebEngineReady()) WebSessionManager.saveCookies('onBackground');
   }
 
   // 异常只记录发生时间和类别，避免把原始堆栈里的用户数据带入导出文件。
@@ -217,7 +214,7 @@ export default class EntryAbility extends UIAbility {
     }
 
     // 表情表不在这里加载:它已改为按当前论坛从 /emojis.json 动态获取(EmojiCatalogService),
-    // 由 RootTabPage 在宿主就绪后触发,冷启动先吃磁盘缓存。此处只留下与站点无关的图标字库。
+    // 由 RootTabPage 触发，冷启动先读磁盘缓存。此处只留下与站点无关的图标字库。
   }
 
   // 载入随包的中继配置(relay-config.json,不进版本控制)。文件缺失属正常情况——

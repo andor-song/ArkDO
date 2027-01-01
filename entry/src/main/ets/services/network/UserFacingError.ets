@@ -225,11 +225,13 @@ const NET_ERROR_CONNECTION_RESET: number = -101;
 const NET_ERROR_CONNECTION_REFUSED: number = -102;
 const NET_ERROR_NAME_NOT_RESOLVED: number = -105;
 const NET_ERROR_INTERNET_DISCONNECTED: number = -106;
+const NET_ERROR_SSL_PROTOCOL_ERROR: number = -107;
 const NET_ERROR_ADDRESS_UNREACHABLE: number = -109;
 const NET_ERROR_CONNECTION_TIMED_OUT: number = -118;
 const NET_ERROR_CERT_COMMON_NAME_INVALID: number = -200;
-const NET_ERROR_CERT_DATE_INVALID: number = -201;
-const NET_ERROR_CERT_AUTHORITY_INVALID: number = -202;
+const NET_ERROR_SSL_OBSOLETE_VERSION_OR_CIPHER: number = -218;
+const NET_ERROR_CERT_END: number = -219;
+const NET_ERROR_EMPTY_RESPONSE: number = -324;
 
 /**
  * 网页加载失败的用户语言。
@@ -241,26 +243,31 @@ const NET_ERROR_CERT_AUTHORITY_INVALID: number = -202;
  */
 export function friendlyWebLoadFailure(errorCode: number): string {
   if (errorCode === NET_ERROR_NAME_NOT_RESOLVED) {
-    // 本仓最主要的一条:linux.do 的 DNS 在国内被污染,DoH 没开时首屏必然解析失败。
-    return '域名解析失败,请在设置里开启 DoH 后重试';
+    return '域名解析失败，请检查 DoH 设置后重试';
   }
   if (errorCode === NET_ERROR_INTERNET_DISCONNECTED) {
-    return '当前没有网络连接,请检查 Wi-Fi 或移动数据';
+    return '当前没有网络连接，请检查 Wi-Fi 或移动数据';
   }
   if (errorCode === NET_ERROR_TIMED_OUT || errorCode === NET_ERROR_CONNECTION_TIMED_OUT) {
-    return '连接超时,请检查网络后重试';
+    return '连接超时，请检查网络后重试';
   }
   if (errorCode === NET_ERROR_CONNECTION_REFUSED || errorCode === NET_ERROR_ADDRESS_UNREACHABLE) {
-    return '连不上这个地址,可能需要代理才能访问';
+    return '无法连接到这个地址，请检查网络和代理设置';
   }
   if (errorCode === NET_ERROR_CONNECTION_RESET || errorCode === NET_ERROR_CONNECTION_CLOSED) {
     // linux.do 在 CF 边缘会间歇性 RST,重试通常就好 —— 这句要明确说「可以再试一次」。
-    return '连接被中断,请稍后重试';
+    return '连接被中断，请稍后重试';
   }
-  if (errorCode === NET_ERROR_CERT_COMMON_NAME_INVALID || errorCode === NET_ERROR_CERT_DATE_INVALID ||
-    errorCode === NET_ERROR_CERT_AUTHORITY_INVALID) {
+  if (errorCode === NET_ERROR_SSL_PROTOCOL_ERROR || errorCode === NET_ERROR_SSL_OBSOLETE_VERSION_OR_CIPHER) {
+    return '无法建立安全连接，请检查网络后重试';
+  }
+  if (errorCode === NET_ERROR_EMPTY_RESPONSE) {
+    return '服务器未返回任何内容，请稍后重试';
+  }
+  // ArkWeb NetErrorList 中的证书错误范围，含证书吊销、弱密钥和有效期等错误。
+  if (errorCode <= NET_ERROR_CERT_COMMON_NAME_INVALID && errorCode > NET_ERROR_CERT_END) {
     // 证书错误时绝不能引导用户「继续访问」:那正是中间人攻击的样子。
-    return '这个网站的安全证书有问题,为安全起见已停止加载';
+    return '这个网站的安全证书有问题，为安全起见已停止加载';
   }
-  return '页面打不开,请检查网络后重试';
+  return '页面打不开，请检查网络后重试';
 }

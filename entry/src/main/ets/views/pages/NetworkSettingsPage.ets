@@ -2,7 +2,8 @@ import { DEFAULT_ACCENT, THEME_ACCENT_KEY, ThemeAccent } from '../../common/them
 import { common } from '@kit.AbilityKit';
 import { HdsNavigation, HdsNavigationTitleMode } from '@kit.UIDesignKit';
 import { DohManager } from '../../services/network/DohManager';
-import { DohServer } from '../../services/network/DohProfiles';
+import { DOH_AUTO_LOOKUP_MS } from '../../services/network/DohResolver';
+import { DohProfiles, DohResolveMode, DohSelection } from '../../services/network/DohProfiles';
 import { ChallengeShortcutPrefs } from '../../services/challenge/ChallengeShortcutPrefs';
 import { SYS_TOP_INSET_KEY } from '../../common/utils/ImmersiveWindow';
 import { SETTINGS_DOH_TICK } from '../../common/constants/StorageKeys';
@@ -20,7 +21,6 @@ import { buildImmersiveTitleBarStyle } from '../../common/ui/ImmersiveTitleBarSt
 @Component
 export struct NetworkSettingsPage {
   @StorageProp(THEME_ACCENT_KEY) private accent: ThemeAccent = DEFAULT_ACCENT;
-  siteReader: boolean = false;
   @Prop nativeGuest: boolean = false;
   // 窗口常驻全屏布局:内容层自行避让状态栏(背景层已天然铺满整屏,含状态栏条)。
   @StorageProp(SYS_TOP_INSET_KEY) private sysTopInset: number = 0;
@@ -43,7 +43,7 @@ export struct NetworkSettingsPage {
 
   aboutToAppear(): void {
     this.refreshDohSummary();
-    if (!this.siteReader && !this.nativeGuest) this.loadChallengeShortcutEnabled();
+    if (!this.nativeGuest) this.loadChallengeShortcutEnabled();
   }
 
   // NavDestination 重新可见(从 DoH 配置页 pop 回)时由 dohTick 变更触发,重读最新 DoH 摘要。
@@ -82,13 +82,11 @@ export struct NetworkSettingsPage {
 
         Column() {
           this.DohCell()
-          if (!this.siteReader) {
-            this.HairlineInset()
-            this.SettingCell($r('sys.symbol.doc_text'), '公开阅读', '访客模式', () => {
-              this.onOpenPublicReader();
-            })
-          }
-          if (!this.siteReader && !this.nativeGuest) {
+          this.HairlineInset()
+          this.SettingCell($r('sys.symbol.doc_text'), '公开阅读', '访客模式', () => {
+            this.onOpenPublicReader();
+          })
+          if (!this.nativeGuest) {
             this.HairlineInset()
             // 主动过盾:打开交互式 CF 验证页(https://linux.do/challenge)手动过 Cloudflare。
             this.SettingCell($r('sys.symbol.checkmark_shield'), '刷新 Cloudflare 通行证', '', () => {
@@ -269,14 +267,21 @@ export struct NetworkSettingsPage {
     return this.getUIContext().getHostContext() as common.Context;
   }
 
-  // 直接从 DohManager 读当前开关与生效服务器,组装摘要文案;不依赖 @StorageProp 的跨页刷新。
+  // 按原生请求实际读取的配置展示，不把配置损坏误报成关闭或内置预设。
   private refreshDohSummary(): void {
-    const context: common.Context = this.hostContext();
-    const enabled: boolean = DohManager.isEnabled(context);
-    const active: DohServer = DohManager.getActiveServer(context);
-    this.dohSummary = enabled ? active.name : '已关闭';
-    this.dohSiteHint = enabled && !DohManager.isActiveServerAvailableForCurrentSite(context) ?
-      '当前使用系统 DNS，已保留 DoH 配置' : '';
+    const selected: DohSelection | undefined = DohProfiles.readSelection(this.hostContext());
+    if (!selected) {
+      this.dohSummary = 'DoH 配置不可用';
+      this.dohSiteHint = '请检查 DoH 服务和解析模式';
+    } else if (!selected.server) {
+      this.dohSummary = '已关闭';
+      this.dohSiteHint = '';
+    } else {
+      this.dohSummary = DohManager.displayName(selected.server);
+      this.dohSiteHint = !DohManager.serverMatchesCurrentSite(selected.server) ? '当前使用系统 DNS，已保留 DoH 配置' :
+        selected.mode === DohResolveMode.AUTO ? `自动，原生解析失败或约 ${DOH_AUTO_LOOKUP_MS / 1000} 秒内未获得地址时可能使用系统 DNS` :
+          '仅 DoH，解析失败时不回退';
+    }
   }
 
   private async loadChallengeShortcutEnabled(): Promise<void> {

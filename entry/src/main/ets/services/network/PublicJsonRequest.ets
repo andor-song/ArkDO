@@ -1,3 +1,5 @@
+import { NativeClearanceContext } from './NativeClearanceContext';
+import { detectChallenge } from './ChallengeDetector';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { http } from '@kit.NetworkKit';
 import { util } from '@kit.ArkTS';
@@ -9,7 +11,8 @@ import { unexpectedResponse } from './NetworkResults';
 import { isPublicForumPath } from './PublicForumPath';
 import { DohResolver } from './DohResolver';
 import { PublicDnsPolicy, publicDnsKey } from './PublicDnsPolicy';
-import { DOH_LOOKUP_FAILED, StrictDohRequest, StrictHttpResponse } from './StrictDohRequest';
+import { PublicReadTask } from './PublicReadTask';
+import { StrictDohRequest, StrictHttpResponse } from './StrictDohRequest';
 
 const JSON_LIMIT: number = 5 * 1024 * 1024;
 
@@ -19,7 +22,6 @@ export function stopped<T>(reason: string): NetworkResult<T> {
 
 function connectionReason(code: number): string {
   switch (code) {
-    case DOH_LOOKUP_FAILED: return '严格 DoH 未能解析站点，请检查所选 DoH 服务。';
     case 2300005:
     case 2300006: return '域名解析失败，请检查网络与 DNS 设置。';
     case 2300007: return '无法连接 Linux.DO，请检查网络。';
@@ -52,7 +54,15 @@ function isJson(headers: Object): boolean {
 
 // 单个公开请求。独立阅读窗口与主客户端共用固定来源、DNS、响应及取消规则。
 export class PublicJsonRequest {
-  private active?: http.HttpRequest;
+  private active?: PublicReadTask;
+  private anonymousOnly: boolean = false;
+
+  // 独立可读性检查不使用账户、网页状态、ETag 或重定向，结果不能直接授予账户权限。
+  static anonymousProbe(dns: () => PublicDnsPolicy): PublicJsonRequest {
+    const probe = new PublicJsonRequest(dns);
+    probe.anonymousOnly = true;
+    return probe;
+  }
   private strict?: StrictDohRequest;
   private dns: () => PublicDnsPolicy;
   private sharedResolver?: DohResolver;
@@ -64,9 +74,9 @@ export class PublicJsonRequest {
   }
 
   cancel(): void {
-    const request: http.HttpRequest | undefined = this.active;
+    const request = this.active;
     this.active = undefined;
-    request?.destroy();
+    request?.cancel();
     const strict = this.strict;
     this.strict = undefined;
     strict?.cancel();
@@ -79,6 +89,7 @@ export class PublicJsonRequest {
     if (!isPublicForumPath(path)) return stopped<T>('此功能需要登录。');
     const dns = this.dns();
     const key = publicDnsKey(dns);
+    const clearanceGeneration = NativeClearanceContext.generation();
     if (dns === undefined || key === undefined) {
       const blocked = stopped<T>('当前 DNS 配置不可用，请检查 DoH 设置。');
       if (blocked.error) blocked.error.suggestNetworkSettings = true;
@@ -87,12 +98,14 @@ export class PublicJsonRequest {
     if (AppConstants.BASE_URL !== PUBLIC_ORIGIN || this.active || this.strict) {
       return stopped<T>('公开阅读暂不可用。');
     }
-    let request: http.HttpRequest | undefined = undefined;
+    let request: PublicReadTask | undefined = undefined;
     let strict: StrictDohRequest | undefined = undefined;
     const current = (): boolean => this.active === request && this.strict === strict &&
-      AppConstants.BASE_URL === PUBLIC_ORIGIN && publicDnsKey(this.dns()) === key;
+      AppConstants.BASE_URL === PUBLIC_ORIGIN && publicDnsKey(this.dns()) === key &&
+      NativeClearanceContext.generation() === clearanceGeneration;
     try {
-      const header: Record<string, string> = { 'Accept': 'application/json' };
+      const accept: Record<string, string> = { 'Accept': 'application/json' };
+      const header = this.anonymousOnly ? accept : NativeClearanceContext.apply(PUBLIC_ORIGIN, accept);
       const previous = validator?.take(path, key);
       if (previous) {
         header['If-None-Match'] = previous.etag;
@@ -111,34 +124,43 @@ export class PublicJsonRequest {
         response = await strict.get(url, endpoint, resolver, header, JSON_LIMIT, current, typeof dns === 'string');
       }
       if (!response && current()) {
-        request = http.createHttp();
+        request = new PublicReadTask();
         this.active = request;
-        request.enableAutoCookie(false);
-        response = await request.request(url, {
+        response = await request.fetch(url, {
           method: http.RequestMethod.GET, header,
-          connectTimeout: 8000, readTimeout: 15000, usingCache: false, reuseConnections: true,
+          connectTimeout: 8000, readTimeout: 15000, usingCache: false, usingProxy: false, reuseConnections: true,
           maxRedirects: 0, maxLimit: JSON_LIMIT, expectDataType: http.HttpDataType.STRING
         });
       }
       if (!response || !current()) {
         return stopped<T>('连接配置已变更，请重新加载。');
       }
-      if (headerValue(response.header, 'cf-mitigated').toLowerCase() === 'challenge') {
-        // 访客通道不使用 WebView 的验证 Cookie，保留原生重试入口。
-        return { success: false, statusCode: response.responseCode, challengeState: ChallengeState.NONE,
-          error: { code: NetworkErrorCode.CHALLENGE_REQUIRED, requiresChallenge: false, message: 'Cloudflare challenge',
+      let body: string | undefined;
+      try {
+        const decoded = strict && response.result instanceof ArrayBuffer ?
+          util.TextDecoder.create('utf-8').decodeToString(new Uint8Array(response.result)) : response.result;
+        if (typeof decoded === 'string') body = decoded;
+      } catch (_) {
+        // 解码失败时仍保留独立响应头中的验证信号，不使用响应正文。
+      }
+      const cfMitigated = headerValue(response.header, 'cf-mitigated');
+      const challengeState = detectChallenge(response.responseCode, headerValue(response.header, 'content-type'),
+        body ?? '', cfMitigated);
+      if (challengeState === ChallengeState.REQUIRED) {
+        // 验证态仅提示用户打开可见页面，不表示已有可交接的验证凭据。
+        return { success: false, statusCode: response.responseCode, challengeState,
+          error: { code: NetworkErrorCode.CHALLENGE_REQUIRED, requiresChallenge: true, message: 'Cloudflare challenge',
+            cfMitigated: cfMitigated.split(',').some((value: string): boolean =>
+              value.trim().toLowerCase() === 'challenge') ? 'challenge' : undefined,
             userReason: 'Linux.DO 要求 Cloudflare 访问验证，暂时无法加载公开内容。' } };
       }
       if (response.responseCode === 304 && previous && validator && validator.confirm(previous, response.header)) {
         return { success: true, statusCode: 304, challengeState: ChallengeState.NONE, data: previous.data };
       }
-      if (response.responseCode !== 200 || !isJson(response.header)) {
+      if (response.responseCode !== 200 || !isJson(response.header) || body === undefined) {
         return denied<T>(response.responseCode);
       }
       try {
-        const body = strict && response.result instanceof ArrayBuffer ?
-          util.TextDecoder.create('utf-8').decodeToString(new Uint8Array(response.result)) : response.result;
-        if (typeof body !== 'string') return denied<T>(200);
         const data: T | undefined = parse(body);
         if (data === undefined) {
           return denied<T>(200);
@@ -151,15 +173,17 @@ export class PublicJsonRequest {
     } catch (err) {
       if (!current()) return stopped<T>('连接配置已变更，请重新加载。');
       const code: number = (err as BusinessError)?.code ?? 0;
+      const reason = StrictDohRequest.isLookupFailure(err as Object) ?
+        (typeof dns === 'string' ? 'DoH 解析异常，请检查所选 DoH 服务。' : '严格 DoH 未能解析站点，请检查所选 DoH 服务。') :
+        connectionReason(code);
       return { success: false, statusCode: 0, challengeState: ChallengeState.NONE,
         error: { code: NetworkErrorCode.NETWORK_FAILURE,
           suggestNetworkSettings: code !== 2300047 && code !== 2300063,
           failureKind: code === 2300028 ? NetworkFailureKind.TIMEOUT : NetworkFailureKind.TRANSPORT,
-          requiresChallenge: false, message: '公开阅读请求失败', userReason: connectionReason(code) } };
+          requiresChallenge: false, message: '公开阅读请求失败', userReason: reason } };
     } finally {
       if (request && this.active === request) {
         this.active = undefined;
-        request.destroy();
       }
       if (strict && this.strict === strict) this.strict = undefined;
     }

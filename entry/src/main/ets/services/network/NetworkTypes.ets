@@ -46,6 +46,8 @@ export interface NetworkError {
   code: NetworkErrorCode;
   message: string;
   requiresChallenge: boolean;
+  // 仅保留可信的质询标志，不保存任意响应头。
+  cfMitigated?: 'challenge';
   // 见 NetworkFailureKind。仅当 code===NETWORK_FAILURE 且有意义时给出。
   failureKind?: NetworkFailureKind;
   // **可以直接展示给用户**的原因:服务端按站点语言本地化过的校验文案(Discourse 422 的 errors[]),
@@ -57,6 +59,8 @@ export interface NetworkError {
   userReason?: string;
   // 访客连接失败或 DNS 配置阻止请求，不包括一般本地取消、限流和站点故障。
   suggestNetworkSettings?: boolean;
+  // 只读订阅收到 HTTP 429 时，服务端要求的最短等待时间。此字段不授权重放业务请求。
+  retryAfterMs?: number;
 }
 
 export interface NetworkResult<T> {
@@ -91,11 +95,17 @@ export interface HttpHeaderEntry {
 
 export interface JsonRequestOptions {
   notifyChallenge?: boolean;
+  // 业务归属可在异步预检、解析期间失效。只能否决派发，不能放宽客户端自身的检查。
+  canDispatch?: () => boolean;
   // 写请求可选的同源来源页（如帖子页）。
   referrer?: string;
 }
 
 export interface JsonNetworkClient {
+  // Only the switchable UI bridge supplies these. A bound reader never follows a later grant.
+  bindAudience?(): JsonNetworkClient;
+  audienceCurrent?(): boolean;
+  watchAudience?(listener: () => void): () => void;
   getJson(path: string, options?: JsonRequestOptions): Promise<NetworkResult<string>>;
   postForm(path: string, body: string, options?: JsonRequestOptions): Promise<NetworkResult<string>>;
   // POST + application/json body(发表评论/回复用),CSRF/cookie 与 postForm 同源自动处理。

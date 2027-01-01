@@ -1,51 +1,23 @@
 import { ChallengeState } from './NetworkTypes';
 
-const CLOUDFLARE_MARKERS: string[] = [
-  'cloudflare',
-  'cf-chl',
-  'challenge-platform',
-  'turnstile',
-  'just a moment'
-];
-
-export function detectChallenge(statusCode: number, contentType: string, body: string,
+export function detectChallenge(_statusCode: number, contentType: string, body: string,
   cfMitigated: string = ''): ChallengeState {
-  const normalizedContentType: string = contentType.toLowerCase();
-  const normalizedBody: string = body.toLowerCase();
-  const normalizedCfMitigated: string = cfMitigated.toLowerCase();
-  const isJson: boolean =
-    normalizedContentType.indexOf('application/json') >= 0 || looksLikeJson(normalizedBody);
-
-  // 真正的 Cloudflare 校验页永远是 HTML（text/html，状态码 403/503 等），绝不会是合法 JSON。
-  // 因此对 2xx + 合法 JSON 的响应直接放行，避免帖子标题里的 "Cloudflare" 等子串被误判成校验。
-  if (isJson && statusCode >= 200 && statusCode < 300) {
-    return ChallengeState.NONE;
-  }
-
-  if (normalizedCfMitigated.indexOf('challenge') >= 0) {
+  // 先核对独立的响应头，避免把明确拦截的 200 响应当成消息或采纳其 Cookie。
+  if (cfMitigated.split(',').some((value: string): boolean => value.trim().toLowerCase() === 'challenge')) {
     return ChallengeState.REQUIRED;
   }
 
-  // 关键字子串匹配只作用于非 JSON（HTML/文本）正文。
-  if (!isJson && containsCloudflareMarker(normalizedBody)) {
-    return ChallengeState.REQUIRED;
-  }
-
-  // 403/429、普通登录页和错误页本身都不足以证明是 CF。没有明确标头或正文特征时,
-  // 交给网络层按普通 HTTP/响应结构错误处理,避免把掉登录误报成需要过盾。
-  return ChallengeState.NONE;
+  const text = body.trimStart();
+  if (text.startsWith('{') || text.startsWith('[') ||
+    (!text.startsWith('<') && contentType.toLowerCase().includes('json'))) return ChallengeState.NONE;
+  return containsChallengeMarkup(text) ? ChallengeState.REQUIRED : ChallengeState.NONE;
 }
 
-function containsCloudflareMarker(normalizedBody: string): boolean {
-  for (let index: number = 0; index < CLOUDFLARE_MARKERS.length; index++) {
-    if (normalizedBody.indexOf(CLOUDFLARE_MARKERS[index]) >= 0) {
-      return true;
-    }
-  }
-  return false;
-}
-
-function looksLikeJson(normalizedBody: string): boolean {
-  const trimmedBody: string = normalizedBody.trim();
-  return trimmedBody.startsWith('{') || trimmedBody.startsWith('[');
+// 论坛首页会内嵌帖子标题和普通的 CDN 脚本。只认验证页结构，403/429、品牌名和 jsd 均不足以暂停账号。
+function containsChallengeMarkup(text: string): boolean {
+  return /<(?:title|html|body)\b[^<>]*>\s*(?:just a moment[.…]*|cloudflare cf-chl)\s*(?:<|$)/i.test(text) ||
+    /<(?:form|div|input)\b[^<>]*\s(?:id|name)\s*=\s*["']?(?:challenge-form|cf-challenge-running|cf-chl-[\w-]+|cf-turnstile-response)\b/i.test(text) ||
+    /<div\b[^<>]*\sclass\s*=\s*["'][^"'<>]*\bcf-turnstile\b/i.test(text) ||
+    /<script\b[^<>]*>[^<]*\b(?:window\.)?_cf_chl_opt\s*=/i.test(text) ||
+    /<script\b[^<>]*\ssrc\s*=\s*["']?[^\s"'<>]*\/cdn-cgi\/challenge-platform\/[\w/-]*\/orchestrate\b/i.test(text);
 }

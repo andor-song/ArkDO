@@ -1,2 +1,5 @@
 {
+  "@hms.collaboration.rcp": { "source": "src/mock/NativeRcp.mock.ets" },
+  "@ohos.url": { "source": "src/mock/NativeUrl.mock.ets" },
+  "@ohos.util": { "source": "src/mock/NativeUtf8.mock.ets" }
 }
