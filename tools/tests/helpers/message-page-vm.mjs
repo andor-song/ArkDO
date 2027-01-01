@@ -20,23 +20,39 @@ export const followedUser = username => ({ user: { id: 2, username }, isFollowed
 export function messagePageFixture(name, options = {}) {
   const calls = [], keys = [], loginListeners = new Set();
   let loginRequests = 0, writes = 0;
+  let retained = new Map(), nextRows;
   const f = uiFixture({
     SYS_TOP_INSET_KEY: 'top', SYS_BOTTOM_INSET_KEY: 'bottom', APP_IS_WIDE_STORAGE_KEY: 'wide',
     MESSAGE_CENTER_HOST_TICK: 'messageCenterHostTick',
-    Scroller: class {}, RelativeTime: { fromNow: () => '' },
+    Scroller: class {},
     Log: { i() {} }, friendlyFailure: () => '网络异常，请重试', rawFailure: () => 'test',
     immersiveTitleBarContentTopSpacer: () => 64,
     requiresHdsLayoutSafeAreaAvoidance: () => true, requiresHdsComponentSafeArea: () => true,
     buildImmersiveTitleBarStyle: () => ({}), getFaIcon: id => ({ id }),
     promptToast() {}, TOAST_SHORT_MS: 2000,
-    NotificationEventBus: { current: () => ({ unread: 1 }), subscribe: () => () => {},
+    NotificationEventBus: { authoritativeVersion: () => 0, current: () => ({ unread: 1 }), subscribe: () => () => {},
       decrementUnread() {}, publish() {} },
     LoginGate: {
       requestLogin() { loginRequests++; }, ensureLoggedIn: () => true,
       subscribeBecameLoggedIn(fn) { loginListeners.add(fn); return () => loginListeners.delete(fn); }
     },
-    ForEach(items, render, key) { for (let i = 0; i < items.length; i++) { if (key) keys.push(key(items[i], i)); render(items[i], i); } }
+    ForEach(items, render, key) {
+      for (let i = 0; i < items.length; i++) {
+        const id = key?.(items[i], i);
+        if (key) keys.push(id);
+        // ArkUI keeps the builder's captured row for an existing key. Re-evaluate
+        // modifiers (e.g. opacity) against live page state, not a new row value.
+        if (options.retainRows && (items === page.threads || items === page.items)) {
+          const row = retained.get(id) ?? items[i];
+          nextRows.set(id, row);
+          render(row, i);
+        } else {
+          render(items[i], i);
+        }
+      }
+    }
   });
+  f.load('common/utils/RelativeTime');
   f.load('common/theme/Metrics');
   f.load('common/theme/ThemeAccent');
   for (const key of ['HdsNavigationTitleMode', 'NavigationMode', 'LayoutSafeAreaType', 'LayoutSafeAreaEdge',
@@ -70,11 +86,16 @@ export function messagePageFixture(name, options = {}) {
     unfollowUser() { writes++; return Promise.resolve(messageOk(true)); }
   };
   f.context.NotificationApi = class {
+    audienceCurrent() { return true; }
     load(...args) { return read('reminders', ...args); }
     markRead() { writes++; return Promise.resolve(true); }
     markAllRead() { writes++; return Promise.resolve(true); }
   };
   f.load('services/notification/NotificationFilter');
+  if (name === 'NotificationPage') {
+    Object.assign(f.context, { AppConstants: { BASE_URL: 'https://linux.do' }, url: { URL: { parseURL: x => new URL(x) } } });
+    for (const path of ['content/WebAddress', 'credit/RedEnvelopeLink', 'content/LinkRouter']) f.load(`services/${path}`);
+  }
   f.load('services/notification/NotificationRouting');
   const source = readEts(`views/${name === 'BottomTabBar' ? 'components' : 'pages'}/${name}`);
   const code = source.replace(/^import\s+[\s\S]*?\s+from\s+['"][^'"]+['"];\s*$/gm, '')
@@ -84,7 +105,12 @@ export function messagePageFixture(name, options = {}) {
   const { Page, sections } = f.run(`(() => {${lower(code)}\nreturn {Page: ${name}, sections: typeof MessageCenterSection === 'undefined' ? undefined : MessageCenterSection};})()`);
   const page = Object.assign(new Page(), { bridge: {}, isArkWebReady: true, username: 'alice',
     getUIContext: () => ({}) }, options.props);
-  const render = () => { f.nodes.length = 0; keys.length = 0; page.build(); return f.nodes; };
+  const render = () => {
+    f.nodes.length = 0; keys.length = 0; nextRows = new Map();
+    page.build();
+    retained = nextRows;
+    return f.nodes;
+  };
   const mount = () => { page.aboutToAppear?.(); return render(); };
   const storage = (key, value) => {
     const declaration = new RegExp(`@StorageProp\\(${key}\\)\\s+@Watch\\('([^']+)'\\)\\s+(?:private )?(\\w+)`).exec(source);

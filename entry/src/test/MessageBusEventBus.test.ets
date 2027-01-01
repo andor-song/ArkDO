@@ -141,15 +141,16 @@ export default function messageBusEventBusTest() {
     it('routesScopedRejectionForConfirmationWithoutChallengeOrReload', 0, () => {
       const sessionVersion: number = SessionEventBus.getCurrentVersion();
       const challengeVersion: number = ChallengeEventBus.getCurrentVersion();
-      let received: SessionRejectedEvent | undefined = undefined;
+      const rejections: SessionRejectedEvent[] = [];
       const unsubscribe: () => void = SessionEventBus.subscribeRejected((event: SessionRejectedEvent) => {
-        received = event;
+        rejections.push(event);
       });
       MessageBusEventBus.publishPayload(JSON.stringify({
         type: 'session-rejected', statusCode: 403,
         siteEpoch: CurrentSite.epoch, sessionVersion: sessionVersion
       }));
       unsubscribe();
+      const received: SessionRejectedEvent | undefined = rejections.pop();
       expect(received?.source).assertEqual('/message-bus');
       expect(received?.statusCode).assertEqual(403);
       expect(received?.anonymousConfirmed).assertFalse();

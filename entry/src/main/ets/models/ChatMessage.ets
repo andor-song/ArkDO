@@ -12,11 +12,18 @@ export interface ChatMessageUser {
   avatar_template?: string;
 }
 
+export interface ChatLink {
+  url: string;
+  label: string;
+}
+
 // 一条聊天消息。
 export interface ChatMessage {
   id: number;
   // 消息正文（纯文本）。
   message: string;
+  // 服务端确认后才提供可点击目标；不改变可复制的消息正文。
+  links?: ChatLink[];
   // 作者。
   user?: ChatMessageUser;
   // ISO 时间。

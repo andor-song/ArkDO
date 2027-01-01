@@ -1,3 +1,5 @@
+import { NativeAccountContext, NativeAccountGrant } from '../session/NativeAccountContext';
+import { NotificationEventBus } from './NotificationEventBus';
 import { Log } from '../logging/Log';
 import { AppConstants } from '../../common/constants/AppConstants';
 import { NotificationItem, RawNotification, RawNotificationData, RawNotificationsResponse } from '../../models/Notification';
@@ -65,17 +67,38 @@ interface NotificationVisual {
 }
 
 // markReadByTopic 结果:marked=是否确实标记了一条未读;notificationType=被标记通知的类型
-// (marked=false 时无意义),供上层判断高优先级(私信等)。
+// 成功时带回解析后的通知 ID 与优先级，列表与推送共用相同口径。
 export interface MarkReadByTopicResult {
   marked: boolean;
   notificationType: number;
+  notificationId?: number;
+  highPriority?: boolean;
+}
+
+export interface NotificationListResult extends NetworkResult<NotificationItem[]> {
+  // offset 按原始数组长度推进，不能使用过滤无效行或去重后的可见条数。
+  sourceCount?: number;
+}
+
+interface MarkReadReply {
+  success?: boolean | string;
+  error?: string;
+  errors?: string[];
 }
 
 export class NotificationApi {
   private bridge: JsonNetworkClient;
+  private owner?: NativeAccountGrant;
+  // 不同入口最终可能指向同一个通知。只合并同一授权中的在途写，失败不自动重试。
+  private static pending: WeakMap<NativeAccountGrant, Map<number, Promise<boolean>>> = new WeakMap();
 
   constructor(bridge: JsonNetworkClient) {
-    this.bridge = bridge;
+    this.bridge = bridge.bindAudience?.() ?? bridge;
+    this.owner = NativeAccountContext.get();
+  }
+
+  audienceCurrent(): boolean {
+    return (!this.owner || this.owner.owns()) && (!this.bridge.audienceCurrent || this.bridge.audienceCurrent());
   }
 
   // 拉取通知列表。首次进页用 recent=true(服务端顺带 bump seen 清红点);
@@ -83,7 +106,7 @@ export class NotificationApi {
   // filterTypeNames:通知类型名(replied/mentioned…),由通知页顶部的筛选 chips 给出;
   // 不传或空数组都不发 filter_by_types——「全部」必须等价于不带该参数。
   async load(limit: number, offset: number, recent: boolean,
-    filterTypeNames?: string[]): Promise<NetworkResult<NotificationItem[]>> {
+    filterTypeNames?: string[]): Promise<NotificationListResult> {
     const path: string = buildNotificationsPath(limit, offset, recent, filterTypeNames);
     if (filterTypeNames !== undefined && filterTypeNames.length > 0) {
       Log.i(`${LOG_TAG} filtering by types=${filterTypeNames.join(',')}`);
@@ -102,15 +125,19 @@ export class NotificationApi {
     }
 
     const items: NotificationItem[] = [];
+    let sourceCount: number = 0;
     try {
       const payload: RawNotificationsResponse = JSON.parse(response.data ? response.data : '{}') as RawNotificationsResponse;
-      const list: RawNotification[] = payload.notifications ? payload.notifications : [];
+      if (!Array.isArray(payload?.notifications)) throw new Error('missing notification list');
+      const list: RawNotification[] = payload.notifications;
+      sourceCount = list.length;
       for (let index: number = 0; index < list.length; index++) {
         const parsed: NotificationItem | undefined = this.parseOne(list[index]);
         if (parsed) {
           items.push(parsed);
         }
       }
+      if (sourceCount > 0 && items.length === 0) throw new Error('invalid notification rows');
     } catch (error) {
       return {
         success: false,
@@ -129,18 +156,51 @@ export class NotificationApi {
       success: true,
       statusCode: response.statusCode,
       challengeState: response.challengeState,
+      sourceCount: sourceCount,
       data: items
     };
   }
 
+  // 传输成功并不等于业务成功：显式拒绝时不能把本地行和角标清掉。
+  private markConfirmed(response: NetworkResult<string>): boolean {
+    if (!response.success) return false;
+    if (response.statusCode === 204 || response.statusCode === 205) return true;
+    try {
+      const body = JSON.parse(response.data ?? '') as MarkReadReply;
+      if (!body || typeof body !== 'object' || Array.isArray(body) || body.error ||
+        (body.errors !== undefined && (!Array.isArray(body.errors) || body.errors.length > 0))) return false;
+      return body.success === undefined || body.success === true || body.success === 'OK';
+    } catch (_) {
+      return false;
+    }
+  }
+
   // 标记单条已读。
-  async markRead(id: number): Promise<boolean> {
+  async markRead(id: number, canDispatch?: () => boolean): Promise<boolean> {
+    if (!Number.isSafeInteger(id) || id <= 0 || !this.audienceCurrent() || (canDispatch && !canDispatch())) return false;
+    const owner = this.owner;
+    if (!owner) return this.sendMark(id, canDispatch);
+    if (NotificationEventBus.hasRead(id)) return true;
+    const pending = NotificationApi.pending.get(owner) ?? new Map<number, Promise<boolean>>();
+    const existing = pending.get(id);
+    if (existing) return existing;
+    NotificationApi.pending.set(owner, pending);
+    const request = this.sendMark(id, canDispatch);
+    pending.set(id, request);
+    try {
+      return await request;
+    } finally {
+      pending.delete(id);
+    }
+  }
+
+  private async sendMark(id: number, canDispatch?: () => boolean): Promise<boolean> {
     const response: NetworkResult<string> = await this.bridge.putForm(MARK_READ_PATH, `id=${id}`, {
       referrer: `${AppConstants.BASE_URL}/`,
+      canDispatch: (): boolean => this.audienceCurrent() && (!canDispatch || canDispatch()),
       notifyChallenge: false
     });
-    Log.i(`${LOG_TAG} markRead id=${id} success=${response.success}`);
-    return response.success;
+    return this.markConfirmed(response);
   }
 
   // 点系统推送打开帖子时,把该帖对应楼层那条"未读"通知标为已读。
@@ -148,10 +208,9 @@ export class NotificationApi {
   // linux.do 针对性挡下(需手动过盾)的高频后台接口,拿它标已读不可靠;通知接口则正常。
   // 推送 payload 只带 topic_id + post_number(无 notification_id),故只能反查。
   //   postNumber 缺省(某些通知类型无楼层)时,退化为按 topicId 匹配首条未读。
-  // 返回:marked 仅当"确实找到一条未读并成功标记"为 true;notificationType 供上层判断
-  // 是否高优先级(私信等),据此决定铃铛的 highPriority 是否也减 1。
-  async markReadByTopic(topicId: number, postNumber?: number): Promise<MarkReadByTopicResult> {
-    if (topicId <= 0) {
+  // 返回匹配行的身份和优先级，供角标按通知去重。
+  async markReadByTopic(topicId: number, postNumber?: number, canDispatch?: () => boolean): Promise<MarkReadByTopicResult> {
+    if (topicId <= 0 || (canDispatch && !canDispatch())) {
       return { marked: false, notificationType: 0 };
     }
     // 只需最近这一批即可覆盖刚到的推送;recent=false 避免顺带 bump seen 把整个红点清掉。
@@ -167,9 +226,10 @@ export class NotificationApi {
       return { marked: false, notificationType: 0 };
     }
 
-    const ok: boolean = await this.markRead(target.id);
+    if (canDispatch && !canDispatch()) return { marked: false, notificationType: 0 };
+    const ok: boolean = await this.markRead(target.id, canDispatch);
     Log.i(`${LOG_TAG} markReadByTopic topicId=${topicId} post=${postNumber ?? -1} id=${target.id} type=${target.type} success=${ok}`);
-    return { marked: ok, notificationType: target.type };
+    return { marked: ok, notificationType: target.type, notificationId: target.id, highPriority: target.highPriority };
   }
 
   private matchUnreadByTopic(items: NotificationItem[], topicId: number, postNumber?: number): NotificationItem | undefined {
@@ -197,16 +257,19 @@ export class NotificationApi {
 
   // 全部标记已读(不带 id)。
   async markAllRead(): Promise<boolean> {
+    if (!this.audienceCurrent()) return false;
     const response: NetworkResult<string> = await this.bridge.putForm(MARK_READ_PATH, '', {
+      canDispatch: (): boolean => this.audienceCurrent(),
       referrer: `${AppConstants.BASE_URL}/`,
       notifyChallenge: false
     });
-    Log.i(`${LOG_TAG} markAllRead success=${response.success}`);
-    return response.success;
+    return this.markConfirmed(response);
   }
 
   private parseOne(raw: RawNotification): NotificationItem | undefined {
-    if (typeof raw.id !== 'number' || typeof raw.notification_type !== 'number') {
+    if (!raw || typeof raw.id !== 'number' || !Number.isSafeInteger(raw.id) || raw.id <= 0 ||
+      typeof raw.notification_type !== 'number' || !Number.isSafeInteger(raw.notification_type) ||
+      raw.notification_type <= 0 || typeof raw.read !== 'boolean') {
       return undefined;
     }
     const data: RawNotificationData = raw.data ? raw.data : {};
@@ -224,31 +287,35 @@ export class NotificationApi {
       id: raw.id,
       type: raw.notification_type,
       read: raw.read === true,
-      // 服务端标的「高优先级」原样透传(私信那类)。单条标记已读时靠它决定减哪个桶,
-      // 免得在本仓再抄一份 HIGH_PRIORITY 类型编号表——那份已经有 NotificationService 一处了。
-      highPriority: raw.high_priority === true,
+      // 显式 false 也有意义；仅旧版缺字段时按私信类型推断。
+      highPriority: typeof raw.high_priority === 'boolean' ? raw.high_priority :
+        raw.notification_type === T_PRIVATE_MESSAGE || raw.notification_type === T_INVITED_TO_PM,
       createdAt: raw.created_at ? raw.created_at : '',
       actorName: actorName,
       actorUsername: actor,
       avatarTemplate: avatarTemplate,
       actionText: visual.actionText,
       title: title,
-      topicId: typeof raw.topic_id === 'number' ? raw.topic_id : undefined,
-      postNumber: typeof raw.post_number === 'number' ? raw.post_number : undefined,
-      slug: raw.slug,
+      topicId: this.positiveId(raw.topic_id),
+      postNumber: this.positiveId(raw.post_number),
+      slug: typeof raw.slug === 'string' ? raw.slug : undefined,
       // 频道 id 只认正整数:0 / 缺字段 / 站点没装 Chat 都留 undefined,交给点击分流兜底。
       chatChannelId: this.resolveChannelId(raw, data),
-      url: raw.url && raw.url.length > 0 ? raw.url : undefined,
+      url: typeof raw.url === 'string' && raw.url.length > 0 ? raw.url : undefined,
       iconId: visual.iconId,
       iconColor: visual.iconColor
     };
   }
 
+  private positiveId(value?: number): number | undefined {
+    return value !== undefined && Number.isSafeInteger(value) && value > 0 ? value : undefined;
+  }
+
   // 聊天频道 id:先看 data.chat_channel_id,再看 url 里的 /chat/c/{slug}/{id}。
   // 两条证据是不同版本上游给的不同口径(移动端序列化器一度只带 url),取到任一即可。
   private resolveChannelId(raw: RawNotification, data: RawNotificationData): number | undefined {
-    const fromData: number = typeof data.chat_channel_id === 'number' ? data.chat_channel_id : 0;
-    if (fromData > 0) {
+    const fromData = this.positiveId(data.chat_channel_id);
+    if (fromData !== undefined) {
       return fromData;
     }
     const fromUrl: number = chatChannelIdFromUrl(raw.url);

@@ -100,6 +100,35 @@ test('an unconfirmed session failure hides all account readers and offers an exp
   assert.equal(f.find('HdsNavigation').props.titleBar.content.menu, undefined);
 });
 
+test('message center recovery keeps the explanation and action together without exposing private panels', () => {
+  const state = { isLoggedIn: false, username: '', hasCheckedSession: true, isCheckingSession: false,
+    isArkWebReady: true, hostReadyEpoch: 1, sessionCheckFailed: true, recovery: 'verify-login' };
+  const attempts = [];
+  const f = center({ readHostState: () => state, onRetrySession: () => attempts.push(state.recovery) });
+  f.mount();
+  for (const [recovery, title, button] of [['verify-login', '需要访问验证', '手动验证'],
+    ['login', '登录状态未确认', '重新登录'], ['verify', '需要访问验证', '手动验证']]) {
+    state.recovery = recovery;
+    f.storage('MESSAGE_CENTER_HOST_TICK', attempts.length + 1); f.render();
+    assert.ok(f.find('Scroll'));
+    assert.ok(f.labels().includes(title));
+    assert.equal(f.labels().some(label => label.includes('5 分钟')), recovery === 'verify-login');
+    assert.equal(f.nodes.some(n => ['NotificationPage', 'MessageInboxPage', 'FollowersListPage'].includes(n.name)), false);
+    assert.equal(f.nodes.filter(n => n.name === 'Button').length, 1);
+    const action = f.find('Button', button);
+    assert.ok(action.props.height >= 44);
+    action.props.onClick();
+  }
+  assert.deepEqual(attempts, ['verify-login', 'login', 'verify']);
+  assert.equal(f.loginRequests(), 0);
+  state.sessionCheckFailed = false;
+  f.storage('MESSAGE_CENTER_HOST_TICK', 4); f.render();
+  assert.ok(f.labels().includes('登录后查看消息'));
+  assert.equal(f.find('Button', '手动验证'), undefined);
+  f.find('Button', '立即登录').props.onClick();
+  assert.equal(f.loginRequests(), 1);
+});
+
 test('account/source changes have distinct subtree keys, and logout immediately hides all readers', () => {
   const f = center(); f.mount(); const aliceReminder = f.keys.at(-1);
   f.find('ChoiceChip', '私信').args[0].onTap(); f.render(); const alicePrivate = f.keys.at(-1);
@@ -158,7 +187,7 @@ function rootFixture() {
     'handleBottomTabSelect', 'syncBottomTabForTop', 'onMessageCenterHostChanged', 'readMessageCenterHostState'
   ].map(name => method(source, name)).join('\n')}}; Root`);
   const calls = [];
-  const page = Object.assign(new Root(), { currentUser: { id: 1, username: 'alice' }, hasCheckedSession: true, isCheckingSession: false,
+  const page = Object.assign(new Root(), { activeRoot: true, currentUser: { id: 1, username: 'alice' }, hasCheckedSession: true, isCheckingSession: false,
     isArkWebReady: true, bridge: {}, popNavigation: () => calls.push(['back']),
     openTopicDetailById: (...args) => calls.push(['topic', ...args]), openChat: (...args) => calls.push(['chat', ...args]),
     openUserProfile: (...args) => calls.push(['user', ...args]), openFollowingFeed: () => calls.push(['feed']),
@@ -239,4 +268,13 @@ test('every authenticated section has an explicit refresh action, even when its 
     assert.ok(f.find(component).args[0].refreshVersion > previousRefresh);
   }
   assert.equal(f.writes(), 0);
+});
+
+test('URL-only badge notifications use the same in-app router as a post link', () => {
+  const root = rootFixture(); const links = []; root.page.handleOpenLink = address => links.push(address);
+  root.page.NavDestinationBuilder(root.run('AppRouteName.NOTIFICATIONS'), { source: 'bottomTab' });
+  const panel = center(root.nodes.find(n => n.name === 'MessageCenterPage').args[0]); panel.mount();
+  const args = panel.find('NotificationPage').args[0];
+  assert.equal(typeof args.onOpenLink, 'function'); args.onOpenLink('/badges/2/helper?x=1#top');
+  assert.deepEqual(links, ['/badges/2/helper?x=1#top']);
 });

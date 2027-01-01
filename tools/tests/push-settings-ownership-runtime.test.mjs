@@ -93,12 +93,23 @@ test('successful toggle and test still update the live page and start exactly on
   assert.deepEqual(f.toasts, ['enabled', 'sent']);
 });
 
-test('root wires cleanup on cold start after identity load and foreground before session early return (source contract)', () => {
+test('root cleans up after identity load on cold start and before either foreground recheck', () => {
   const source = readEts('views/pages/RootTabPage');
   const appear = method(source, 'aboutToAppear'), foreground = method(source, 'handleAppForegroundChanged');
   assert.ok(appear.indexOf('retryPendingCleanup()') > appear.indexOf('this.loadIdentitySnapshot()'));
-  assert.ok(foreground.includes('retryPendingCleanup()'));
-  assert.ok(foreground.indexOf('retryPendingCleanup()') < foreground.indexOf('if (this.lastSessionCheckFailed'));
+  const f = uiFixture({ Log: { i() {} }, LOG_TAG: 'Root', LoginGate: { isLoggedIn: () => true } });
+  const Root = f.run(`class Root { ${foreground} }; Root`);
+  for (const failed of [false, true]) {
+    const calls = [];
+    const root = Object.assign(new Root(), {
+      lastSessionCheckFailed: failed, currentUser: failed ? { id: 42 } : undefined, syncPresentation() {},
+      pushCoordinator: { retryPendingCleanup: () => calls.push('cleanup') }, checkCurrentUser: () => calls.push('check')
+    });
+    root.handleAppForegroundChanged(false);
+    assert.deepEqual(calls, []);
+    root.handleAppForegroundChanged(true);
+    assert.deepEqual(calls, ['cleanup', 'check']);
+  }
 });
 
 test('relay migration cannot invalidate the busy owner of an in-flight test push', async () => {

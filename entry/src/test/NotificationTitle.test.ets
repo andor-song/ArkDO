@@ -17,16 +17,18 @@ class PayloadBridge implements JsonNetworkClient {
   }
 
   getJson(path: string): Promise<NetworkResult<string>> {
-    return Promise.resolve({
+    const result: NetworkResult<string> = {
       success: true,
       statusCode: 200,
       challengeState: ChallengeState.NONE,
       data: this.payload
-    });
+    };
+    return Promise.resolve(result);
   }
 
   postForm(path: string, body: string): Promise<NetworkResult<string>> {
-    return Promise.resolve({ success: true, statusCode: 200, challengeState: ChallengeState.NONE, data: '{}' });
+    const result: NetworkResult<string> = { success: true, statusCode: 200, challengeState: ChallengeState.NONE, data: '{}' };
+    return Promise.resolve(result);
   }
 
   postJson(path: string, body: string): Promise<NetworkResult<string>> {
@@ -34,19 +36,23 @@ class PayloadBridge implements JsonNetworkClient {
   }
 
   putJson(path: string): Promise<NetworkResult<string>> {
-    return Promise.resolve({ success: true, statusCode: 200, challengeState: ChallengeState.NONE, data: '{}' });
+    const result: NetworkResult<string> = { success: true, statusCode: 200, challengeState: ChallengeState.NONE, data: '{}' };
+    return Promise.resolve(result);
   }
 
   putForm(path: string, body: string): Promise<NetworkResult<string>> {
-    return Promise.resolve({ success: true, statusCode: 200, challengeState: ChallengeState.NONE, data: '{}' });
+    const result: NetworkResult<string> = { success: true, statusCode: 200, challengeState: ChallengeState.NONE, data: '{}' };
+    return Promise.resolve(result);
   }
 
   deleteForm(path: string, body: string): Promise<NetworkResult<string>> {
-    return Promise.resolve({ success: true, statusCode: 200, challengeState: ChallengeState.NONE, data: '{}' });
+    const result: NetworkResult<string> = { success: true, statusCode: 200, challengeState: ChallengeState.NONE, data: '{}' };
+    return Promise.resolve(result);
   }
 
   uploadImage(base64: string, fileName: string, mimeType: string): Promise<NetworkResult<string>> {
-    return Promise.resolve({ success: true, statusCode: 200, challengeState: ChallengeState.NONE, data: '{}' });
+    const result: NetworkResult<string> = { success: true, statusCode: 200, challengeState: ChallengeState.NONE, data: '{}' };
+    return Promise.resolve(result);
   }
 }
 

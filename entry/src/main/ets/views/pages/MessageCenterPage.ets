@@ -26,12 +26,15 @@ export enum MessageCenterSection {
   FOLLOWING = 3
 }
 
+type MessageCenterRecovery = 'verify-login' | 'verify' | 'login' | 'retry';
+
 export interface MessageCenterHostState {
   username: string;
   isLoggedIn: boolean;
   isCheckingSession: boolean;
   hasCheckedSession: boolean;
   sessionCheckFailed: boolean;
+  recovery?: MessageCenterRecovery;
   isArkWebReady: boolean;
   hostReadyEpoch: number;
 }
@@ -46,12 +49,15 @@ export struct MessageCenterPage {
   @Prop isCheckingSession: boolean = false;
   @Prop hasCheckedSession: boolean = false;
   @Prop sessionCheckFailed: boolean = false;
+  @State private recovery: MessageCenterRecovery = 'retry';
   @Prop isArkWebReady: boolean = false;
   @Prop hostReadyEpoch: number = 0;
   showBackButton: boolean = true;
   readHostState?: () => MessageCenterHostState = undefined;
   onBack: () => void = () => {};
   onOpenTopic: (id: number, slug: string | undefined, title: string, postNumber?: number) => void = () => {};
+  onOpenPrivateTopic?: (id: number, title: string, postNumber?: number) => void;
+  onOpenLink?: (url: string) => void;
   onOpenChat: (id: number, title: string) => void = () => {};
   onOpenUser: (username: string) => void = () => {};
   onComposePrivateMessage: () => void = () => {};
@@ -94,6 +100,7 @@ export struct MessageCenterPage {
       this.isCheckingSession = state.isCheckingSession;
       this.hasCheckedSession = state.hasCheckedSession;
       this.sessionCheckFailed = state.sessionCheckFailed;
+      this.recovery = state.sessionCheckFailed ? (state.recovery ?? 'retry') : 'retry';
       this.isArkWebReady = state.isArkWebReady;
       this.hostReadyEpoch = state.hostReadyEpoch;
     }
@@ -119,10 +126,10 @@ export struct MessageCenterPage {
         Column() {
           if (!this.isArkWebReady || this.isCheckingSession || !this.hasCheckedSession) {
             LoadStateView({ isLoading: true, loadingText: '正在确认会话…' })
-          } else if (this.sessionCheckFailed) {
+          } else if (this.sessionCheckFailed && this.recovery === 'retry') {
             LoadStateView({ message: '暂时无法确认账号，请重试', showRetry: true,
               onRetry: () => { this.onRetrySession(); } })
-          } else if (!this.isLoggedIn) {
+          } else if (this.sessionCheckFailed || !this.isLoggedIn) {
             this.LoginGuide()
           } else if (this.username.trim().length === 0) {
             LoadStateView({ isLoading: true, loadingText: '正在确认账号…' })
@@ -178,6 +185,8 @@ export struct MessageCenterPage {
         embedded: true, bridge: this.bridge, isArkWebReady: this.isArkWebReady, username: this.username,
         refreshVersion: this.refreshVersion,
         markAllVersion: this.markAllVersion,
+        onOpenPrivateTopic: this.onOpenPrivateTopic,
+        onOpenLink: this.onOpenLink,
         onOpenTopic: (id: number, slug: string | undefined, title: string, postNumber?: number) => {
           this.onOpenTopic(id, slug, title, postNumber);
         },
@@ -189,7 +198,10 @@ export struct MessageCenterPage {
         embedded: true, bridge: this.bridge, isArkWebReady: this.isArkWebReady, username: this.username,
         refreshVersion: this.refreshVersion,
         inboxKind: this.activeSection === MessageCenterSection.CHAT ? 'chat' : 'private',
-        onOpenTopic: (id: number, title: string) => { this.onOpenTopic(id, undefined, title); },
+        onOpenTopic: (id: number, title: string) => {
+          if (this.onOpenPrivateTopic) this.onOpenPrivateTopic(id, title);
+          else this.onOpenTopic(id, undefined, title);
+        },
         onOpenChat: (id: number, title: string) => { this.onOpenChat(id, title); }
       })
     } else if (this.activeSection === MessageCenterSection.FOLLOWING) {
@@ -245,15 +257,28 @@ export struct MessageCenterPage {
     .hitTestBehavior(HitTestMode.Transparent)
   }
 
+  private loginHint(): string {
+    if (this.recovery === 'verify-login') return '请在登录后 5 分钟内完成 Linux.DO 访问验证，超时后需重新登录。';
+    if (this.recovery === 'verify') return '请在 Linux.DO 页面完成访问验证。返回后，应用会重新确认你的登录状态。';
+    if (this.recovery === 'login') return '请重新登录 Linux.DO，确认身份后即可查看消息。';
+    return '查看回复、提及和私信，参与聊天，了解你关注的佬友动态。';
+  }
+
   @Builder
   private LoginGuide() {
     Scroll() {
       Column() {
         GuestLoginCard({
           icon: $r('sys.symbol.message'),
-          title: '登录后查看消息',
-          subtitle: '查看回复、提及和私信，参与聊天，了解你关注的佬友动态。',
-          onLogin: () => { LoginGate.requestLogin(); }
+          title: !this.sessionCheckFailed ? '登录后查看消息' :
+            (this.recovery === 'login' ? '登录状态未确认' : '需要访问验证'),
+          subtitle: this.loginHint(),
+          actionLabel: !this.sessionCheckFailed ? '立即登录' :
+            (this.recovery === 'login' ? '重新登录' : '手动验证'),
+          onLogin: () => {
+            if (this.sessionCheckFailed) this.onRetrySession();
+            else LoginGate.requestLogin();
+          }
         })
       }
       .width('100%')

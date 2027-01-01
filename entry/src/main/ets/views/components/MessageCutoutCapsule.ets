@@ -2,9 +2,7 @@ import { DEFAULT_ACCENT, THEME_ACCENT_KEY, ThemeAccent } from '../../common/them
 // 前摄挖孔处的未读消息胶囊:登录且有未读时,在挖孔正下方浮一条磨砂小胶囊,
 // 点按直达通知页。数据源 = NotificationEventBus(轮询/实时通道/会话检查都会发)。
 //
-// 定位:以 ImmersiveWindow 同步的 TYPE_CUTOUT 包围盒为准——胶囊中心与挖孔水平中心对齐,
-// 顶边贴着孔的下缘(不遮挡镜头,视觉上是「从孔里垂下来的一条提醒」)。无挖孔设备/模拟器
-// 退化为状态栏下缘水平居中,保证功能可测。
+// 优先对齐顶部挖孔，在状态栏下方显示。没有顶部挖孔或会遮住两侧导航按钮时居中。
 import { NotificationEventBus, NotificationSnapshot } from '../../services/notification/NotificationEventBus';
 import {
   CUTOUT_HEIGHT_INSET_KEY,
@@ -21,58 +19,63 @@ const LOG_TAG: string = '[ArkDO][CutoutCapsule]';
 const CUTOUT_GAP_VP: number = 3;
 // 无挖孔时的退化位置:状态栏下缘再往下让一点。
 const NO_CUTOUT_FALLBACK_GAP_VP: number = 4;
+// 两侧分别留出标题栏返回键、操作菜单的点击区域。
+const TITLE_ACTION_WIDTH_VP: number = 48;
 
 @Component
 export struct MessageCutoutCapsule {
   @StorageProp(THEME_ACCENT_KEY) private accent: ThemeAccent = DEFAULT_ACCENT;
   // 点胶囊跳通知页(由宿主 RootTabPage 注入,复用铃铛那条导航)。
   onOpen: () => void = () => {};
+  // 仅约束首页的提示文字，搜索框本身仍可整行点击。0 表示没有占位。
+  onLeadingEdgeChange: (leftVp: number) => void = () => {};
   @StorageProp(CUTOUT_LEFT_INSET_KEY) private cutoutLeftVp: number = 0;
   @StorageProp(CUTOUT_TOP_INSET_KEY) private cutoutTopVp: number = 0;
   @StorageProp(CUTOUT_WIDTH_INSET_KEY) private cutoutWidthVp: number = 0;
   @StorageProp(CUTOUT_HEIGHT_INSET_KEY) private cutoutHeightVp: number = 0;
   @StorageProp(SYS_TOP_INSET_KEY) private sysTopInset: number = 0;
   @State private unread: number = 0;
-  @State private highPriority: number = 0;
   private unsubscribeNotifications?: () => void = undefined;
   // Area.width 已是 vp；响应式保存，让首次测量、旋转和分屏更新居中位置。
   @State private containerWidthVp: number = 0;
+  @State private capsuleWidthVp: number = 0;
 
   aboutToAppear(): void {
     this.unread = NotificationEventBus.current().unread;
-    this.highPriority = NotificationEventBus.current().highPriority;
     this.unsubscribeNotifications = NotificationEventBus.subscribe((snapshot: NotificationSnapshot) => {
       this.unread = snapshot.unread;
-      this.highPriority = snapshot.highPriority;
+      if (snapshot.unread <= 0) this.onLeadingEdgeChange(0);
     });
-    Log.i(`${LOG_TAG} appear unread=${this.unread} high=${this.highPriority}`);
+    Log.i(`${LOG_TAG} appear unread=${this.unread}`);
   }
 
   aboutToDisappear(): void {
     if (this.unsubscribeNotifications) {
       this.unsubscribeNotifications();
       this.unsubscribeNotifications = undefined;
+      this.onLeadingEdgeChange(0);
     }
   }
 
   private hasCutout(): boolean {
-    return this.cutoutWidthVp > 0 && this.cutoutHeightVp > 0;
+    return this.cutoutWidthVp > 0 && this.cutoutHeightVp > 0 && this.cutoutTopVp >= 0 &&
+      this.cutoutTopVp <= Math.max(this.sysTopInset, this.cutoutHeightVp) && this.cutoutLeftVp >= 0 &&
+      this.cutoutLeftVp + this.cutoutWidthVp <= this.containerWidthVp;
   }
 
   // 胶囊左缘锚点(经 markAnchor x:'50%' 后即「胶囊中心」落点)。
   private capsuleCenterX(): number {
     if (this.hasCutout()) {
-      return this.cutoutLeftVp + this.cutoutWidthVp / 2;
+      const center = this.cutoutLeftVp + this.cutoutWidthVp / 2;
+      const margin = TITLE_ACTION_WIDTH_VP + this.capsuleWidthVp / 2;
+      if (center >= margin && center <= this.containerWidthVp - margin) return center;
     }
-    // 无挖孔时使用同一 vp 坐标系，不再按屏幕密度重复换算。
     return this.containerWidthVp / 2;
   }
 
   private capsuleTop(): number {
-    if (this.hasCutout()) {
-      return this.cutoutTopVp + this.cutoutHeightVp + CUTOUT_GAP_VP;
-    }
-    return this.sysTopInset + NO_CUTOUT_FALLBACK_GAP_VP;
+    const safeTop = this.sysTopInset + NO_CUTOUT_FALLBACK_GAP_VP;
+    return this.hasCutout() ? Math.max(safeTop, this.cutoutTopVp + this.cutoutHeightVp + CUTOUT_GAP_VP) : safeTop;
   }
 
   build() {
@@ -81,7 +84,7 @@ export struct MessageCutoutCapsule {
     // RootTabPage 挂载处注释)。这里内部 Stack 保持 Transparent 即可:自身不拦兄弟、
     // 子节点(胶囊)照常命中,胶囊仍然可点。
     Stack() {
-      if (this.unread > 0 || this.highPriority > 0) {
+      if (this.unread > 0) {
         Row({ space: 5 }) {
           SymbolGlyph($r('sys.symbol.bell_fill'))
             .fontSize(13)
@@ -103,8 +106,19 @@ export struct MessageCutoutCapsule {
         .position({ x: this.capsuleCenterX(), y: this.capsuleTop() })
         // 定位参考点取自身中心:position 的 x 直接就是「挖孔中心横坐标」,不必预知胶囊宽度。
         .markAnchor({ x: '50%', y: 0 })
+        .onAreaChange((_previous: Area, area: Area) => {
+          // 字体缩放或未读数从 9 变为 99+ 时，按胶囊实际宽度重新避让。
+          const width = area.width as number;
+          if (!this.unsubscribeNotifications || this.unread <= 0 || width <= 0) return;
+          if (width !== this.capsuleWidthVp) this.capsuleWidthVp = width;
+          if (this.containerWidthVp > 0) this.onLeadingEdgeChange(this.capsuleCenterX() - width / 2);
+        })
+        .accessibilityGroup(true)
+        .accessibilityText(`${this.unread} 条未读消息，打开消息中心`)
         .onClick(() => {
-          Log.i(`${LOG_TAG} open notifications unread=${this.unread} high=${this.highPriority}`);
+          // 退场动画的最后一帧仍可能收到之前排队的点击。
+          if (this.unread <= 0 || !this.unsubscribeNotifications) return;
+          Log.i(`${LOG_TAG} open notifications unread=${this.unread}`);
           this.onOpen();
         })
         .transition(TransitionEffect.OPACITY.animation({ duration: 150, curve: Curve.EaseOut }))
@@ -122,7 +136,7 @@ export struct MessageCutoutCapsule {
   }
 
   private formatCount(): string {
-    const total: number = this.unread + this.highPriority;
-    return total > 99 ? '99+' : `${total}`;
+    // 与底部消息栏共用同一个总数；其中已经包含私信。
+    return this.unread > 99 ? '99+' : `${this.unread}`;
   }
 }

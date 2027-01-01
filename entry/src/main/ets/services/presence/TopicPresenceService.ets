@@ -36,6 +36,8 @@ export class TopicPresenceService {
   private presenceChannel: string = '';
   private busChannel: string = '';
   private started: boolean = false;
+  private owner?: PresenceClient;
+  private ownerId: number = 0;
   // 全量在场用户(含自己，按进入顺序)。展示时再滤自己 + slice。
   private users: User[] = [];
   // 序号：作废过期的 GET 响应(快速换帖/重同步时)。
@@ -51,12 +53,18 @@ export class TopicPresenceService {
     this.onChange = onChange;
   }
 
+  private ownsChannel(): boolean {
+    return this.started && this.owner === this.bridgeProvider() && this.ownerId === this.currentUserId();
+  }
+
   // 进入某帖：确定频道名并同步一次。重复对同一帖调用安全(幂等)。
   start(topicId: number): void {
-    if (this.started && this.topicId === topicId) {
+    if (this.ownsChannel() && this.topicId === topicId) {
       return;
     }
     this.stop();
+    this.owner = this.bridgeProvider();
+    this.ownerId = this.currentUserId();
     this.started = true;
     this.topicId = topicId;
     this.presenceChannel = `/discourse-presence/reply/${topicId}`;
@@ -70,8 +78,13 @@ export class TopicPresenceService {
       return;
     }
     // 离开前先撤回"我在回复":否则页面退出/关掉开关后,别人那边还会一直看到我在打字。
-    this.clearSelfPresent();
-    this.bridgeProvider().unsubscribeChannel(this.busChannel);
+    if (this.ownsChannel()) {
+      this.clearSelfPresent();
+      this.owner?.unsubscribeChannel(this.busChannel);
+    }
+    this.owner = undefined;
+    this.selfPresent = false;
+    this.uplinkThrottle.reset();
     this.started = false;
     this.topicId = 0;
     this.presenceChannel = '';
@@ -86,12 +99,16 @@ export class TopicPresenceService {
     if (!this.started) {
       return;
     }
+    if (!this.ownsChannel()) {
+      this.start(this.topicId);
+      return;
+    }
     this.syncNow();
   }
 
   // MessageBus 事件入口：只认本帖 presence 频道上的增量消息。
   handleBusEvent(event: MessageBusEvent): void {
-    if (!this.started || event.type !== 'message' || event.channel !== this.busChannel) {
+    if (!this.ownsChannel() || event.type !== 'message' || event.channel !== this.busChannel) {
       return;
     }
     const data: MessageBusData | undefined = event.data;
@@ -139,7 +156,7 @@ export class TopicPresenceService {
   }
 
   private sendPresenceState(present: boolean, force: boolean): void {
-    if (!this.started || this.presenceChannel.length === 0) {
+    if (!this.ownsChannel() || this.presenceChannel.length === 0) {
       this.selfPresent = false;
       return;
     }
@@ -184,8 +201,16 @@ export class TopicPresenceService {
   private async syncNow(): Promise<void> {
     const seq: number = ++this.syncSeq;
     const path: string = `/presence/get?channels%5B%5D=${encodeURIComponent(this.presenceChannel)}`;
-    const response: NetworkResult<string> = await this.bridgeProvider().getJson(path);
-    if (seq !== this.syncSeq || !this.started) {
+    const client = this.owner;
+    if (!client) return;
+    let response: NetworkResult<string>;
+    try {
+      response = await client.getJson(path);
+    } catch (_) {
+      // 不重发请求；下一次总线就绪或详情刷新再同步。
+      return;
+    }
+    if (seq !== this.syncSeq || !this.ownsChannel()) {
       return; // 已过期或已停
     }
     let lastId: number = -1;
@@ -207,7 +232,7 @@ export class TopicPresenceService {
       Log.i(`${LOG_TAG} /presence/get failed status=${response.statusCode}`);
     }
     // 订阅增量频道(挂进运行中的长轮询循环)。起点=last_message_id(缺则 -1 只收新)。
-    this.bridgeProvider().subscribeChannel(this.busChannel, lastId);
+    client.subscribeChannel(this.busChannel, lastId);
     Log.i(`${LOG_TAG} synced topicId=${this.topicId} initialUsers=${this.users.length} lastId=${lastId}`);
     this.emit();
   }

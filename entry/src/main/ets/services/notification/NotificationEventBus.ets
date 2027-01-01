@@ -1,8 +1,7 @@
 import { Log } from '../logging/Log';
 const LOG_TAG: string = '[ArkDO][NotificationBus]';
 
-// 头像未读数快照。unread=常规未读(蓝点数字);highPriority=高优先级(私信等)。
-// 头像铃铛 badge 显示的是 unread(可按需叠加 highPriority)。
+// unread 是总未读；highPriority 是其中的高优先级子集(私信等)，不能再次相加。
 export interface NotificationSnapshot {
   unread: number;
   highPriority: number;
@@ -16,6 +15,19 @@ export class NotificationEventBus {
   private static listeners: Map<number, NotificationListener> = new Map();
   private static nextListenerId: number = 0;
   private static last: NotificationSnapshot = { unread: 0, highPriority: 0 };
+  private static snapshotVersion: number = 0;
+
+  // 同一服务端快照内可确认多条不同通知；轮询则必须识别每一次本地变化。
+  private static changeVersion: number = 0;
+  private static confirmedReads: Set<number> = new Set<number>();
+
+  static revision(): number {
+    return NotificationEventBus.changeVersion;
+  }
+
+  static hasRead(id: number): boolean {
+    return NotificationEventBus.confirmedReads.has(id);
+  }
 
   static subscribe(listener: NotificationListener): () => void {
     const listenerId: number = NotificationEventBus.nextListenerId;
@@ -28,6 +40,17 @@ export class NotificationEventBus {
   }
 
   static publish(snapshot: NotificationSnapshot): void {
+    NotificationEventBus.snapshotVersion++;
+    NotificationEventBus.confirmedReads.clear();
+    NotificationEventBus.broadcast(snapshot);
+  }
+
+  static authoritativeVersion(): number {
+    return NotificationEventBus.snapshotVersion;
+  }
+
+  private static broadcast(snapshot: NotificationSnapshot): void {
+    const revision = ++NotificationEventBus.changeVersion;
     NotificationEventBus.last = snapshot;
     const listeners: NotificationListener[] = [];
     NotificationEventBus.listeners.forEach((listener: NotificationListener) => {
@@ -36,6 +59,8 @@ export class NotificationEventBus {
 
     Log.i(`${LOG_TAG} publish unread=${snapshot.unread} highPriority=${snapshot.highPriority} listeners=${listeners.length}`);
     for (let index: number = 0; index < listeners.length; index++) {
+      // 前面的监听器可能同步登出或发布新值，不能再把旧值交给后面的监听器。
+      if (revision !== NotificationEventBus.changeVersion) break;
       try {
         listeners[index](snapshot);
       } catch (error) {
@@ -51,12 +76,18 @@ export class NotificationEventBus {
   // 标记已读一条通知后的乐观递减:仅当当前未读数 >0 才减 1。
   // 关键:未读为 0(或轮询尚未拿到真实值的空窗期)时一律不动——此时铃铛可能只是还没到 45s
   // 刷新,擅自减会得到负数或错误值,宁可等下一次轮询用服务端权威值覆盖。highPriority 同理。
-  static decrementUnread(highPriority: boolean): void {
+  static decrementUnread(highPriority: boolean, id?: number): void {
+    if (id !== undefined) {
+      if (NotificationEventBus.hasRead(id)) return;
+      NotificationEventBus.confirmedReads.add(id);
+    }
     const last: NotificationSnapshot = NotificationEventBus.last;
     if (last.unread <= 0) {
       return;
     }
     const nextHigh: number = highPriority && last.highPriority > 0 ? last.highPriority - 1 : last.highPriority;
-    NotificationEventBus.publish({ unread: last.unread - 1, highPriority: nextHigh });
+    // 两条不同通知的本地递减可以叠加，不把本地推算当作服务器的新快照。
+    const remaining = last.unread - 1;
+    NotificationEventBus.broadcast({ unread: remaining, highPriority: Math.min(nextHigh, remaining) });
   }
 }

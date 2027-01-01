@@ -94,5 +94,35 @@ export default function notificationRoutingTest() {
       item.topicId = 0;
       expect(resolveNotificationTarget(item).kind).assertEqual(NotificationTargetKind.NONE);
     });
+
+    it('marksPrivateTopicRoutesAndKeepsTheFloor', 0, () => {
+      for (const type of [6, 7]) {
+        const item = baseItem(10, type);
+        item.topicId = 89;
+        item.postNumber = 7;
+        const target = resolveNotificationTarget(item);
+        expect(target.kind).assertEqual(NotificationTargetKind.TOPIC);
+        expect(target.privateMessage).assertTrue();
+        expect(target.postNumber).assertEqual(7);
+      }
+    });
+
+    it('acceptsOnlyExactMainSiteChatPaths', 0, () => {
+      expect(chatChannelIdFromUrl('https://linux.do:443/chat/c/-/28/62?from=notification#here')).assertEqual(28);
+      expect(chatChannelIdFromUrl('https://other.invalid/chat/c/-/28')).assertEqual(0);
+      expect(chatChannelIdFromUrl('/latest?target=/chat/c/-/28')).assertEqual(0);
+      expect(chatChannelIdFromUrl('/chat/c/-/28x')).assertEqual(0);
+      expect(chatChannelIdFromUrl('/chat/c/-/9007199254740992')).assertEqual(0);
+    });
+
+    it('keepsTrustedBadgeLinkQueryAndAnchor', 0, () => {
+      const item = baseItem(11, 12);
+      item.url = 'https://linux.do/badges/30/example?from=reminder#info';
+      const target = resolveNotificationTarget(item);
+      expect(target.kind).assertEqual(NotificationTargetKind.LINK);
+      expect(target.url).assertEqual('/badges/30/example?from=reminder#info');
+      item.url = '//other.invalid/badges/30/example';
+      expect(resolveNotificationTarget(item).kind).assertEqual(NotificationTargetKind.NONE);
+    });
   });
 }

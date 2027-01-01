@@ -4,7 +4,8 @@ import { stripTypeScriptTypes } from 'node:module';
 import test from 'node:test';
 import vm from 'node:vm';
 import { randomUUID } from 'node:crypto';
-import { method } from './helpers/arkui-vm.mjs';
+import { json, renderLoginPage, settle } from './helpers/native-root-account.mjs';
+import { nativeRootRuntime, html } from './helpers/native-root-runtime.mjs';
 
 const root = new URL('../../entry/src/main/ets/', import.meta.url);
 const plain = value => value === undefined ? undefined : JSON.parse(JSON.stringify(value));
@@ -119,7 +120,7 @@ function fixture({ permission = false, bundled = true, permissionCheck, relayEns
       } };
     });
   const subscription = (id = 42) => plain(context.PushSubscriptionStore.get(device, id));
-  return { coordinator, events, cleanups, forum, persisted, disk, preferenceStore, subscription, context, vault, asset,
+  return { coordinator, events, cleanups, forum, persisted, disk, preferenceStore, subscription, context, vault, asset, device,
     setUser: next => { user = next; }, sessionChanged: () => { sessionVersion++; }, siteChanged: () => { siteEpoch++; },
     failFlush: value => { failFlush = value; },
     records: () => context.PushCleanupStore ? plain(context.PushCleanupStore.list(device)) : [],
@@ -136,51 +137,69 @@ function fixture({ permission = false, bundled = true, permissionCheck, relayEns
 
 }
 
-// Run the actual Root identity transitions against the real push coordinator /
-// stores. Only the session response and unrelated UI/cookie boundaries are fake.
-function rootSessionFixture(f) {
-  const source = readFileSync(new URL('views/pages/RootTabPage.ets', root), 'utf8');
-  const results = [];
-  Object.assign(f.context.CurrentSite, { isLinuxDo: true, isConfigured: true, baseUrl: 'https://linux.do' });
-  Object.assign(f.context, {
-    AuthService: class { async probeSession() { assert.ok(results.length, 'session response queued'); return results.shift(); } },
-    shouldApplyAnonymous: verdict => verdict === 'anonymous-confirmed',
-    AuthTokenStore: { clearDeadMarks() {} },
-    LoginGate: { setLoggedIn() {}, clearUserPrivileges() {}, setUserPrivileges() {} },
-    AppStorage: { setOrCreate() {} }, PROFILE_DRAFT_COUNT_KEY: 'drafts',
-    NotificationEventBus: { publish() {} }, WebSessionManager: { saveCookies() {} }
-  });
-  const methods = ['checkCurrentUser', 'applyConfirmedAnonymous', 'applySessionUpgradeOnly', 'startQueuedSessionCheckIfNeeded'];
-  vm.runInContext(stripTypeScriptTypes(`const LOG_TAG = '[Root push regression]';
-    class RootSession { ${methods.map(name => method(source, name)).join('\n')} }`, { mode: 'transform' }), f.context);
-  const page = vm.runInContext('new RootSession()', f.context);
-  let user = { id: 42, username: 'test-user' };
-  Object.defineProperty(page, 'currentUser', { get: () => user, set: next => { user = next; f.setUser(next); } });
-  Object.assign(page, {
-    pushCoordinator: f.coordinator, currentUser: user, activeRoot: true, isArkWebReady: true,
-    sessionCheckSequence: 0, isCheckingSession: false, sessionCheckQueued: false, anonymousStrikes: 0,
-    bridge: { suspendMessageBus() {}, stopMessageBus() {} }, hostContext: () => ({}),
-    stopNotificationPolling() {}, stopSessionWatchdog() {}, clearIdentitySnapshot() {}, applySidebarPrefs() {},
-    updateSessionWatchdog() {}, saveIdentitySnapshot() {}, persistAuthCookies() {}, startNotificationPolling() {},
-    handleDeadToken: async () => {}
-  });
-  return {
-    page,
-    confirm: async (next, entry = 'checkCurrentUser') => {
-      results.push({ success: true, statusCode: 200, data: next
-        ? { verdict: 'logged-in', user: next } : { verdict: 'anonymous-confirmed', tokenDeclaredDead: false } });
-      await page[entry]();
-      await f.coordinator.queue; // Observe work the Root queued, without triggering cleanup from the test.
+// Root/session/vault/account authority and push coordinator/stores stay real.
+// The existing push SDK fixture is retained unchanged for all standalone tests;
+// this adapter supplies its coordinator with the live native Root owners/Bridge.
+const outgoingUser = { id: 42, username: 'test-user' };
+const incomingUser = { id: 99, username: 'other-user' };
+async function rootSessionFixture(t, f, user = outgoingUser) {
+  const native = await nativeRootRuntime(t, true, user);
+  native.config.nativeUser = user;
+  native.state.bootstrap = () => html(native.config.nativeUser);
+  // VM imports are late-bound globals, just like the existing source loader.
+  // These are the actual native owner's site/session buses, not counters or
+  // an AuthService verdict double. The getUser closure is the real Root state.
+  f.context.CurrentSite = native.context.CurrentSite;
+  f.context.SessionEventBus = native.context.SessionEventBus;
+  f.coordinator = new f.context.PushCoordinator(() => f.device, () => native.page.currentUser,
+    () => { f.events.push('bridge'); return native.bridge; });
+  native.page.pushCoordinator = f.coordinator;
+  const reply = native.config.nativeReply;
+  native.config.nativeReply = request => {
+    if (request.url === 'https://linux.do/session/csrf.json') return json({ csrf: 'synthetic-csrf' });
+    if (/^https:\/\/linux\.do\/push_notifications\/(?:un)?subscribe$/.test(request.url)) {
+      f.forum.push({ args: [request.url.slice('https://linux.do'.length), request.body],
+        user: plain(native.page.currentUser), cookie: request.headers.Cookie });
+      return json({ success: 'OK' });
+    }
+    return reply(request);
+  };
+  async function drainPush() {
+    await native.drain();
+    await f.coordinator.queue;
+    await native.drain();
+    await f.coordinator.queue;
+  }
+  await native.start();
+  await drainPush();
+  assert.equal(native.context.NativeAccountContext.get().accountId, String(user.id));
+  assert.equal(native.context.LoginGate.isLoggedIn(), true);
+  return { ...native, drainPush,
+    async confirm(next, entry = 'checkCurrentUser') {
+      native.state.sessionReply = () => json({ current_user: next ?? null });
+      await native.page[entry]();
+      await drainPush(); // observe only what Root enqueued, never trigger cleanup here
     }
   };
 }
 
+function assertNativeOnly(session) {
+  assert.deepEqual(session.web, []);
+  assert.equal(session.effects.webInit, 0);
+  assert.deepEqual(session.effects.legacyAuth, []);
+  assert.equal(session.effects.backups, 0);
+}
+
 for (const entry of ['checkCurrentUser', 'applySessionUpgradeOnly']) {
-  for (const next of [undefined, { id: 99, username: 'other-user' }]) {
-    test(`${entry} immediately retires restored A push after authoritative ${next ? 'B without push intent' : 'anonymous'} confirmation`, async () => {
+  for (const next of [undefined, incomingUser]) {
+    test(`${entry} immediately retires restored A push after authoritative ${next ? 'B without push intent' : 'anonymous'} confirmation`, async t => {
       const f = fixture({ permission: true });
-      f.consent(true); await f.seed();
-      const session = rootSessionFixture(f);
+      await f.seed();
+      // Restore the real A session without authorizing a push repair. The
+      // existing registration must survive startup even before relay consent.
+      const session = await rootSessionFixture(t, f);
+      f.consent(true);
+      const grant = session.context.NativeAccountContext.get();
       await f.coordinator.retryPendingCleanup();
       assert.equal(f.records()[0].active, true, 'startup with the restored A snapshot correctly preserves its registration');
       assert.equal(f.cleanups.length, 0);
@@ -193,29 +212,175 @@ for (const entry of ['checkCurrentUser', 'applySessionUpgradeOnly']) {
       assert.equal(f.records().length, 0);
       assert.equal(f.subscription().desiredEnabled, false);
       assert.equal(f.subscription(99).desiredEnabled, false);
+      assert.equal(session.page.currentUser, undefined, 'different native identity revokes A, never silently adopts B');
+      assert.equal(grant.owns(), false);
+      assert.equal(session.context.NativeAccountContext.get(), undefined);
+      assert.equal(session.context.LoginGate.isLoggedIn(), false);
+      assert.equal(await session.secret(42), undefined);
+      assert.equal(await session.secret(99), undefined);
+      assert.equal(session.page.notificationService.started, false);
+      assert.equal(session.sessionReads(), 2);
+      assert.equal((await session.bridge.postForm('/posts', 'raw=never-send')).success, false);
+      assertNativeOnly(session);
     });
   }
 }
 
-test('Root identity cleanup failure stays durable and blocks B registration until the original relay recovers', async () => {
+test('Root identity cleanup failure stays durable and blocks B registration until the original relay recovers', async t => {
   let offline = true;
-  const f = fixture({ permission: true, relayDisable: () => { if (offline) throw new Error('synthetic offline'); } });
-  f.consent(true); await f.seed();
-  const session = rootSessionFixture(f);
+  const disable = () => { if (offline) throw new Error('synthetic offline'); };
+  const f = fixture({ permission: true, relayDisable: disable });
+  await f.seed();
+  const session = await rootSessionFixture(t, f);
+  f.consent(true);
   await f.coordinator.retryPendingCleanup();
-  await session.confirm({ id: 99, username: 'other-user' });
+  await session.confirm(incomingUser);
   assert.equal(f.cleanups.length, 1, 'Root must attempt old-account cleanup even when B did not enable push');
   assert.equal(f.records()[0].active, false);
   assert.equal(f.subscription().desiredEnabled, false);
-  const restarted = fixture({ disk: f.disk, permission: true, initialUser: { id: 99, username: 'other-user' },
-    relayDisable: () => { if (offline) throw new Error('synthetic offline'); } });
+  const original = plain(f.records()[0].source);
+  f.custom('https://replacement.example.test');
+  const restarted = fixture({ disk: f.disk, permission: true, initialUser: incomingUser, relayDisable: disable });
+  const owner = await rootSessionFixture(t, restarted, incomingUser);
   assert.equal(restarted.records()[0].active, false, 'retain the original source across process reconstruction');
+  assert.deepEqual(restarted.records()[0].source, original);
   assert.equal((await restarted.coordinator.enable()).success, false);
   assert.equal(restarted.events.some(event => event.action === 'enable'), false);
   assert.equal(restarted.forum.length, 0);
+  assert.deepEqual(restarted.cleanups.at(-1).relay, { baseUrl: 'https://relay.example.test', apiKey: 'synthetic-bundled-key' });
   offline = false;
   assert.equal((await restarted.coordinator.enable()).success, true);
   assert.equal(restarted.subscription(99).desiredEnabled, true);
+  assert.deepEqual(restarted.events.find(event => event.action === 'enable').relay,
+    { baseUrl: 'https://replacement.example.test', apiKey: '' });
+  assert.equal(restarted.forum.length, 1);
+  assert.equal(restarted.forum[0].args[0], '/push_notifications/subscribe');
+  assert.equal(restarted.forum[0].user.id, 99);
+  assert.equal(restarted.forum[0].cookie, '_t=saved-native', 'registration uses only the verified B native session');
+  assert.equal(owner.context.NativeAccountContext.get().accountId, '99');
+  assertNativeOnly(session); assertNativeOnly(owner);
+});
+
+// Exact evidence matters: 401 and 404+reject are terminal; 403+reject and a
+// contradictory 200 revoke current authority, not the protected credential.
+for (const entry of ['checkCurrentUser', 'applySessionUpgradeOnly']) {
+  for (const [label, status, body, rejected, terminal] of [
+    ['explicit 401', 401, {}, false, true],
+    ['404 + reject', 404, {}, true, true],
+    ['403 + reject', 403, { error_type: 'not_logged_in' }, true, false],
+    ['contradictory 200', 200, { current_user: outgoingUser }, true, false]
+  ]) {
+    test(`${entry} ${label} ${terminal ? 'retires outgoing push and native credentials' : 'preserves credentials without automatic resurrection'}`, async t => {
+      const f = fixture({ permission: true });
+      await f.seed();
+      const session = await rootSessionFixture(t, f);
+      f.consent(true);
+      const secret = await session.secret(42), grant = session.context.NativeAccountContext.get();
+      const oldStream = session.page.nativeMessageBus;
+      session.state.sessionReply = () => ({ ...json(body, status), headers: { 'content-type': 'application/json',
+        ...(rejected ? { 'discourse-logged-out': '1' } : {}) } });
+      await session.page[entry]();
+      await session.drainPush();
+      assert.equal(session.context.NativeAccountContext.get(), undefined);
+      assert.equal(grant.owns(), false);
+      assert.equal(await session.secret(42), terminal ? undefined : secret);
+      assert.equal(session.page.currentUser?.id, terminal ? undefined : 42);
+      // Keep display identity and durable preferences on uncertain loss, never a live write gate.
+      assert.equal(session.context.LoginGate.isLoggedIn(), false);
+      assert.equal(session.bridge.canFetch(), terminal);
+      assert.equal(session.page.notificationService.started, false);
+      assert.equal(f.cleanups.length, terminal ? 1 : 0);
+      assert.equal(f.subscription().desiredEnabled, !terminal);
+      if (terminal) {
+        assert.equal(f.records().length, 0);
+        assert.deepEqual(f.cleanups[0].user, { userId: 42, username: 'test-user' });
+        assert.equal(f.cleanups[0].relay.baseUrl, 'https://relay.example.test');
+      } else {
+        assert.equal(session.page.nativeRealtimePaused, true);
+        assert.equal(f.records()[0].active, true, 'uncertain rejection is not a user push-disable decision');
+      }
+      assert.equal(f.forum.length, 0, 'no retired-owner forum cleanup or new subscription');
+      const reads = session.wire.length;
+      assert.equal((await session.bridge.postForm('/posts', 'raw=never-send')).success, false);
+      session.page.updateSessionWatchdog();
+      session.page.scheduleNetworkSessionRecheck('test-network');
+      session.page.recheckSessionIfNeeded();
+      await session.foreground(false);
+      await session.foreground(true);
+      await session.advance(600000);
+      await session.page.checkCurrentUser();
+      await session.page.applySessionUpgradeOnly();
+      session.bridge.resumeMessageBus(); session.bridge.startMessageBus(); oldStream.startMessageBus();
+      await session.drainPush();
+      assert.equal(session.wire.length, reads, 'foreground, clock, network and old stream cannot retry or resurrect authority');
+      assert.equal(session.page.notificationService.started, false);
+      assert.equal(session.context.NativeAccountContext.get(), undefined);
+      assert.equal(f.events.some(event => event.action === 'enable'), false);
+      assert.equal(session.recovery.reloads, 0);
+      assert.equal(session.effects.cookieReads, 0);
+      assertNativeOnly(session);
+    });
+  }
+}
+
+test('a late A native identity response cannot retire or republish over the current visible-login B owner', async t => {
+  const f = fixture({ permission: true });
+  await f.seed();
+  const session = await rootSessionFixture(t, f);
+  f.consent(true);
+  const entered = deferred(), reply = deferred();
+  t.after(() => reply.resolve(json({ current_user: outgoingUser })));
+  session.state.sessionReply = () => { entered.resolve(); return reply.promise; };
+  const pending = session.page.checkCurrentUser();
+  await entered.promise;
+  session.config.nativeUser = incomingUser;
+  session.config.header = '_t=incoming-native; _forum_session=incoming-session';
+  session.state.sessionReply = () => json({ current_user: incomingUser });
+  session.page.openLoginPage();
+  await renderLoginPage(session).signalLoginSuccess('pageEnd');
+  await session.page.nativeSessionTask;
+  await session.drainPush();
+  const grant = session.context.NativeAccountContext.get();
+  assert.equal(grant.accountId, '99');
+  assert.equal(f.cleanups.length, 1);
+  reply.resolve(json({ current_user: { ...outgoingUser, admin: true } }));
+  await pending;
+  await session.drainPush();
+  assert.equal(session.context.NativeAccountContext.get(), grant);
+  assert.equal(grant.owns(), true);
+  assert.equal(session.page.currentUser.id, 99);
+  assert.equal(session.context.LoginGate.isStaff(), false);
+  assert.equal(f.cleanups.length, 1, 'old A completion cannot cleanup the new B owner');
+  assert.equal(f.cleanups[0].user.userId, 42);
+  assert.equal(f.subscription(99).desiredEnabled, false, 'visible sign-in alone is not push intent');
+  assert.equal(f.forum.length, 0);
+  assert.equal(session.effects.cookieReads, 1, 'only explicit visible-login success may read cookies');
+  assertNativeOnly(session);
+});
+
+test('Root account switch fences an A relay registration pending at the SDK and never subscribes B with A intent', async t => {
+  const entered = deferred(), resume = deferred();
+  const f = fixture({ permission: true, relayEnsure: () => { entered.resolve(); return resume.promise; } });
+  const session = await rootSessionFixture(t, f);
+  f.consent(true);
+  const enabling = f.coordinator.enable();
+  await entered.promise;
+  session.config.nativeUser = incomingUser;
+  session.config.header = '_t=incoming-native';
+  session.page.openLoginPage();
+  await renderLoginPage(session).signalLoginSuccess('pageEnd');
+  await session.page.nativeSessionTask;
+  resume.resolve();
+  assert.equal((await enabling).success, false);
+  await session.drainPush();
+  assert.equal(session.context.NativeAccountContext.get().accountId, '99');
+  assert.equal(f.forum.length, 0);
+  assert.equal(f.subscription().desiredEnabled, false);
+  assert.equal(f.subscription(99).desiredEnabled, false);
+  assert.equal(f.cleanups.length, 1);
+  assert.deepEqual(f.cleanups[0].user, { userId: 42, username: 'test-user' });
+  assert.equal(f.cleanups[0].relay.baseUrl, 'https://relay.example.test');
+  assertNativeOnly(session);
 });
 
 for (const action of ['enable', 'ensure', 'reconcile', 'sendTest']) {

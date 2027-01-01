@@ -2,8 +2,8 @@ import { DEFAULT_ACCENT, THEME_ACCENT_KEY, ThemeAccent } from '../../common/them
 import { Log } from '../../services/logging/Log';
 import { HdsNavigation, HdsNavigationTitleMode } from '@kit.UIDesignKit';
 import { NotificationItem } from '../../models/Notification';
-import { NotificationApi } from '../../services/notification/NotificationApi';
-import { NotificationEventBus, NotificationSnapshot } from '../../services/notification/NotificationEventBus';
+import { NotificationApi, NotificationListResult } from '../../services/notification/NotificationApi';
+import { NotificationEventBus } from '../../services/notification/NotificationEventBus';
 import {
   NOTIFICATION_FILTER_ALL, NOTIFICATION_FILTER_OPTIONS, NotificationFilterOption,
   notificationFilterTypeNames
@@ -12,7 +12,7 @@ import {
   NotificationTarget, NotificationTargetKind, resolveNotificationTarget
 } from '../../services/notification/NotificationRouting';
 import { LoginGate } from '../../services/session/LoginGate';
-import { JsonNetworkClient, NetworkResult } from '../../services/network/NetworkTypes';
+import { JsonNetworkClient } from '../../services/network/NetworkTypes';
 import { friendlyFailure, rawFailure } from '../../services/network/UserFacingError';
 import { NotificationListItem } from '../components/NotificationListItem';
 import { showToast as promptToast, TOAST_SHORT_MS } from '../../common/utils/Toast';
@@ -53,12 +53,16 @@ export struct NotificationPage {
   onBack: () => void = () => {};
   // postNumber:通知指向的具体楼层,详情页据此定位并高亮;无楼层的通知(徽章等)为 undefined。
   onOpenTopic: (topicId: number, slug: string | undefined, title: string, postNumber?: number) => void = () => {};
+  onOpenPrivateTopic?: (topicId: number, title: string, postNumber?: number) => void;
+  onOpenLink?: (url: string) => void;
   // 聊天类通知进原生聊天页(与私信收件箱同一个入口);「有人关注了你」这类没有帖子的通知
   // 进发起人主页。分流规则本身在 NotificationRouting,页面只负责执行。
   onOpenChat: (channelId: number, title: string) => void = () => {};
   onOpenUser: (username: string) => void = () => {};
 
   @State private items: NotificationItem[] = [];
+  // NotificationListItem 的 item 不是响应式属性;整批替换时即使只变了跳转目标也要更新行。
+  @State private rowGeneration: number = 0;
   // 顶部的类型筛选。选中项直接拼进请求的 filter_by_types,**不是本地过滤**:
   // 本地只拿得到已加载的那一页,筛完只会「看起来变少了」,而不是「真的只有这些」。
   @State private filterKey: string = NOTIFICATION_FILTER_ALL;
@@ -72,11 +76,11 @@ export struct NotificationPage {
   @State private notLoggedIn: boolean = false;
   private api?: NotificationApi = undefined;
   private pendingReads: Set<number> = new Set<number>();
-  private pendingBadge?: NotificationSnapshot = undefined;
   @State private markingAll: boolean = false;
   private loading: boolean = false;
   private mounted: boolean = false;
   private requestVersion: number = 0;
+  private nextOffset: number = 0;
   private retryInitial: boolean = true;
   private scroller: Scroller = new Scroller();
   private chipScroller: Scroller = new Scroller();
@@ -84,10 +88,18 @@ export struct NotificationPage {
   // 触发者是切筛选与下拉刷新,两者都必须落到「最终状态与界面一致」,不能被静默丢弃。
   private pendingReload: boolean = false;
   // 登录成功自动重拉:用户从本空态点「立即登录」→ 登录页登录 → 回来不用手动重进就能看到列表。
+  private unsubscribeAudience?: () => void;
   private unsubscribeBecameLoggedIn?: () => void = undefined;
 
   aboutToAppear(): void {
     this.mounted = true;
+    this.unsubscribeAudience?.();
+    this.unsubscribeAudience = this.bridge?.watchAudience?.(() => {
+      // 被详情覆盖时面板仍在栈里；不能等返回才清理旧账号的标题和请求。
+      this.resetReader();
+      this.items = [];
+      this.nextOffset = 0;
+    });
     if (this.bridge) {
       this.api = new NotificationApi(this.bridge);
     }
@@ -100,6 +112,7 @@ export struct NotificationPage {
     // 嵌入消息中心时由宿主的实时账号作用域负责重建,不在账号尚未确定时抢先发私有请求。
     if (!this.embedded) {
       this.unsubscribeBecameLoggedIn = LoginGate.subscribeBecameLoggedIn(() => {
+        if (this.bridge) this.api = new NotificationApi(this.bridge);
         this.notLoggedIn = false;
         this.loadInitial();
       });
@@ -109,17 +122,23 @@ export struct NotificationPage {
 
   aboutToDisappear(): void {
     this.mounted = false;
+    this.unsubscribeAudience?.();
+    this.unsubscribeAudience = undefined;
+    this.unsubscribeBecameLoggedIn?.();
+    this.unsubscribeBecameLoggedIn = undefined;
+    this.resetReader();
+  }
+
+  private resetReader(): void {
     this.api = undefined;
     this.pendingReads.clear();
-    this.pendingBadge = undefined;
     this.markingAll = false;
     this.requestVersion++;
     this.pendingReload = false;
     this.loading = false;
-    if (this.unsubscribeBecameLoggedIn) {
-      this.unsubscribeBecameLoggedIn();
-      this.unsubscribeBecameLoggedIn = undefined;
-    }
+    this.isInitialLoading = false;
+    this.isRefreshing = false;
+    this.isLoadingMore = false;
   }
 
   private onRefreshRequested(): void {
@@ -233,7 +252,7 @@ export struct NotificationPage {
                   }
                 })
               }
-            }, (item: NotificationItem) => `${item.id}_${item.read}`)
+            }, (item: NotificationItem) => `${this.rowGeneration}_${item.id}_${item.read}`)
 
             ListItem() {
               if (this.loadFailed) {
@@ -325,8 +344,7 @@ export struct NotificationPage {
         }, (option: NotificationFilterOption) => `nf${option.key}`)
       }
       .listDirection(Axis.Horizontal)
-      // Fade 而不是 Spring:横向列表的弹簧回弹会在边界露出一段空白,这里两边贴着的就是页面边缘。
-      .edgeEffect(EdgeEffect.Fade)
+      .edgeEffect(EdgeEffect.None)
       .scrollBar(BarState.Off)
       .width('100%')
       .height(CHIP_STRIP_HEIGHT)
@@ -334,6 +352,19 @@ export struct NotificationPage {
     .width('100%')
     .padding({ left: 12, right: 12 })
     .alignItems(HorizontalAlign.Start)
+  }
+
+  // 服务端按 offset 翻页，头部有新消息时，下一页可能重复上一页的尾项。
+  private mergeRows(previous: NotificationItem[], incoming: NotificationItem[]): NotificationItem[] {
+    const rows = previous.slice();
+    const seen = new Set<number>();
+    for (const item of previous) seen.add(item.id);
+    for (const item of incoming) {
+      if (seen.has(item.id)) continue;
+      seen.add(item.id);
+      rows.push(item);
+    }
+    return rows;
   }
 
   private hasUnread(): boolean {
@@ -379,7 +410,7 @@ export struct NotificationPage {
     this.retryInitial = true;
     const version: number = ++this.requestVersion;
     try {
-      const result: NetworkResult<NotificationItem[]> =
+      const result: NotificationListResult =
         await this.api.load(PAGE_SIZE, 0, true, notificationFilterTypeNames(requestedFilter));
 
       if (!this.mounted || version !== this.requestVersion || requestedFilter !== this.filterKey) {
@@ -408,9 +439,11 @@ export struct NotificationPage {
         return;
       }
 
-      this.items = result.data;
+      this.nextOffset = result.sourceCount ?? result.data.length;
+      this.items = this.mergeRows([], result.data);
+      this.rowGeneration++;
       this.notLoggedIn = false;
-      this.hasMore = result.data.length >= PAGE_SIZE;
+      this.hasMore = this.nextOffset >= PAGE_SIZE;
       this.message = '';
     } finally {
       if (this.mounted && version === this.requestVersion) {
@@ -433,9 +466,9 @@ export struct NotificationPage {
 
     const requestedFilter: string = this.filterKey;
     // 偏移在发请求那一刻取:翻页必须带同一份筛选条件,否则这一页是「别的集合」的第 N 条。
-    const offset: number = this.items.length;
+    const offset: number = this.nextOffset;
     try {
-      const result: NetworkResult<NotificationItem[]> =
+      const result: NotificationListResult =
         await this.api.load(PAGE_SIZE, offset, false, notificationFilterTypeNames(requestedFilter));
 
       if (!this.mounted || version !== this.requestVersion || requestedFilter !== this.filterKey) {
@@ -460,8 +493,10 @@ export struct NotificationPage {
         this.hasMore = false;
         return;
       }
-      this.items = this.items.concat(result.data);
-      this.hasMore = result.data.length >= PAGE_SIZE;
+      const received = result.sourceCount ?? result.data.length;
+      this.nextOffset = offset + received;
+      this.items = this.mergeRows(this.items, result.data);
+      this.hasMore = received >= PAGE_SIZE;
     } finally {
       if (this.mounted && version === this.requestVersion) {
         this.loading = false;
@@ -506,6 +541,7 @@ export struct NotificationPage {
 
   // 跳转不必等网络；只有服务端确认后才改行状态和角标。
   private handleItemClick(item: NotificationItem): void {
+    if (!this.mounted || !this.api?.audienceCurrent()) return;
     if (!item.read) {
       this.markOneRead(item);
     }
@@ -517,7 +553,15 @@ export struct NotificationPage {
       return;
     }
     if (target.kind === NotificationTargetKind.TOPIC && target.topicId !== undefined) {
-      this.onOpenTopic(target.topicId, item.slug, item.title, target.postNumber);
+      if (target.privateMessage && this.onOpenPrivateTopic) {
+        this.onOpenPrivateTopic(target.topicId, item.title, target.postNumber);
+      } else {
+        this.onOpenTopic(target.topicId, item.slug, item.title, target.postNumber);
+      }
+      return;
+    }
+    if (target.kind === NotificationTargetKind.LINK && target.url && this.onOpenLink) {
+      this.onOpenLink(target.url);
       return;
     }
     if (target.kind === NotificationTargetKind.USER && target.username !== undefined) {
@@ -533,9 +577,9 @@ export struct NotificationPage {
 
   private async markOneRead(item: NotificationItem): Promise<void> {
     const api = this.api;
-    if (!this.mounted || !api || this.markingAll || this.pendingReads.has(item.id)) return;
+    if (!this.mounted || !api || !api.audienceCurrent() || this.markingAll || this.pendingReads.has(item.id)) return;
     const owner: string = this.username;
-    if (this.pendingReads.size === 0) this.pendingBadge = NotificationEventBus.current();
+    const version = NotificationEventBus.authoritativeVersion();
     this.pendingReads.add(item.id);
     let ok: boolean = false;
     try {
@@ -545,16 +589,15 @@ export struct NotificationPage {
     } finally {
       if (this.api === api) this.pendingReads.delete(item.id);
     }
-    if (!this.mounted || this.api !== api || owner !== this.username) return;
+    if (!this.mounted || this.api !== api || owner !== this.username || !api.audienceCurrent()) return;
     if (!ok) {
       promptToast(this.getUIContext(), '未能标为已读，请稍后重试', TOAST_SHORT_MS);
       return;
     }
     this.setRead(item.id);
     // 同时点多行时允许本批次连续扣减；轮询或实时推送发布了更新的数字则以它为准。
-    if (this.pendingBadge === NotificationEventBus.current()) {
-      NotificationEventBus.decrementUnread(item.highPriority === true);
-      this.pendingBadge = NotificationEventBus.current();
+    if (version === NotificationEventBus.authoritativeVersion()) {
+      NotificationEventBus.decrementUnread(item.highPriority === true, item.id);
     }
     if (this.loading) this.pendingReload = true;
   }
@@ -574,13 +617,13 @@ export struct NotificationPage {
 
   private async markAllRead(): Promise<void> {
     const api = this.api;
-    if (!this.mounted || !api || this.markingAll || !LoginGate.ensureLoggedIn()) return;
+    if (!this.mounted || !api || !api.audienceCurrent() || this.markingAll || !LoginGate.ensureLoggedIn()) return;
     if (this.pendingReads.size > 0) {
       promptToast(this.getUIContext(), '正在更新已读状态，请稍后重试', TOAST_SHORT_MS);
       return;
     }
     const owner: string = this.username;
-    const badge = NotificationEventBus.current();
+    const version = NotificationEventBus.authoritativeVersion();
     const rows = this.items;
     this.markingAll = true;
     let ok: boolean = false;
@@ -591,13 +634,13 @@ export struct NotificationPage {
     } finally {
       if (this.api === api) this.markingAll = false;
     }
-    if (!this.mounted || this.api !== api || owner !== this.username) return;
+    if (!this.mounted || this.api !== api || owner !== this.username || !api.audienceCurrent()) return;
     if (!ok) {
       promptToast(this.getUIContext(), '未能全部标为已读，请稍后重试', TOAST_SHORT_MS);
       return;
     }
     // 期间若有新提醒、刷新或切换筛选，不要把新快照也清零。
-    if (NotificationEventBus.current() === badge) {
+    if (version === NotificationEventBus.authoritativeVersion()) {
       NotificationEventBus.publish({ unread: 0, highPriority: 0 });
     }
     if (this.items !== rows || this.loading) {

@@ -45,6 +45,8 @@ export struct MessageInboxPage {
   onComposePrivateMessage: () => void = () => {};
 
   @State private threads: MessageThread[] = [];
+  // ForEach 会保留旧行捕获的 item。只在整批数据被采纳时换代,翻页和按压都保留原行。
+  @State private rowGeneration: number = 0;
   @State private isInitialLoading: boolean = false;
   @State private isRefreshing: boolean = false;
   @State private isLoadingMore: boolean = false;
@@ -64,7 +66,15 @@ export struct MessageInboxPage {
   // 所以按下态由页面持有:按下时记 id、抬起/取消时清空。
   @State private pressedThreadId: number = 0;
 
+  private unsubscribeAudience?: () => void;
+
   aboutToAppear(): void {
+    if (this.bridge?.bindAudience) this.bridge = this.bridge.bindAudience();
+    this.unsubscribeAudience = this.bridge?.watchAudience?.(() => {
+      this.threads = [];
+      this.mounted = false;
+      this.requestVersion++;
+    });
     this.mounted = true;
     if (this.bridge) {
       this.service = new MessageService(this.bridge);
@@ -73,6 +83,8 @@ export struct MessageInboxPage {
   }
 
   aboutToDisappear(): void {
+    this.unsubscribeAudience?.();
+    this.unsubscribeAudience = undefined;
     this.mounted = false;
     this.requestVersion++;
     this.pendingReload = false;
@@ -166,10 +178,7 @@ export struct MessageInboxPage {
               ListItem() {
                 this.ThreadRow(item, index)
               }
-              // key 必须并入这一行实际渲染到的一切(本仓 ForumsPage/DohSettingsPage 都踩过):
-              // 按下态由页面级 @State 驱动,key 里不带它时 ForEach 复用旧行、opacity 不会刷新。
-            }, (item: MessageThread, index: number) =>
-              `msg_${item.topicId}_${index}_${this.pressedThreadId === item.topicId ? 'p' : 'n'}`)
+            }, (item: MessageThread, index: number) => `msg_${this.rowGeneration}_${item.topicId}_${index}`)
 
             ListItem() {
               if (this.loadFailed) {
@@ -262,7 +271,7 @@ export struct MessageInboxPage {
     .backgroundColor($r('app.color.card_bg'))
     .borderRadius(CARD_RADIUS)
     .margin({ top: 6, bottom: 6 })
-    // 按下反馈:与帖子/通知列表同一套(opacity 0.7,不做动画)。
+    // 按下态只驱动 opacity;若写入行 key,Down 就会销毁等待 onClick 的目标。
     .opacity(this.pressedThreadId === item.topicId ? 0.7 : 1)
     .onTouch((event: TouchEvent) => {
       if (event.type === TouchType.Down) {
@@ -273,6 +282,7 @@ export struct MessageInboxPage {
     })
     .onClick(() => {
       // 兜底清按下态(见 TopicListItem 同处注释):滚动抢走手势时 Cancel 不一定到。
+      if (!this.mounted || this.bridge?.audienceCurrent?.() === false) return;
       this.pressedThreadId = 0;
       // 聊天会话(chat 源)走原生聊天页;传统私信主题走原生详情页。
       if (item.chatUrl !== undefined) {
@@ -373,6 +383,8 @@ export struct MessageInboxPage {
       }
       this.notLoggedIn = false;
       this.threads = this.mergeThreads([], result.data.threads);
+      this.rowGeneration++;
+      this.pressedThreadId = 0;
       this.nextPage = 2;
       this.hasMore = this.inboxKind === 'private' && result.data.hasMore;
       this.message = '';

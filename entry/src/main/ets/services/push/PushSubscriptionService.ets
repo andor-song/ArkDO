@@ -54,7 +54,7 @@ interface SubscribeResponseBody {
 
 const LINUXDO_SUBSCRIBE_PATH: string = '/push_notifications/subscribe';
 const LINUXDO_UNSUBSCRIBE_PATH: string = '/push_notifications/unsubscribe';
-const LINUXDO_SUBSCRIBE_REFERRER: string = '/my/preferences/notifications';
+const LINUXDO_SUBSCRIBE_REFERRER: string = 'https://linux.do/my/preferences/notifications';
 
 export class PushSubscriptionService {
   private bridge: JsonNetworkClient;
