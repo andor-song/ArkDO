@@ -1,6 +1,6 @@
 import { Topic, TopicTag } from '../../models/Topic';
 import { AcceptedAnswer, PendingPost, Poll, PollOption, PollVoteResult, PostBoost, PostReaction, ReactionUser, ReactionUsersPage, SharedIssueResult, TopicDetail, TopicPost } from '../../models/TopicDetail';
-import { User } from '../../models/User';
+import { normalizeMessageRecipients, User } from '../../models/User';
 import { CookedHtmlParser } from '../content/CookedHtmlParser';
 import { ChallengeState, JsonNetworkClient, NetworkFailureKind, NetworkResult } from '../network/NetworkTypes';
 import { AppConstants } from '../../common/constants/AppConstants';
@@ -789,9 +789,8 @@ export class TopicService {
     }
   }
 
-  // 发私信:POST /posts,archetype=private_message + target_usernames。与发帖同端点,
-  // 靠 archetype 与 target_usernames 区分;无分类、无标签,title 可省(服务端自动按首行起标题)。
-  // 响应同样是 { action:'create_post', post:{…} } / enqueued:本页只判成不成功,不回主题。
+  // 发私信与发帖共用 POST /posts。target_usernames 是服务端拆分后的内部字段。
+  // 区分已创建、等待审核与未能确认。未能确认时不应清理原草稿。
   async createPrivateMessage(
     targetUsernames: string[],
     raw: string,
@@ -799,9 +798,14 @@ export class TopicService {
     typingDurationMs: number = 0,
     composerOpenDurationMs: number = 0
   ): Promise<NetworkResult<CreateTopicOutcome>> {
+    const recipients = normalizeMessageRecipients(targetUsernames);
+    if (recipients.length === 0) {
+      return unexpectedResponse<CreateTopicOutcome>(0, ChallengeState.NONE, 'Invalid private message recipients',
+        '请检查收件人，逐个添加站内用户名', NetworkFailureKind.LOCAL_ABORT);
+    }
     const payload: CreatePrivateMessagePayload = {
       raw: raw,
-      target_usernames: targetUsernames,
+      target_recipients: recipients.join(','),
       unlist_topic: false,
       is_warning: false,
       archetype: 'private_message',
@@ -830,14 +834,15 @@ export class TopicService {
     if (!response.success) {
       return this.postFailure<CreateTopicOutcome>(response);
     }
+    const uncertain = '发送结果未能确认，请先检查私信列表，勿重复发送';
     if (response.data === undefined) {
-      return unexpectedResponse<CreateTopicOutcome>(response.statusCode, response.challengeState, '站点发私信响应为空。');
+      return unexpectedResponse<CreateTopicOutcome>(response.statusCode, response.challengeState, '站点发私信响应为空。', uncertain);
     }
 
     try {
       const wrapper: CreatePostResponse = JSON.parse(response.data) as CreatePostResponse;
       const created: DiscoursePost | undefined = wrapper.post;
-      if (created !== undefined && typeof created.topic_id === 'number') {
+      if (created && typeof created.topic_id === 'number' && Number.isSafeInteger(created.topic_id) && created.topic_id > 0) {
         return {
           success: true,
           statusCode: response.statusCode,
@@ -845,7 +850,8 @@ export class TopicService {
           data: { topicId: created.topic_id, pending: false }
         };
       }
-      if (wrapper.action === 'enqueued' || wrapper.pending_post !== undefined) {
+      const pendingId = wrapper.pending_post?.id;
+      if (wrapper.action === 'enqueued' || (typeof pendingId === 'number' && Number.isSafeInteger(pendingId) && pendingId > 0)) {
         return {
           success: true,
           statusCode: response.statusCode,
@@ -853,9 +859,9 @@ export class TopicService {
           data: { pending: true }
         };
       }
-      return unexpectedResponse<CreateTopicOutcome>(response.statusCode, response.challengeState, '站点发私信响应缺少主题数据。');
+      return unexpectedResponse<CreateTopicOutcome>(response.statusCode, response.challengeState, '站点发私信响应缺少主题数据。', uncertain);
     } catch (error) {
-      return unexpectedResponse<CreateTopicOutcome>(response.statusCode, response.challengeState, '站点发私信响应不是有效 JSON。');
+      return unexpectedResponse<CreateTopicOutcome>(response.statusCode, response.challengeState, '站点发私信响应不是有效 JSON。', uncertain);
     }
   }
 

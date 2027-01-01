@@ -19,8 +19,8 @@ export interface Draft {
   topicId?: number;
   // 定向回帖草稿的目标楼号；与进入详情时的阅读定位锚无关。
   replyToPostNumber?: number;
-  // 私信草稿:收件人用户名(来自 data.to 数组第一个)。暂无多人私信,取第一人即可。
-  recipientUsername?: string;
+  // 私信草稿的完整收件人列表，缺失或无法完整识别时只允许预览。
+  recipientUsernames?: string[];
   // 新主题草稿续写用:分类 id、标签、正文原文。
   categoryId?: number;
   // 标签带 id:续写时要用 id 做联想 refine,回存草稿也要写回 {id,name}。
@@ -51,5 +51,7 @@ export enum DraftAction {
 // 一页草稿。/drafts.json 无分页游标,靠「本页条数 == 请求 limit」推断是否还有下一页。
 export interface DraftPage {
   drafts: Draft[];
+  // 按服务端原始条数推进，不能用过滤后的可见条数计算。
+  nextOffset: number;
   hasMore: boolean;
 }

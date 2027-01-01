@@ -26,8 +26,8 @@ function fixture(disk = new Map(), userId = 7) {
  const source=read('views/pages/ComposerPage.ets');
  run(source.slice(0,source.indexOf('@Component')).replace(/^import\s+[\s\S]*?\s+from\s+['"][^'"]+['"];\s*$/gm,'').replace(/^export /gm,''));
  const methods = ['aboutToAppear','aboutToDisappear','draftHasContent','scheduleDraftSave','saveDraftNow',
-   'captureDraftInput','bindDraftState','isDraftOwnerCurrent','drainDraftSaves','purgeLateDraft','deleteDraftAfterPublish',
-   'submit','canSubmit','trimmedLength','explainBlockedSubmit','applyToolbarAction','runUploadBatch','canContinueEditing'];
+   'captureDraftInput','bindDraftState','isDraftOwnerCurrent','drainDraftSaves','purgeLateDraft','finishPublishedRecovery','deleteDraftAfterPublish',
+   'submit','canSubmit','trimmedLength','explainBlockedSubmit','canApplyEditorChange','applyEditorChange','applyToolbarAction','runUploadBatch','canContinueEditing'];
  run(`class Composer {${methods.map(n=>method(source,n)).join('\n')}}`);
  function page(initial={}) {
    const p=run('new Composer()');

@@ -10,6 +10,24 @@ export interface SidebarTag {
   slug?: string;
 }
 
+// 私信编辑器只接收站内名称。一个条目只能表示一个收件人，不能借逗号增添未展示的对象。
+// 任一条目无法识别时整组停用，避免静默丢掉部分收件人。
+export function normalizeMessageRecipients(names: string[]): string[] {
+  const recipients: string[] = [];
+  const seen: Set<string> = new Set();
+  for (const value of names) {
+    if (typeof value !== 'string') return [];
+    const name = value.trim();
+    if (!/^[A-Za-z0-9_.-]{1,60}$/.test(name)) return [];
+    const key = name.toLowerCase();
+    if (!seen.has(key)) {
+      seen.add(key);
+      recipients.push(name);
+    }
+  }
+  return recipients;
+}
+
 export interface User {
   id: number;
   username: string;

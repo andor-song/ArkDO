@@ -50,7 +50,7 @@ function fixture(numbers = [1, 2]) {
     realtimePostsEnabled: true, pendingPosts: [], sysTopInset: 0,
     replyDraftTimer: -1, editDraftTimer: -1, createdFetchTimer: -1, createdFetchGeneration: 0, flashClearTimerId: -1,
     showComposer: false, showFullComposer: false,
-    bridge: { unsubscribeTopicChannel() {} },
+    bridge: { unsubscribeTopicChannel() {}, cancelGuestReads() {} },
     readController: { detach() { effects.push('detach'); } },
     presence: { start() { effects.push('presence'); }, stop() {} },
     releaseComposerOverlay() {}, loadSiteMetadataIfNeeded() {}, getSlugLabel: () => '',
@@ -93,7 +93,9 @@ test('late earlier prefetch cannot clear or populate the new window prefetch', a
 
 test('a detail response after disappearance cannot start reading, subscriptions or presence', async () => {
   const f = fixture(); f.page.detail = undefined; f.page.dataSource.reset([]);
+  let releases = 0; f.page.bridge.cancelGuestReads = () => { releases++; };
   const loading = f.page.loadTopicDetail(); f.page.aboutToDisappear();
+  assert.equal(releases, 1);
   f.requests[0].resolve(ok(detail([1, 2]))); await loading;
   assert.equal(f.page.detail, undefined); assert.deepEqual(f.numbers(), []);
   assert.deepEqual(f.effects, ['detach']);

@@ -147,6 +147,43 @@ export default function draftServiceTest() {
 
     afterAll(() => SiteFixture.restore());
 
+    it('keepsAllPrivateRecipientsAndFirstSaveSequence', 0, async () => {
+      const data = '{"action":"privateMessage","recipients":"Alice, bob,alice","title":"原题","reply":"原文"}';
+      const bridge = new FakeBridge(ok(`{"drafts":[null,{"draft_key":"new_private_message_1","sequence":0,"data":${JSON.stringify(data)}}]}`));
+      const result = await new DraftService(bridge).getPage(0);
+      expect(result.data?.drafts.length).assertEqual(1);
+      expect(result.data?.nextOffset).assertEqual(2);
+      expect(result.data?.drafts[0].sequence).assertEqual(0);
+      expect(result.data?.drafts[0].title).assertEqual('原题');
+      expect(result.data?.drafts[0].recipientUsernames?.join(',')).assertEqual('Alice,bob');
+    });
+
+    it('preservesLiteralPrivateTitleForRecoveryAndTrimsOnlyForDisplay', 0, async () => {
+      const data = '{"action":"privateMessage","recipients":"alice","title":" 私信  ","reply":" 正文  "}';
+      const bridge = new FakeBridge(ok(`{"drafts":[{"draft_key":"pm","sequence":0,"data":${JSON.stringify(data)}}]}`));
+      const result = await new DraftService(bridge).getPage(0);
+      expect(result.data?.drafts[0].title).assertEqual(' 私信  ');
+      expect(result.data?.drafts[0].displayTitle).assertEqual('私信');
+      expect(result.data?.drafts[0].reply).assertEqual(' 正文  ');
+    });
+
+    it('invalidDraftListIsNotAnEmptyInbox', 0, async () => {
+      const result = await new DraftService(new FakeBridge(ok('{"drafts":"invalid"}'))).getPage(30);
+      expect(result.success).assertFalse();
+      expect(result.data === undefined).assertTrue();
+    });
+
+    it('legacyRecipientsRequireTheCompleteListToAgree', 0, async () => {
+      const legacy = '{"action":"privateMessage","to":[{"username":"alice"},"bob"]}';
+      const conflict = '{"action":"privateMessage","to":["alice"],"recipients":"alice,bob","reply":"保留原文"}';
+      const bridge = new FakeBridge(ok(`{"drafts":[{"draft_key":"a","sequence":7,"data":${JSON.stringify(legacy)}},` +
+        `{"draft_key":"b","sequence":3,"data":${JSON.stringify(conflict)}}]}`));
+      const result = await new DraftService(bridge).getPage(0);
+      expect(result.data?.drafts[0].recipientUsernames?.join(',')).assertEqual('alice,bob');
+      expect(result.data?.drafts[1].recipientUsernames?.length).assertEqual(0);
+      expect(result.data?.drafts[1].reply).assertEqual('保留原文');
+    });
+
     it('sequenceConflictDoesNotForceOverwriteAnotherWindow', 0, async () => {
       // 序号过期不能证明是本端超时,也可能是其他设备已经更新。未经确认不得强制覆盖。
       const bridge: ScriptedBridge = new ScriptedBridge(

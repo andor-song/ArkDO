@@ -56,14 +56,13 @@ import {
 } from '../../common/ui/ImmersiveLightMaterial';
 import { buildImmersiveTitleBarStyle } from '../../common/ui/ImmersiveTitleBarStyle';
 import { LoginGate } from '../../services/session/LoginGate';
-import { CreateTopicOutcome, TopicService } from '../../services/topic/TopicService';
-import { ComposerPage } from './ComposerPage';
-import { bumpTick, PROFILE_PM_BACK_TICK_KEY, PROFILE_PM_VISIBLE_KEY } from '../../common/constants/StorageKeys';
+import { PrivateMessageComposePage } from './PrivateMessageComposePage';
+import { PROFILE_PM_VISIBLE_KEY } from '../../common/constants/StorageKeys';
 
 const LOG_TAG: string = '[ArkDO][UserProfile]';
-// 同时存活的资料页可能各有私信浮层；只有最后打开者可以清理全局返回标记。
+// 计数只控制全局遮挡标志，编辑资格由本页打开代次和所属导航栈决定。
 let privateComposerOwnerSequence: number = 0;
-let privateComposerOwner: number = 0;
+let privateComposerOwnerCount: number = 0;
 
 // Discourse 信任等级中文名(0-4),user.title 缺省时的兜底展示。与「我的」页同源。
 
@@ -107,6 +106,9 @@ export struct UserProfilePage {
   seedAvatarTemplate: string = '';
   // 点击来源的 user id:头像形状按 id 决定(id===1 方形),种子缺 id 会先圆后方闪一下。
   seedUserId: number = 0;
+  isRouteActive: () => boolean = () => true;
+  registerOverlayBack?: (handler: () => boolean) => () => void;
+  private releaseOverlayBack?: () => void;
   onBack: () => void = () => {};
   onOpenTopic: (topicId: number, title: string, postNumber?: number) => void = () => {};
   onOpenActivity: (username: string, filter: string, title: string) => void = () => {};
@@ -143,6 +145,7 @@ export struct UserProfilePage {
   @State private activityLoaded: boolean = false;
   private profileEpoch: number = 0;
   private privateComposerOwnerId: number = 0;
+  private privateBack?: () => void;
   @State private categories: TopicCategory[] = [];
   @State private selectedSegment: number = SEGMENT_TOP_TOPICS;
   @State private isTitleShown: boolean = false;
@@ -168,10 +171,8 @@ export struct UserProfilePage {
   // 不直接读 profileDetail:detail 是**整体替换**的对象，改它不可靠（同 isFollowing 的理由），
   // 而且写操作成功后我们手上只有"刚发出去的那个值"，没有新的 detail。
   @State private relationState: string = USER_RELATION_NORMAL;
-  // 私信浮层可见态:发私信走原生 ComposerPage 全屏编辑,不再跳 WebView。
-  // 返回键由 RootTabPage 的 USER_PROFILE 分支经 PROFILE_PM_BACK_TICK_KEY 消费。
+  // 私信浮层可见态：返回交由当前页的原生私信编辑器确认。
   @State private showPrivateComposer: boolean = false;
-  @StorageProp(PROFILE_PM_BACK_TICK_KEY) @Watch('onPrivateComposerBackTick') private pmBackTick: number = 0;
   // 当前请求绑定的用户；同一用户只重试失败块，成功块继续显示。
   private loadedUsername: string = '';
   private categoryIndex: CategoryIndex = new CategoryIndex();
@@ -180,10 +181,13 @@ export struct UserProfilePage {
   private relationService?: UserRelationService = undefined;
 
   aboutToAppear(): void {
+    this.releaseOverlayBack = this.registerOverlayBack?.(() => this.consumeOverlayBack());
     this.loadProfileData();
   }
 
   aboutToDisappear(): void {
+    this.releaseOverlayBack?.();
+    this.releaseOverlayBack = undefined;
     this.profileEpoch++;
     this.loadedUsername = '';
     this.releasePrivateComposerOwner();
@@ -206,26 +210,7 @@ export struct UserProfilePage {
 
       // 私信全屏编辑器浮层:盖在内容之上,不进 Navigation 栈,返回键由栈内 NavDestination 拦截。
       if (this.showPrivateComposer) {
-        ComposerPage({
-          bridge: this.bridge,
-          isArkWebReady: this.isArkWebReady,
-          // 预览里的音视频要经下载委托过盾才拿得到字节(同详情页楼层)。
-          onResolveMedia: (url: string): Promise<string> => {
-            return this.bridge.downloadMedia(url);
-          },
-          headerTitle: '私信',
-          placeholder: '写下想对 TA 说的话…',
-          minChars: 1,
-          composePrivateMessage: true,
-          recipientUsername: this.username,
-          onBack: () => {
-            this.closePrivateComposer();
-          },
-          onSubmitPrivateMessage: (raw: string, typingMs: number, composerMs: number): Promise<boolean> => {
-            return this.submitPrivateMessage(raw, typingMs, composerMs);
-          }
-        })
-          .transition(TransitionEffect.OPACITY.animation({ duration: 220, curve: Curve.EaseOut }))
+        this.ProfileMessage(this.privateComposerOwnerId, this.username, this.privateRecipientId())
       }
 
       // 静音 / 忽略面板:自绘底部浮层(本页 bindSheet 已被「认可」占用，同链第二个会互相失效)。
@@ -1693,13 +1678,42 @@ export struct UserProfilePage {
       user.avatarTemplate ? user.avatarTemplate : '', user.id);
   }
 
-  // 原生私信:打全屏编辑器浮层,成功即关不跳转(私信是私聊,发送成功留在原页即可)。
+  // 用值参固定打开时的收件人。资料刷新后绝不把旧正文交给另一账号或另一同名用户。
+  @Builder
+  private ProfileMessage(owner: number, name: string, id: number) {
+    PrivateMessageComposePage({
+      bridge: this.bridge,
+      isArkWebReady: this.isArkWebReady,
+      initialRecipient: name,
+      fixedRecipientId: id,
+      matchesRecipient: () => id > 0 && this.username === name && this.privateRecipientId() === id,
+      isRouteActive: () => this.showPrivateComposer && owner === this.privateComposerOwnerId && this.isRouteActive(),
+      registerBack: (handler: () => void) => {
+        if (owner === this.privateComposerOwnerId) this.privateBack = handler;
+      },
+      onBack: () => {
+        if (owner === this.privateComposerOwnerId && this.isRouteActive()) this.closePrivateComposer();
+      }
+    })
+      .transition(TransitionEffect.OPACITY.animation({ duration: 220, curve: Curve.EaseOut }))
+  }
+
+  private privateRecipientId(): number {
+    const detail = this.profileDetail;
+    if (detail && (detail.username.toLowerCase() !== this.username.toLowerCase() ||
+      (this.seedUserId > 0 && detail.id !== this.seedUserId))) return 0;
+    const id = detail?.id ?? this.seedUserId;
+    return Number.isSafeInteger(id) && id > 0 ? id : 0;
+  }
+
   private openPrivateMessage(): void {
-    if (!LoginGate.ensureLoggedIn()) {
+    if (this.showPrivateComposer || !this.isRouteActive() || !LoginGate.ensureLoggedIn()) return;
+    if (!this.privateRecipientId()) {
+      promptToast(this.getUIContext(), '暂时无法确认收件人，请检查用户资料后重试', 2500);
       return;
     }
     this.privateComposerOwnerId = ++privateComposerOwnerSequence;
-    privateComposerOwner = this.privateComposerOwnerId;
+    privateComposerOwnerCount++;
     AppStorage.setOrCreate(PROFILE_PM_VISIBLE_KEY, true);
     this.getUIContext().animateTo({ duration: 220, curve: Curve.EaseOut }, () => {
       this.showPrivateComposer = true;
@@ -1714,33 +1728,23 @@ export struct UserProfilePage {
   }
 
   private releasePrivateComposerOwner(): void {
-    if (this.privateComposerOwnerId > 0 && privateComposerOwner === this.privateComposerOwnerId) {
-      AppStorage.setOrCreate(PROFILE_PM_VISIBLE_KEY, false);
-      privateComposerOwner = 0;
-    }
+    this.privateBack = undefined;
+    if (this.privateComposerOwnerId === 0) return;
     this.privateComposerOwnerId = 0;
+    privateComposerOwnerCount--;
+    AppStorage.setOrCreate(PROFILE_PM_VISIBLE_KEY, privateComposerOwnerCount > 0);
   }
 
-  // 系统返回键(RootTabPage 在 USER_PROFILE 分支 onBackPressed 里 bump tick):浮层开着就关。
-  private onPrivateComposerBackTick(): void {
-    if (this.showPrivateComposer) {
-      this.closePrivateComposer();
-    }
-  }
-
-  // 发私信:POST /posts(archetype=private_message)。成功 toast 并关浮层;失败 toast 原文留内容重试。
-  private async submitPrivateMessage(raw: string, typingMs: number, composerMs: number): Promise<boolean> {
-    const service: TopicService = new TopicService(this.bridge);
-    const result: NetworkResult<CreateTopicOutcome> = await service.createPrivateMessage(
-      [this.username], raw, '', typingMs, composerMs);
-    if (result.success) {
-      promptToast(this.getUIContext(), '私信已发送', 1500);
-      // 返回 true 令 ComposerPage 自行关闭(其内部 ok 后自调 onBack)。
+  private consumeOverlayBack(): boolean {
+    if (!this.isRouteActive()) return false;
+    if (this.showRelationSheet) {
+      this.closeRelationSheet();
       return true;
     }
-    promptToast(this.getUIContext(), friendlyFailure(result, { subject: '私信', action: '发送' }), 2500);
-    Log.i(`${LOG_TAG} private message failed user=${this.username} ${rawFailure(result)}`);
-    return false;
+    if (!this.showPrivateComposer) return false;
+    // 挂载期间也拦截，不能因子页尚未注册就跳过草稿确认。
+    this.privateBack?.();
+    return true;
   }
 
   private openUserWebPage(): void {

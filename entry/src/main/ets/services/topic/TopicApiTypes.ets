@@ -424,11 +424,10 @@ export interface DiscoursePostUpdateResponse {
 }
 
 // POST /posts 的私信请求体(对齐官方 composer 发私信字段)。
-// 与 CreateTopicPayload 的区别:archetype 固定 private_message,带 target_usernames
-// (目标用户,单个或多人),无分类,title 可省(空时服务端按正文首行自动起标题)。
+// PostsController#create_params 从 target_recipients 字符串拆出用户名和群组。
 export interface CreatePrivateMessagePayload {
   raw: string;
-  target_usernames: string[];
+  target_recipients: string;
   title?: string;
   unlist_topic: boolean;
   is_warning: boolean;

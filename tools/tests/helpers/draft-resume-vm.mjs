@@ -66,7 +66,7 @@ export function draftResumeFixture({ replyToPostNumber, action = 'reply',
   for (const path of ['models/Draft', 'services/network/NetworkTypes', 'services/network/NetworkResults',
     'services/draft/DraftService', 'services/draft/DraftPublishRaceGuard', 'services/draft/TopicDraftRecovery', 'services/draft/DraftRecoveryStore',
     'navigation/AppRoutes', 'services/topic/TopicService', 'services/topic/PostStreamPager', 'services/topic/PostDataSource']) f.load(path);
-  for (const name of ['DraftsPage', 'TopicDetailPage']) f.context[name] = f.component(name);
+  for (const name of ['DraftsPage', 'TopicAudiencePage']) f.context[name] = f.component(name);
   f.run('DraftRecoveryStore.init({})');
   const rootSource = readEts('views/pages/RootTabPage');
   const Root = f.run(`class Root { ${lower(method(rootSource, 'NavDestinationBuilder'))} }; Root`);
@@ -79,7 +79,7 @@ export function draftResumeFixture({ replyToPostNumber, action = 'reply',
   const List = f.run(`class ListPage { ${['loadInitial', 'openDraft', 'DraftRow', 'actionLabel']
     .map(name => lower(method(listSource, name))).join('\n')} }; ListPage`);
   const Service = f.run('DraftService');
-  const list = Object.assign(new List(), listProps, { accent: f.run('DEFAULT_ACCENT'), service: new Service(bridge), drafts: [],
+  const list = Object.assign(new List(), listProps, { owner: { owns: () => true }, accent: f.run('DEFAULT_ACCENT'), service: new Service(bridge), drafts: [],
     loading: false, isInitialLoading: false, isRefreshing: false, deletingDraftKey: '' });
   const source = readEts('views/pages/TopicDetailPage');
   f.run((source.match(/^let topicComposerOverlay\w*: number = 0;/gm) || []).join('\n'));
@@ -102,7 +102,7 @@ export function draftResumeFixture({ replyToPostNumber, action = 'reply',
       pendingEarlier: [], pendingPosts: [], realtimePostsEnabled: false,
       replyDraftSequence: 0, replyDraftTimer: -1, editDraftTimer: -1, replyDraftSaving: false,
       draftCloseInFlight: false, draftComposerOpened: false, draftInputRevision: 0,
-      topicComposerOverlayOwnerId: 0, showComposer: false, showFullComposer: false,
+      ownsComposerOverlay: false, showComposer: false, showFullComposer: false,
       editingPostId: 0, editingOriginalRaw: '', editLoadingPostId: 0,
       pendingBoostByPostId: new Map(),
       pendingEditText: '', pendingReplyText: '', pendingReplyTargetPostNumber: 0,
@@ -124,7 +124,7 @@ export function draftResumeFixture({ replyToPostNumber, action = 'reply',
     rowNode.props.onClick();
     assert.equal(routes.length, 1, 'the row must push exactly one detail route');
     root.NavDestinationBuilder(routes[0].name, routes[0].param);
-    const props = f.nodes.findLast(node => node.name === 'TopicDetailPage').args[0];
+    const props = f.nodes.findLast(node => node.name === 'TopicAudiencePage').args[0];
     assert.equal(props.param, routes[0].param, 'Root passes the actual constructed route');
     const page = newPage(props);
     await page.loadTopicDetail();

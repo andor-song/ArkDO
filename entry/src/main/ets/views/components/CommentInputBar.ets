@@ -22,7 +22,6 @@ import {
   MentionContext, MentionReplaceResult, mentionQueryAt, replaceMention
 } from '../../services/topic/MentionQuery';
 import { BoostEditDocument, BoostEditToken, BoostTokenType } from '../../models/BoostEditDocument';
-import { COMPOSER_OVERLAY_BACK_TICK_KEY } from '../../common/constants/StorageKeys';
 import { EmojiDeleteResult, EmojiShortcodeEdit } from '../../utils/EmojiShortcodeEdit';
 import {
   COMMENT_INPUT_EMOJI_SIZE,
@@ -119,7 +118,7 @@ export struct CommentInputBar {
   @State private emojiPanelHeight: number = EMOJI_PANEL_DEFAULT_HEIGHT;
   @State private boostLogicalLength: number = 0;
   @State private richEditorHeight: number = INPUT_MIN_HEIGHT;
-  @StorageProp(COMPOSER_OVERLAY_BACK_TICK_KEY) @Watch('onComposerBackTick') private composerBackTick: number = 0;
+  @Prop @Watch('onComposerBackTick') composerBackTick: number = 0;
   // 订阅窗口统一的导航指示区高度（vp），随旋转/窗口变化更新。
   @StorageProp(SYS_BOTTOM_INSET_KEY) private bottomInset: number = 0;
   private winClass?: window.Window = undefined;

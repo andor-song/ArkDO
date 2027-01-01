@@ -1,11 +1,16 @@
+import { NativeAccountContext, NativeAccountGrant } from '../../services/session/NativeAccountContext';
 import { DEFAULT_ACCENT, THEME_ACCENT_KEY, ThemeAccent } from '../../common/theme/ThemeAccent';
 import { Log } from '../../services/logging/Log';
+import { pasteboard } from '@kit.BasicServicesKit';
+import { common } from '@kit.AbilityKit';
 import { HdsNavigation, HdsNavigationTitleMode } from '@kit.UIDesignKit';
 import { AppConstants } from '../../common/constants/AppConstants';
 import { Draft, DraftAction, DraftPage, DraftTagRef } from '../../models/Draft';
 import { TopicCategory } from '../../models/Topic';
 import { RelativeTime } from '../../common/utils/RelativeTime';
 import { DraftService } from '../../services/draft/DraftService';
+import { PrivateDraftReceiptStore, PrivateDraftStatus } from '../../services/draft/PrivateDraftReceiptStore';
+import { PrivateDraftRecovery } from '../../services/draft/PrivateDraftRecovery';
 import { CategoryIndex } from '../../services/site/CategoryIndex';
 import { CreateTopicOutcome, TagSuggestion, TopicService } from '../../services/topic/TopicService';
 import { JsonNetworkClient, NetworkResult } from '../../services/network/NetworkTypes';
@@ -58,10 +63,12 @@ export struct DraftsPage {
   // 续写编辑草稿:比上面多带被编辑楼 id 与原文基线,详情页据此开成编辑态而不是回复态。
   onOpenTopicWithEditDraft: (topicId: number, title: string, draftReply: string, draftKey: string,
     sequence: number, postId: number, originalText: string) => void = () => {};
-  // 新主题/私信草稿暂无原生续写 → 兜底走站内 Web 草稿页。
+  // 只读预览内显式选择「网页草稿箱」时调用。
   onOpenWeb: (url: string, title: string) => void = () => {};
 
   @State private drafts: Draft[] = [];
+  @State private previewDraft: Draft | undefined = undefined;
+  private previewGeneration: number = 0;
   @State private isInitialLoading: boolean = false;
   @State private isRefreshing: boolean = false;
   @State private isLoadingMore: boolean = false;
@@ -83,12 +90,24 @@ export struct DraftsPage {
   @State private resumeCategoryId: number = -1;
   @State private resumeTags: TagSuggestion[] = [];
   @State private resumeText: string = '';
-  // 私信草稿续写浮层(页内另一位 ComposerPage):回填正文 + 固定收件人。
+  // 私信不写入新主题草稿队列。收件人固定，标题与正文保留原值以判断是否改动。
   @State private showPrivateComposer: boolean = false;
-  @State private resumePrivateRecipient: string = '';
+  @State private resumePrivateRecipients: string[] = [];
+  @State private resumePrivateTitle: string = '';
   @State private resumePrivateKey: string = '';
   @State private resumePrivateSequence: number = 0;
   @State private resumePrivateText: string = '';
+  private privateComposerGeneration: number = 0;
+  private privateDraftDirty: boolean = false;
+  private resumePrivateVersion: string = '';
+  private recoveryInit?: Promise<void>;
+  private localEditKeys: Set<string> = new Set();
+  private privateEdit?: PrivateDraftRecovery;
+  private privateConflict?: PrivateDraftRecovery;
+  private privateReadFailed: boolean = false;
+  private privateChange: number = 0;
+  private unsavedTitle?: string;
+  private unsavedReply?: string;
   // 返回键信号镜像:RootTabPage 在浮层可见时 bump,本页 @Watch 接住关闭。
   @StorageProp(DRAFTS_COMPOSER_BACK_TICK_KEY) @Watch('onComposerBackTick') private composerBackTick: number = 0;
   // 本页重新可见的信号:每次 onShown 都会 bump。首次显示要跳过(aboutToAppear 已加载过一遍)。
@@ -99,7 +118,46 @@ export struct DraftsPage {
   private categoryIndex: CategoryIndex = new CategoryIndex();
   private scroller: Scroller = new Scroller();
 
+  private owner?: NativeAccountGrant;
+  private unsubscribeOwner?: () => void;
+  private expired: boolean = false;
+  private sending: boolean = false;
+
+  private invalidateAudience(): void {
+    this.expired = true;
+    this.unsubscribeOwner?.();
+    this.unsubscribeOwner = undefined;
+    this.service = undefined;
+    this.drafts = [];
+    this.closePreview();
+    this.categories = [];
+    this.showComposer = false;
+    this.resetPrivateComposer();
+    this.resumeTitle = '';
+    this.resumeTags = [];
+    this.resumeText = '';
+    this.resumeDraftKey = '';
+    this.resumeSequence = 0;
+    this.resumeCategoryId = -1;
+    AppStorage.setOrCreate(DRAFTS_COMPOSER_VISIBLE_KEY, false);
+  }
+
   aboutToAppear(): void {
+    const owner = NativeAccountContext.get();
+    if (!owner || owner.accountId !== String(this.recoveryUserId) || owner.username !== this.username) {
+      this.invalidateAudience();
+      return;
+    }
+    this.owner = owner;
+    const context = this.getUIContext().getHostContext() as common.Context;
+    PrivateDraftReceiptStore.init(context);
+    this.recoveryInit = PrivateDraftRecovery.init(context);
+    const releaseOwner = NativeAccountContext.subscribe((): void => {
+      if (!owner.owns()) this.invalidateAudience();
+    });
+    const releaseAudience = this.bridge?.watchAudience?.(() => this.invalidateAudience());
+    this.unsubscribeOwner = (): void => { releaseOwner(); releaseAudience?.(); };
+    if (this.bridge?.bindAudience) this.bridge = this.bridge.bindAudience() as ComposerClient;
     if (this.bridge) {
       this.service = new DraftService(this.bridge);
     }
@@ -107,7 +165,17 @@ export struct DraftsPage {
     this.loadInitial();
   }
 
+  private resolveDraftMedia(url: string): Promise<string> {
+    if (this.expired || !this.owner?.owns()) return Promise.reject(new Error('草稿会话已变化'));
+    return this.onResolveMedia(url);
+  }
+
   aboutToDisappear(): void {
+    this.expired = true;
+    this.closePreview();
+    this.resetPrivateComposer();
+    this.unsubscribeOwner?.();
+    this.unsubscribeOwner = undefined;
     // 清掉未触发的延迟重拉,免得回调在页面已销毁后触碰 @State。
     if (this.refreshTimer !== -1) {
       clearTimeout(this.refreshTimer);
@@ -125,7 +193,7 @@ export struct DraftsPage {
           bridge: this.bridge,
           draftOwnerUserId: this.recoveryUserId,
           isArkWebReady: this.isArkWebReady,
-          onResolveMedia: this.onResolveMedia,
+          onResolveMedia: (url: string): Promise<string> => this.resolveDraftMedia(url),
           headerTitle: '继续编辑',
           placeholder: '正文（支持 Markdown）',
           minChars: 1,
@@ -148,28 +216,43 @@ export struct DraftsPage {
       }
 
       if (this.showPrivateComposer) {
-        ComposerPage({
-          bridge: this.bridge,
-          isArkWebReady: this.isArkWebReady,
-          onResolveMedia: this.onResolveMedia,
-          headerTitle: '继续私信',
-          placeholder: '写下想对 TA 说的话…',
-          minChars: 1,
-          composePrivateMessage: true,
-          recipientUsername: this.resumePrivateRecipient,
-          initialText: this.resumePrivateText,
-          onBack: () => {
-            this.closePrivateComposer();
-          },
-          onSubmitPrivateMessage: (raw: string, typingMs: number, composerMs: number): Promise<boolean> => {
-            return this.submitResumedPrivateMessage(raw, typingMs, composerMs);
-          }
-        })
-          .transition(TransitionEffect.OPACITY.animation({ duration: 220, curve: Curve.EaseOut }))
+        this.PrivateComposer(this.privateComposerGeneration)
       }
     }
     .width('100%')
     .height('100%')
+    .bindSheet(this.previewDraft !== undefined, this.DraftPreview, {
+      height: '85%',
+      dragBar: true,
+      showClose: true,
+      onDisappear: () => {
+        this.closePreview();
+      }
+    })
+  }
+
+  @Builder
+  private PrivateComposer(generation: number) {
+    ComposerPage({
+      bridge: this.bridge,
+      isArkWebReady: this.isArkWebReady,
+      onResolveMedia: (url: string): Promise<string> => this.resolveDraftMedia(url),
+      headerTitle: '继续私信',
+      placeholder: '写下想说的话…',
+      minChars: 1,
+      composePrivateMessage: true,
+      recipientUsernames: this.resumePrivateRecipients,
+      initialTitle: this.resumePrivateTitle,
+      initialText: this.resumePrivateText,
+      onPrivateDraftChange: (title: string, raw: string) => {
+        this.savePrivateEdit(generation, title, raw);
+      },
+      onBack: () => this.requestPrivateClose(generation),
+      onSubmitPrivateMessage: (raw: string, typingMs: number, composerMs: number, title: string): Promise<boolean> => {
+        return this.submitResumedPrivateMessage(generation, raw, typingMs, composerMs, title);
+      }
+    })
+      .transition(TransitionEffect.OPACITY.animation({ duration: 220, curve: Curve.EaseOut }))
   }
 
   @Builder
@@ -233,7 +316,7 @@ export struct DraftsPage {
               ListItem() {
                 this.DraftRow(item)
               }
-            }, (item: Draft) => `${item.draftKey}_${item.sequence}`)
+            }, (item: Draft) => `${item.draftKey}_${item.sequence}_${item.createdAt}_${this.actionLabel(item)}`)
 
             ListItem() {
               ListFooter({ isLoading: this.isLoadingMore, hasMore: this.hasMore })
@@ -275,7 +358,7 @@ export struct DraftsPage {
     Column() {
       // 类型标签 + 相对时间 + 删除入口。删除放在元信息行末尾,不挤占标题与正文。
       Row() {
-        Text(this.actionLabel(item.action))
+        Text(this.actionLabel(item))
           .fontSize(11)
           .fontColor(this.accent.color)
           .backgroundColor(this.accent.surface)
@@ -304,7 +387,7 @@ export struct DraftsPage {
         .width(32)
         .height(32)
         .backgroundColor(Color.Transparent)
-        .enabled(this.deletingDraftKey.length === 0)
+        .enabled(this.deletingDraftKey.length === 0 && item.sequence >= 0)
         .hitTestBehavior(HitTestMode.Block)
         .accessibilityText('删除草稿')
         .onClick(() => {
@@ -343,7 +426,8 @@ export struct DraftsPage {
     })
   }
 
-  private actionLabel(action: DraftAction): string {
+  private actionLabel(item: Draft): string {
+    const action = item.action;
     if (action === DraftAction.NEW_TOPIC) {
       return '主题';
     }
@@ -351,6 +435,14 @@ export struct DraftsPage {
       return '回帖';
     }
     if (action === DraftAction.PRIVATE_MESSAGE) {
+      if (item.sequence < 0) return '私信 · 只读';
+      const status = this.privateStatus(item);
+      if (status === 'sent') return '私信 · 已发送';
+      if (status === 'pending') return '私信 · 待审核';
+      if (status === 'checking') return '私信 · 待核对';
+      if (status === 'busy') return '私信 · 发送中';
+      if (status === 'unavailable') return '私信 · 只读';
+      if (this.localEditKeys.has(item.draftKey)) return '私信 · 本机有修改';
       return '私信';
     }
     if (action === DraftAction.EDIT) {
@@ -360,12 +452,18 @@ export struct DraftsPage {
   }
 
   private confirmDelete(item: Draft): void {
+    if (this.expired || !this.owner?.owns() || item.sequence < 0) return;
     if (this.deletingDraftKey.length > 0) {
+      return;
+    }
+    const local = item.action === DraftAction.PRIVATE_MESSAGE ? PrivateDraftRecovery.open(this.recoveryUserId, item) : undefined;
+    if (item.action === DraftAction.PRIVATE_MESSAGE && (!local || local.conflict || this.privateStatus(item) === 'busy')) {
+      promptToast(this.getUIContext(), '请先打开私信，核对本机和论坛草稿后再删除');
       return;
     }
     this.getUIContext().showAlertDialog({
       title: '删除草稿',
-      message: `确定要删除「${item.displayTitle}」吗？删除后无法恢复。`,
+      message: local?.hasEdit ? '将同时删除论坛草稿和本机修改，删除后无法恢复。' : '确定要删除这份草稿吗？删除后无法恢复。',
       autoCancel: true,
       alignment: DialogAlignment.Center,
       primaryButton: {
@@ -377,17 +475,23 @@ export struct DraftsPage {
         value: '删除',
         fontColor: $r('app.color.ld_danger'),
         action: () => {
-          this.performDelete(item);
+          this.performDelete(item, local);
         }
       }
     });
   }
 
-  private async performDelete(item: Draft): Promise<void> {
+  private async performDelete(item: Draft, local?: PrivateDraftRecovery): Promise<void> {
+    if (this.expired || !this.owner?.owns() || item.sequence < 0) return;
     if (!this.service || this.deletingDraftKey.length > 0) {
       return;
     }
     if (!LoginGate.ensureLoggedIn()) {
+      return;
+    }
+    if (item.action === DraftAction.PRIVATE_MESSAGE && (!local || !local.current() || this.showPrivateComposer ||
+      this.privateStatus(item) === 'busy' || !this.drafts.some((row: Draft) => local.matches(this.recoveryUserId, row)))) {
+      promptToast(this.getUIContext(), '私信草稿已变化，请重新核对后删除');
       return;
     }
 
@@ -401,7 +505,8 @@ export struct DraftsPage {
       this.deletingDraftKey = '';
     }
 
-    if (result === undefined || !result.success) {
+    if (this.expired || !this.owner?.owns()) return;
+    if (result === undefined || !result.success || result.data !== true) {
       // 请求抛异常(result===undefined)时没有 NetworkResult 可分类,只能给一句通用文案;
       // 有失败对象时按结构分类,不再把内部 message 直接弹给用户。
       const errorMessage: string = result !== undefined
@@ -416,7 +521,8 @@ export struct DraftsPage {
     let removed: boolean = false;
     for (let index: number = 0; index < this.drafts.length; index++) {
       const current: Draft = this.drafts[index];
-      if (current.draftKey === item.draftKey && current.sequence === item.sequence) {
+      if (current.draftKey === item.draftKey && current.sequence === item.sequence && current.createdAt === item.createdAt &&
+        (!local || local.matches(this.recoveryUserId, current))) {
         removed = true;
       } else {
         remaining.push(current);
@@ -428,44 +534,221 @@ export struct DraftsPage {
       this.pageOffset = Math.max(0, this.pageOffset - 1);
       DraftEventBus.notifyDeleted(item.draftKey);
     }
-    promptToast(this.getUIContext(), '草稿已删除');
+    const cleared = !local || (removed && local.discard());
+    promptToast(this.getUIContext(), cleared ? '草稿已删除' : '草稿已变化或本机修改未能清理，请刷新核对');
   }
 
-  // 点击分流:新主题草稿→原生续写浮层;回帖草稿→进对应主题;私信草稿无原生编辑器,兜底跳 Web。
+  // 信息完整才允许续写。缺少编辑基线的旧帖子不能当作新回复发送。
   private openDraft(item: Draft): void {
-    if (this.deletingDraftKey === item.draftKey) {
+    if (this.expired || !this.owner?.owns()) return;
+    if (this.deletingDraftKey === item.draftKey || this.showPrivateComposer || this.showComposer) {
       return;
     }
+    if (this.previewDraft) this.closePreview();
     if (item.action === DraftAction.NEW_TOPIC) {
       this.openComposerForDraft(item);
       return;
     }
-    // 私信草稿 → 原生私信续写浮层(页内另一位 ComposerPage,正文回填、收件人固定)。
-    // 没有收件人元数据的私信草稿(旧数据/异常)落网页兜底。
-    if (item.action === DraftAction.PRIVATE_MESSAGE) {
-      if (item.recipientUsername !== undefined && item.recipientUsername.length > 0) {
+    if (item.action === DraftAction.PRIVATE_MESSAGE && item.sequence >= 0 && item.recipientUsernames && item.recipientUsernames.length > 0) {
+      const status = this.privateStatus(item);
+      if (status === 'ready' || status === 'checking') {
         this.openPrivateComposerForDraft(item);
         return;
       }
     }
-    // 编辑草稿必须走编辑那条路。它长得像回帖草稿(同 key、同样有 topicId 和正文),但内容是
-    // 某一楼的**旧原文** —— 一旦当成回帖打开并发送,等于把自己的旧内容重发成新楼。
-    // 所以这里判在回帖分支之前,且要求 postId/originalText 齐备,缺了就宁可落到最后的网页兜底。
-    if (item.action === DraftAction.EDIT) {
-      if (item.topicId !== undefined && item.postId !== undefined && item.originalText !== undefined) {
+    if (item.topicId !== undefined && Number.isSafeInteger(item.topicId) && item.topicId > 0 && item.reply.length > 0) {
+      if (item.action === DraftAction.EDIT && item.postId !== undefined && Number.isSafeInteger(item.postId) &&
+        item.postId > 0 && item.originalText !== undefined && item.originalText.trim().length > 0) {
         this.onOpenTopicWithEditDraft(item.topicId, item.displayTitle, item.reply, item.draftKey,
           item.sequence, item.postId, item.originalText);
         return;
       }
-    } else if (item.action === DraftAction.REPLY && item.topicId !== undefined) {
-      // 带上草稿正文:落地后详情页自动弹回复框并回填,不用用户再点一次「回复」。
-      // 这里的 title 是给详情页当页面标题用的,取 displayTitle(回帖草稿它就是所回主题的标题)。
-      this.onOpenTopicWithDraft(item.topicId, item.displayTitle, item.reply, item.draftKey, item.sequence,
-        item.replyToPostNumber);
-      return;
+      if (item.action === DraftAction.REPLY) {
+        this.onOpenTopicWithDraft(item.topicId, item.displayTitle, item.reply, item.draftKey, item.sequence,
+          item.replyToPostNumber);
+        return;
+      }
     }
-    const path: string = this.username.length > 0 ? `/u/${this.username}/activity/drafts` : '/my/activity/drafts';
-    this.onOpenWeb(`${AppConstants.BASE_URL}${path}`, '我的草稿');
+    this.previewGeneration++;
+    this.previewDraft = item;
+  }
+
+  private closePreview(): void {
+    this.previewGeneration++;
+    this.previewDraft = undefined;
+    this.privateConflict = undefined;
+    this.privateReadFailed = false;
+  }
+
+  // @State 与 @Builder 之间会包装对象，不能用对象引用识别当前草稿。
+  // 按钮仅捕获标量快照；关闭、重开或列表内容更新后，旧回调均不能继续操作。
+  private previewSnapshot(item: Draft): string {
+    return JSON.stringify(item);
+  }
+
+  private currentPreview(generation: number, snapshot: string): Draft | undefined {
+    const item = this.previewDraft;
+    if (this.expired || !this.owner?.owns() || generation !== this.previewGeneration || !item ||
+      this.previewSnapshot(item) !== snapshot) return undefined;
+    return item;
+  }
+
+  private previewReason(item: Draft): string {
+    if (item.action === DraftAction.PRIVATE_MESSAGE) {
+      if (this.privateReadFailed) return '无法读取本机私信草稿，暂时只能预览论坛版。请稍后重新打开草稿箱。';
+      if (item.sequence < 0) return '无法确认草稿版本，请刷新后再试。';
+      const status = this.privateStatus(item);
+      if (status === 'sent') return '私信已发送，请勿重复发送。';
+      if (status === 'pending') return '私信已提交，等待审核，请勿重复发送。';
+      if (status === 'busy') return '私信正在发送，请勿重复发送。';
+      if (status === 'unavailable') return '无法读取本地存储中的发送状态，暂时只能预览。';
+      return '无法完整确认收件人，暂时无法续写私信。';
+    }
+    if (item.action === DraftAction.EDIT) return '帖子或原文信息不完整，暂时无法继续编辑。';
+    if (item.action === DraftAction.REPLY) return '主题或正文信息不完整，暂时无法继续回复。';
+    return '暂不支持续写此类草稿。';
+  }
+
+  @Builder
+  private DraftPreview() {
+    Column({ space: 12 }) {
+      if (this.previewDraft && this.privateConflict) {
+        this.PrivateConflictPreview(this.previewGeneration, this.previewSnapshot(this.previewDraft),
+          this.previewDraft, this.privateConflict)
+      } else if (this.previewDraft) {
+        Text('草稿预览 · 只读')
+          .fontSize(18)
+          .fontWeight(FontWeight.Medium)
+          .fontColor($r('app.color.text_primary'))
+          .padding({ right: 40 })
+        Text(this.previewReason(this.previewDraft))
+          .fontSize(14)
+          .fontColor($r('app.color.text_secondary'))
+        Scroll() {
+          Column({ space: 12 }) {
+            Text(this.previewDraft.displayTitle)
+              .fontSize(17)
+              .fontWeight(FontWeight.Medium)
+              .fontColor($r('app.color.text_primary'))
+            if (this.previewDraft.reply.length > 0) {
+              Text(this.previewDraft.reply)
+                .fontSize(16)
+                .fontColor($r('app.color.text_primary'))
+            } else {
+              Text(this.previewDraft.excerpt.length > 0 ? `仅有摘要：${this.previewDraft.excerpt}` : '暂无正文')
+                .fontSize(15)
+                .fontColor($r('app.color.text_secondary'))
+            }
+          }
+          .width('100%')
+          .alignItems(HorizontalAlign.Start)
+        }
+        .width('100%')
+        .layoutWeight(1)
+        .align(Alignment.TopStart)
+        .scrollBar(BarState.Auto)
+        this.PreviewActions(this.previewGeneration, this.previewSnapshot(this.previewDraft),
+          this.previewDraft.reply.length > 0, this.previewDraft.excerpt.length > 0)
+      }
+    }
+    .width('100%')
+    .height('100%')
+    .alignItems(HorizontalAlign.Start)
+    .padding({ left: PAGE_PADDING, right: PAGE_PADDING, top: 12, bottom: 20 })
+  }
+
+  @Builder
+  private PrivateConflictPreview(generation: number, snapshot: string, item: Draft, local: PrivateDraftRecovery) {
+    Text('私信草稿有两个版本')
+      .fontSize(18)
+      .fontWeight(FontWeight.Medium)
+      .fontColor($r('app.color.text_primary'))
+    Text(local.canRebase ? '请选择要续写的版本。关闭会保留两份，选择不会发送私信。' :
+      '收件人、草稿身份或发送状态已变化。为避免误发，本机正文只能手动复制。')
+      .fontSize(14)
+      .fontColor($r('app.color.text_secondary'))
+    Scroll() {
+      Column({ space: 12 }) {
+        this.PrivateVersion('本机修改', local.recipients.split(','), local.title, local.reply)
+        Divider().color($r('app.color.border'))
+        this.PrivateVersion('论坛草稿', item.recipientUsernames ?? [], item.title, item.reply)
+      }
+      .width('100%')
+      .alignItems(HorizontalAlign.Start)
+    }
+    .align(Alignment.TopStart)
+    .width('100%')
+    .layoutWeight(1)
+    if (local.canRebase) {
+      Button('继续本机版')
+        .width('100%')
+        .backgroundColor(this.accent.fill)
+        .onClick(() => this.choosePrivateVersion(generation, snapshot, true))
+    }
+    Row({ space: 12 }) {
+      if (local.reply.length > 0) {
+        Button('复制本机正文')
+          .layoutWeight(1)
+          .backgroundColor(this.accent.surface)
+          .fontColor(this.accent.color)
+          .onClick(() => this.copyPreview(generation, snapshot, true))
+      }
+      Button('放弃本机版')
+        .layoutWeight(1)
+        .backgroundColor($r('app.color.page_bg'))
+        .fontColor($r('app.color.ld_danger'))
+        .onClick(() => this.choosePrivateVersion(generation, snapshot, false))
+    }.width('100%')
+  }
+
+  @Builder
+  private PrivateVersion(label: string, recipients: string[], title: string, reply: string) {
+    Text(`${label} · @${recipients.join('  @')}`).fontSize(14).fontColor(this.accent.color)
+    Text(title || '（无标题）').fontSize(16).fontWeight(FontWeight.Medium).fontColor($r('app.color.text_primary'))
+    Text(reply || '（无正文）').fontSize(15).fontColor($r('app.color.text_secondary'))
+  }
+
+  @Builder
+  private PreviewActions(generation: number, snapshot: string, hasBody: boolean, hasExcerpt: boolean) {
+    Row({ space: 12 }) {
+      Button('网页草稿箱')
+        .backgroundColor(this.accent.surface)
+        .fontColor(this.accent.color)
+        .layoutWeight(1)
+        .onClick(() => {
+          if (!this.currentPreview(generation, snapshot)) return;
+          this.closePreview();
+          const path = this.username.length > 0 ? `/u/${encodeURIComponent(this.username)}` : '/my';
+          this.onOpenWeb(`${AppConstants.BASE_URL}${path}/activity/drafts`, '我的草稿');
+        })
+      if (hasBody || hasExcerpt) {
+        Button(hasBody ? '复制正文' : '复制摘要')
+          .backgroundColor(this.accent.fill)
+          .fontColor(Color.White)
+          .layoutWeight(1)
+          .onClick(() => {
+            this.copyPreview(generation, snapshot);
+          })
+      }
+    }
+    .width('100%')
+  }
+
+  private copyPreview(generation: number, snapshot: string, local: boolean = false): void {
+    const item = this.currentPreview(generation, snapshot);
+    if (!item || (local && !this.privateConflict?.current())) return;
+    const text = local ? (this.privateConflict?.reply ?? '') : (item.reply || item.excerpt);
+    if (text.length === 0) return;
+    try {
+      const data = pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, text);
+      const property = data.getProperty();
+      property.shareOption = pasteboard.ShareOption.LOCALDEVICE;
+      data.setProperty(property);
+      pasteboard.getSystemPasteboard().setDataSync(data);
+      promptToast(this.getUIContext(), local || item.reply.length > 0 ? '正文已复制' : '摘要已复制');
+    } catch (error) {
+      promptToast(this.getUIContext(), '复制失败，请重试');
+    }
   }
 
   // ==================== 续写浮层 ====================
@@ -489,6 +772,7 @@ export struct DraftsPage {
   }
 
   private closeComposer(): void {
+    if (this.expired || !this.owner?.owns()) return;
     AppStorage.setOrCreate(DRAFTS_COMPOSER_VISIBLE_KEY, false);
     this.getUIContext().animateTo({ duration: 220, curve: Curve.EaseOut }, () => {
       this.showComposer = false;
@@ -514,6 +798,7 @@ export struct DraftsPage {
   // 详情页的防抖保存),立刻拉既与之并发,拿到的也可能是保存前的旧内容。
   // 重复触发只保留最后一次,避免连点/连续可见变化时叠着拉。
   private refreshAfterDraftChange(): void {
+    if (this.expired || !this.owner?.owns()) return;
     if (this.refreshTimer !== -1) {
       clearTimeout(this.refreshTimer);
     }
@@ -527,7 +812,7 @@ export struct DraftsPage {
   // 系统返回键(RootTabPage 在本页 NavDestination.onBackPressed 里 bump tick)。
   private onComposerBackTick(): void {
     if (this.showPrivateComposer) {
-      this.closePrivateComposer();
+      this.requestPrivateClose(this.privateComposerGeneration);
       return;
     }
     if (this.showComposer) {
@@ -538,72 +823,249 @@ export struct DraftsPage {
   // 续写后发表:走与首页发帖同一条 createTopic 链路。草稿由 ComposerPage 在发表成功后自行删除。
   private async submitResumedTopic(title: string, categoryId: number, raw: string, tags: string[],
     typingMs: number, composerMs: number): Promise<boolean> {
-    if (!this.bridge) {
+    if (!this.bridge || this.expired || !this.owner?.owns() || !this.showComposer) {
       return false;
     }
     return submitNewTopic(
       this.bridge,
-      (message: string, duration: number) => promptToast(this.getUIContext(), message, duration),
+      (message: string, duration: number) => { if (!this.expired) promptToast(this.getUIContext(), message, duration); },
       title, categoryId, raw, tags, typingMs, composerMs,
-      (topicId: number) => this.onOpenTopic(topicId, title));
+      (topicId: number) => { if (!this.expired && this.owner?.owns()) this.onOpenTopic(topicId, title); });
   }
 
-  // 私信草稿续写:点私信草稿时打开页内私信浮层,回填正文、固定收件人。
+  private privateStatus(item: Draft): PrivateDraftStatus {
+    return PrivateDraftReceiptStore.read(PrivateDraftReceiptStore.key(this.recoveryUserId, item));
+  }
+
+  private matchesPrivateDraft(version: string): boolean {
+    const local = this.privateEdit;
+    return !!local && this.drafts.some((draft: Draft) => local.matches(this.recoveryUserId, draft) &&
+      PrivateDraftReceiptStore.key(this.recoveryUserId, draft) === version);
+  }
+
   private openPrivateComposerForDraft(item: Draft): void {
-    this.resumePrivateRecipient = item.recipientUsername !== undefined ? item.recipientUsername : '';
+    const local = PrivateDraftRecovery.open(this.recoveryUserId, item);
+    if (!local || local.conflict) {
+      this.privateReadFailed = !local;
+      this.privateConflict = local;
+      this.previewGeneration++;
+      this.previewDraft = item;
+      return;
+    }
+    this.startPrivateEditor(item, local);
+  }
+
+  private choosePrivateVersion(generation: number, snapshot: string, keepLocal: boolean): void {
+    const item = this.currentPreview(generation, snapshot);
+    const local = this.privateConflict;
+    if (!item || !local || this.deletingDraftKey === item.draftKey || this.sending) return;
+    const status = this.privateStatus(item);
+    if ((status !== 'ready' && status !== 'checking') || !this.drafts.some((row: Draft) => local.matches(this.recoveryUserId, row)) ||
+      !(keepLocal ? local.canRebase && local.save(local.title, local.reply) : local.discard())) {
+      promptToast(this.getUIContext(), '草稿已变化或本机存储不可用，请重新打开核对');
+      return;
+    }
+    this.closePreview();
+    this.startPrivateEditor(item, local);
+  }
+
+  private startPrivateEditor(item: Draft, local: PrivateDraftRecovery): void {
+    this.privateComposerGeneration++;
+    this.privateEdit = local;
+    this.privateDraftDirty = local.hasEdit;
+    this.resumePrivateVersion = PrivateDraftReceiptStore.key(this.recoveryUserId, item);
+    this.resumePrivateRecipients = item.recipientUsernames?.slice() ?? [];
+    this.resumePrivateTitle = local.title;
     this.resumePrivateKey = item.draftKey;
     this.resumePrivateSequence = item.sequence;
-    this.resumePrivateText = item.reply;
+    this.resumePrivateText = local.reply;
     AppStorage.setOrCreate(DRAFTS_COMPOSER_VISIBLE_KEY, true);
     this.getUIContext().animateTo({ duration: 220, curve: Curve.EaseOut }, () => {
       this.showPrivateComposer = true;
     });
   }
 
-  private closePrivateComposer(): void {
+  private currentPrivateComposer(generation: number): boolean {
+    return !this.expired && this.owner?.owns() === true && this.showPrivateComposer &&
+      generation === this.privateComposerGeneration;
+  }
+
+  private savePrivateEdit(generation: number, title: string, reply: string): boolean {
+    const local = this.privateEdit;
+    if (!local || !this.currentPrivateComposer(generation) || this.sending) return false;
+    this.privateChange++;
+    const status = PrivateDraftReceiptStore.read(this.resumePrivateVersion);
+    if ((status === 'ready' || status === 'checking') && local.save(title, reply)) {
+      this.privateDraftDirty = local.hasEdit;
+      this.unsavedTitle = undefined;
+      this.unsavedReply = undefined;
+      return true;
+    }
+    if (this.unsavedTitle === undefined) {
+      promptToast(this.getUIContext(), '本次修改未保存，可能有其他窗口更新了草稿，请勿直接退出', 3200);
+    }
+    this.privateDraftDirty = true;
+    this.unsavedTitle = title;
+    this.unsavedReply = reply;
+    return false;
+  }
+
+  private requestPrivateClose(generation: number): void {
+    if (!this.currentPrivateComposer(generation) || this.sending) return;
+    if (!this.privateDraftDirty) {
+      this.closePrivateComposer(generation);
+      return;
+    }
+    const change = this.privateChange;
+    const local = this.privateEdit;
+    if (!local) return;
+    const active = (): boolean => this.currentPrivateComposer(generation) && !this.sending && change === this.privateChange;
+    this.getUIContext().showAlertDialog({
+      title: '保留私信修改？',
+      message: this.unsavedTitle === undefined ? '修改已加密保存在本机，论坛草稿没有改变。放弃修改会删除本机版。' :
+        '最新修改还未保存。可重试保留在本机，或继续编辑。放弃修改会丢失本次编辑。',
+      autoCancel: true,
+      alignment: DialogAlignment.Center,
+      buttons: [
+        { value: '保留在本机', action: () => {
+          if (!active()) return;
+          const saved = this.unsavedTitle === undefined ? local.current() :
+            this.savePrivateEdit(generation, this.unsavedTitle, this.unsavedReply ?? '');
+          if (saved) this.closePrivateComposer(generation);
+          else promptToast(this.getUIContext(), '本次修改未保存，请先保留正文再退出');
+        } },
+        { value: '继续编辑', action: () => {} },
+        { value: '放弃修改', fontColor: $r('app.color.ld_danger'), action: () => {
+          if (!active()) return;
+          // 保存失败时只放弃未写入的输入，不能删除上一个可恢复版本或别的窗口的修改。
+          if (this.unsavedTitle !== undefined || local.discard()) this.closePrivateComposer(generation);
+          else promptToast(this.getUIContext(), '本机草稿已变化或无法删除，请重新核对');
+        } }
+      ]
+    });
+  }
+
+  private resetPrivateComposer(): void {
+    this.privateComposerGeneration++;
+    this.showPrivateComposer = false;
+    this.privateDraftDirty = false;
+    this.privateEdit = undefined;
+    this.unsavedTitle = undefined;
+    this.unsavedReply = undefined;
+    this.resumePrivateKey = '';
+    this.resumePrivateVersion = '';
+    this.resumePrivateSequence = 0;
+    this.resumePrivateRecipients = [];
+    this.resumePrivateTitle = '';
+    this.resumePrivateText = '';
+  }
+
+  private closePrivateComposer(generation: number): void {
+    if (!this.currentPrivateComposer(generation) || this.sending) return;
+    this.localEditKeys = PrivateDraftRecovery.keys(this.recoveryUserId);
+    this.drafts = this.drafts.slice();
     AppStorage.setOrCreate(DRAFTS_COMPOSER_VISIBLE_KEY, false);
     this.getUIContext().animateTo({ duration: 220, curve: Curve.EaseOut }, () => {
-      this.showPrivateComposer = false;
+      this.resetPrivateComposer();
     });
     // 关闭后刷新(草稿可能在浮层里被删过)。
     this.refreshAfterDraftChange();
   }
 
-  // 发送续写的私信:POST /posts。成功后删除原草稿(私信模式 ComposerPage 不代删),失败留内容重试。
-  private async submitResumedPrivateMessage(raw: string, typingMs: number, composerMs: number): Promise<boolean> {
-    if (!this.bridge) {
-      return false;
-    }
-    const recipient: string = this.resumePrivateRecipient;
-    if (recipient.length === 0) {
-      promptToast(this.getUIContext(), '缺少收件人，无法发送', 2200);
-      return false;
-    }
-    const service: TopicService = new TopicService(this.bridge);
-    const result: NetworkResult<CreateTopicOutcome> = await service.createPrivateMessage(
-      [recipient], raw, '', typingMs, composerMs);
-    if (result.success) {
-      promptToast(this.getUIContext(), '私信已发送', 1500);
-      // 私信浮层 ComposerPage 不代删草稿(只 composeTopic 模式删),这里手动删掉,免得列表残留。
-      if (this.service && this.resumePrivateKey.length > 0) {
-        const deleted: NetworkResult<boolean> = await this.service.deleteDraft(this.resumePrivateKey, this.resumePrivateSequence);
-        if (deleted.success) {
-          DraftEventBus.notifyDeleted(this.resumePrivateKey);
+  private reviewPrivateDraft(generation: number, version: string): void {
+    const ticket = PrivateDraftReceiptStore.review(version);
+    this.getUIContext().showAlertDialog({
+      title: '上次发送结果未确认',
+      message: '请先检查私信列表。仅在确认未发送、未提交审核时解除保护。解除后仍需手动发送。',
+      autoCancel: true,
+      alignment: DialogAlignment.Center,
+      primaryButton: { value: '取消', action: () => {} },
+      secondaryButton: { value: '已核对，未发送', action: () => {
+        if (!this.currentPrivateComposer(generation) || this.sending || !this.matchesPrivateDraft(version)) return;
+        if (!PrivateDraftReceiptStore.confirmNotSent(version, ticket)) {
+          promptToast(this.getUIContext(), '发送状态已变化或本地存储不可用，请重新核对');
+          return;
         }
-      }
-      return true;
+        this.drafts = this.drafts.slice();
+        promptToast(this.getUIContext(), '已解除保护，如需发送请再次点击发送');
+      } }
+    });
+  }
+
+  private async submitResumedPrivateMessage(generation: number, raw: string, typingMs: number, composerMs: number,
+    title: string): Promise<boolean> {
+    if (!this.bridge || !this.currentPrivateComposer(generation) || this.sending) return false;
+    const key = this.resumePrivateKey;
+    const sequence = this.resumePrivateSequence;
+    const version = this.resumePrivateVersion;
+    const local = this.privateEdit;
+    if (!local || !version || this.deletingDraftKey === key || !this.matchesPrivateDraft(version) || !local.current()) {
+      promptToast(this.getUIContext(), '草稿已变化，请返回列表重新打开');
+      return false;
     }
-    // 发送失败最常见的原因是站点校验(附件/字数/频率),站点原文已在 error.userReason 里,
-    // 映射层会优先透出它;没有可信原因时才回落到「发送失败」模板。
-    promptToast(this.getUIContext(), friendlyFailure(result, { subject: '私信', action: '发送' }), 2500);
-    Log.i(`${LOG_TAG} send failed ${rawFailure(result)}`);
-    return false;
+    if (this.unsavedTitle !== undefined || (local.hasEdit && (local.title.trim() !== title || local.reply.trim() !== raw))) {
+      promptToast(this.getUIContext(), '本机修改未保存或内容已变化，请先核对再发送');
+      return false;
+    }
+    const status = PrivateDraftReceiptStore.read(version);
+    if (status === 'checking') {
+      this.reviewPrivateDraft(generation, version);
+      return false;
+    }
+    if (status === 'sent' || status === 'pending' || status === 'busy') {
+      promptToast(this.getUIContext(), '私信已提交或正在发送，请勿重复发送');
+      return false;
+    }
+    const recipients = this.resumePrivateRecipients.slice();
+    const service = new TopicService(this.bridge);
+    if (status !== 'ready' || !PrivateDraftReceiptStore.begin(version)) {
+      promptToast(this.getUIContext(), '本地存储不可用，暂时不能发送私信');
+      return false;
+    }
+    this.sending = true;
+    try {
+      let result: NetworkResult<CreateTopicOutcome> | undefined = undefined;
+      try {
+        result = await service.createPrivateMessage(recipients, raw, title, typingMs, composerMs);
+      } catch (_) { /* 请求已发出但没有回执：保留待核对状态。 */ }
+      // 先结算旧账号的记录。页面离开或换号只禁止后续 UI 和删稿，不能丢掉回执。
+      const rejected = result !== undefined && PrivateDraftReceiptStore.rejected(result.statusCode);
+      PrivateDraftReceiptStore.finish(version, result?.success ? (result.data?.pending ? 'pending' : 'sent') :
+        (rejected ? 'rejected' : 'checking'));
+      const cleared = result?.success && local.discard();
+      if (!this.currentPrivateComposer(generation)) return false;
+      this.drafts = this.drafts.slice();
+      if (!result?.success) {
+        const message = rejected && result ? friendlyFailure(result, { subject: '私信', action: '发送' }) :
+          '发送结果未能确认，请先检查私信列表，勿重复发送';
+        promptToast(this.getUIContext(), message, 3000);
+        return false;
+      }
+      // 发出或送审即锁定这一版。清理失败不能改写回执，也不能按更新后的序号重删。
+      const receipt = result.data?.pending ? '私信已提交，等待审核' : '私信已发送';
+      this.privateDraftDirty = false;
+      let removed = false;
+      try {
+        if (cleared && this.service && this.matchesPrivateDraft(version)) {
+          const deleted = await this.service.deleteDraft(key, sequence);
+          removed = deleted.success && deleted.data === true;
+        }
+      } catch (error) {
+        Log.i(`${LOG_TAG} private message draft cleanup interrupted`);
+      }
+      if (!this.currentPrivateComposer(generation)) return true;
+      if (removed) DraftEventBus.notifyDeleted(key);
+      promptToast(this.getUIContext(), removed ? receipt : `${receipt}，草稿未能清理，请勿重复发送`, removed ? 1800 : 3200);
+      return true;
+    } finally {
+      this.sending = false;
+    }
   }
 
   private async loadCategories(): Promise<void> {
     const loaded: TopicCategory[] | null = await this.categoryIndex.loadIfNeeded(
       this.bridge as JsonNetworkClient, this.isArkWebReady, this.categories.length > 0, LOG_TAG);
-    if (loaded) {
+    if (loaded && !this.expired && this.owner?.owns()) {
       this.categories = loaded;
     }
   }
@@ -615,6 +1077,7 @@ export struct DraftsPage {
   // 但程序主动置 true 让它转,组件并非自己进的态,再置 false 收不回来 → 转圈停不下来。
   // 关编辑器/返回页面这类后台刷新一律走 silent,列表本就有内容,静默换掉即可。
   private async loadInitial(silent: boolean = false): Promise<void> {
+    if (this.expired || !this.owner?.owns()) return;
     if (!this.service || this.loading) {
       if (!this.service) {
         this.message = '正在准备请求环境';
@@ -637,6 +1100,7 @@ export struct DraftsPage {
     let result: NetworkResult<DraftPage> | undefined = undefined;
     try {
       result = await this.service.getPage(0);
+      if (this.recoveryInit) await this.recoveryInit;
     } catch (error) {
       Log.i(`${LOG_TAG} initial load threw`);
     } finally {
@@ -645,6 +1109,7 @@ export struct DraftsPage {
       this.isRefreshing = false;
     }
 
+    if (this.expired || !this.owner?.owns()) return;
     if (result === undefined) {
       this.loadFailed = true;
       this.message = '草稿加载失败，请重试';
@@ -657,14 +1122,16 @@ export struct DraftsPage {
       return;
     }
 
+    if (this.recoveryInit) this.localEditKeys = PrivateDraftRecovery.keys(this.recoveryUserId);
     this.drafts = result.data.drafts;
-    this.pageOffset = result.data.drafts.length;
+    this.pageOffset = result.data.nextOffset;
     this.hasMore = result.data.hasMore;
     this.message = '';
     Log.i(`${LOG_TAG} initial loaded count=${this.drafts.length} hasMore=${this.hasMore}`);
   }
 
   private async loadMore(): Promise<void> {
+    if (this.expired || !this.owner?.owns()) return;
     if (!this.service || this.loading || !this.hasMore) {
       return;
     }
@@ -682,6 +1149,7 @@ export struct DraftsPage {
       this.isLoadingMore = false;
     }
 
+    if (this.expired || !this.owner?.owns()) return;
     if (result === undefined || !result.success || result.data === undefined) {
       return;
     }
@@ -691,7 +1159,7 @@ export struct DraftsPage {
       return;
     }
     this.drafts = this.drafts.concat(result.data.drafts);
-    this.pageOffset += result.data.drafts.length;
+    this.pageOffset = result.data.nextOffset;
     this.hasMore = result.data.hasMore;
   }
 }

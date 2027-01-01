@@ -44,7 +44,7 @@ import { TopicPresenceService } from '../../services/presence/TopicPresenceServi
 import { DraftService, SaveTopicDraftInput } from '../../services/draft/DraftService';
 import { DraftEventBus } from '../../services/draft/DraftEventBus';
 import { TopicDraftOwner, TopicDraftRecovery, TopicDraftSnapshot, TopicDraftState } from '../../services/draft/TopicDraftRecovery';
-import { DraftRecoveryMetadata, DraftRecoveryOwner, DraftRecoveryStore, StoredDraftRecovery } from '../../services/draft/DraftRecoveryStore';
+import { DraftRecoveryMetadata, DraftRecoveryOwner, DraftRecoveryReadResult, DraftRecoveryStore, StoredDraftRecovery } from '../../services/draft/DraftRecoveryStore';
 import { ChallengeShortcutEventBus } from '../../services/challenge/ChallengeShortcutEventBus';
 import { ChallengeShortcutPrefs } from '../../services/challenge/ChallengeShortcutPrefs';
 import { BookmarkToggleResult, PostActions } from '../../services/topic/PostActions';
@@ -72,7 +72,7 @@ import { REPLYING_PRESENCE_BAR_HEIGHT, ReplyingPresenceBar } from '../components
 import { ViewerImage } from '../components/ImageViewer';
 import { CommentInputBar, NO_MAX_CHARS } from '../components/CommentInputBar';
 import { ComposerPage, COMPOSER_ANIM_MS } from './ComposerPage';
-import { COMPOSER_OVERLAY_BACK_TICK_KEY, COMPOSER_OVERLAY_VISIBLE_KEY } from '../../common/constants/StorageKeys';
+import { COMPOSER_OVERLAY_VISIBLE_KEY } from '../../common/constants/StorageKeys';
 import { TopicScrubber } from '../components/TopicScrubber';
 import { ReactionUsersSheet } from '../components/ReactionUsersSheet';
 import { SYS_BOTTOM_INSET_KEY, SYS_TOP_INSET_KEY } from '../../common/utils/ImmersiveWindow';
@@ -107,8 +107,7 @@ import {
 } from '../../common/ui/SmartReachLayout';
 
 const LOG_TAG: string = '[ArkDO][TopicDetail]';
-let topicComposerOverlaySequence: number = 0;
-let topicComposerOverlayOwner: number = 0;
+let topicComposerOverlayCount: number = 0;
 
 // 帖内搜索 / 只看某人:同一块自绘浮层的两种模式。字符串而不是 enum,是因为它只在本文件里流转
 // (不进路由、不进存储),枚举反而多一层 import。
@@ -147,7 +146,8 @@ const SUCCESS_TOAST_DELAY_MS: number = 350;
 const BOOST_MAX_CHARS: number = 16;
 // 回帖草稿自动存防抖:停止输入这么久才真发一次(与发新主题同节奏)。
 const REPLY_DRAFT_SAVE_DEBOUNCE_MS: number = 2000;
-// 末尾加载行已有 54vp；再补这段空白与底部安全区，让最后一楼操作区越过右下角悬浮回复按钮。
+// ListFooter 的固定行高；再补这段空白与底部安全区，让最后一楼操作区越过右下角悬浮回复按钮。
+const POST_LIST_FOOTER_HEIGHT: number = 54;
 const POST_LIST_BOTTOM_SPACER: number = 28;
 // 实时新楼(MessageBus /topic created)去抖窗口:合并 ~400ms 内连着来的多条 created,一次批量拉。
 const INCOMING_POST_DEBOUNCE_MS: number = 400;
@@ -157,9 +157,6 @@ const INCOMING_POST_RETRY_MS: number = 1500;
 const INCOMING_BANNER_HEIGHT: number = 34;
 // 提示条在"与悬浮回复按钮垂直居中"基准位之上再抬高余量,把底部一行留给「正在回复」头像区。
 const INCOMING_BANNER_LIFT: number = 24;
-// 离开详情页后延迟这么久再去长轮询循环里删掉本帖频道。该操作要经 ArkWeb 桥 runJavaScript,
-// 压在 pop 那一帧上会掉帧;推迟到转场动画结束之后再做。与 TopicReadController 的 DETACH_DEFER_MS 同理。
-const CHANNEL_UNSUBSCRIBE_DEFER_MS: number = 600;
 // 一键到顶/一键到底悬浮圆钮:右下角回复 FAB 正上方竖排两颗,与 FAB 同一套玻璃材质。
 const SCROLL_NAV_BUTTON_SIZE: number = 40;
 const SCROLL_NAV_BUTTON_GAP: number = 8;
@@ -297,6 +294,7 @@ export struct TopicDetailPage {
   // 当前视口首/末项的 List 下标(onScrollIndex 持续更新):用于预取判断、已读统计，// 以及跳楼时判断目标楼是否已在屏内(在屏内则不滚动)。
   private currentStartListIndex: number = 0;
   private currentEndListIndex: number = 0;
+  private postListHeight: number = 0;
   // 跳未加载楼的重开窗口请求进行中(防重入 + 顶部悬浮胶囊提示)。请求期间旧列表原样保留,不白屏。
   @State private isRewindowing: boolean = false;
   // 本次换窗是不是「回一楼」(点顶栏标题):只影响加载胶囊的文案。
@@ -342,13 +340,16 @@ export struct TopicDetailPage {
   // 服务端却写成了 —— 那种行既存在又拿不到序号,本地判据说没有。删除改成先问服务端现状
   // (DraftService#deleteDraftByServerState),本地这份记账就没有读者了,删掉比留着诚实。
   // 保存队列/发布代次在 TopicDraftRecovery 中按站点、账号、主题共享；页面只持退出状态。
-  private topicComposerOverlayOwnerId: number = 0;
+  private ownsComposerOverlay: boolean = false;
   private draftCloseInFlight: boolean = false;
   private draftPageActive: boolean = true;
   private draftInputRevision: number = 0;
   private localDraftWarningShown: boolean = false;
+  private localDraftReadFailed: boolean = false;
   // 开始编辑时绑定的身份；页面退出期间站点/账号变化不会改变这份正文的归属。
   private draftOwner: TopicDraftOwner | undefined = undefined;
+  // 仅已检查/恢复过的编辑身份可继续；关闭后同身份不重读，重绑会话/站点须重新检查。
+  private draftRecoveryOwner: TopicDraftOwner | undefined = undefined;
   // 输入框占位文字:回复话题「回复当前话题」/回复某楼「回复<昵称>」/发 boost「发一个 boost…」。
   @State private composerPlaceholder: string = '回复当前话题';
   // boost 输入目标楼 id:0 = 当前浮层是普通回复;>0 = 当前浮层是给该楼发 boost。
@@ -402,8 +403,9 @@ export struct TopicDetailPage {
   @State private composerFullPlaceholder: string = '写下你的回复…';
   // 展开瞬间的键盘高度(vp),传给全屏编辑器做初值,首帧即按「有键盘」布局,消除「回缩一下」。
   @State private composerInitialKb: number = 0;
-  // 返回键 tick 监听:RootTabPage 在详情页 NavDestination.onBackPressed 里 bump 此值,本页据此关浮层。
-  @StorageProp(COMPOSER_OVERLAY_BACK_TICK_KEY) @Watch('onComposerBackTick') private composerBackTick: number = 0;
+  registerOverlayBack?: (handler: () => boolean) => () => void;
+  private releaseOverlayBack?: () => void;
+  @State private inlineBackTick: number = 0;
   private categoryIndex: CategoryIndex = new CategoryIndex();
   private handledSessionVersion: number = SessionEventBus.getCurrentVersion();
   private unsubscribeSessionChanged?: () => void = undefined;
@@ -443,8 +445,53 @@ export struct TopicDetailPage {
     (): TopicPost[] => this.dataSource.getAll()
   );
 
+  private unsubscribeAudience?: () => void;
+  private releaseTopic?: () => void;
+
+  private invalidateAudience(): void {
+    // Drop the payload before detach so even deferred read-state publication sees no old rows.
+    this.detail = undefined;
+    this.dataSource.reset([]);
+    this.pendingPosts = [];
+    this.presenceUsers = [];
+    this.categories = [];
+    this.reactionUsers = [];
+    this.userCardUsername = '';
+    this.userCardName = '';
+    this.userCardAvatar = '';
+    this.searchTerm = '';
+    this.searchUsername = '';
+    this.metaTitle = '';
+    this.metaTagsInput = '';
+    this.postCount = 0;
+    this.searchHits = [];
+    this.reactionUsersPost = undefined;
+    this.param.title = '';
+    this.param.slug = undefined;
+    this.param.draftReply = undefined;
+    this.param.draftEditOriginalText = undefined;
+    this.pendingReplyText = '';
+    this.pendingEditText = '';
+    this.editingOriginalRaw = '';
+    this.composerInitialText = '';
+    this.composerHeaderTitle = '';
+    this.showComposer = false;
+    this.showFullComposer = false;
+    this.notificationPanelVisible = false;
+    this.metaPanelVisible = false;
+    this.searchPanelVisible = false;
+    this.topicActionsPanelVisible = false;
+    this.userCardVisible = false;
+    this.showReactionUsersSheet = false;
+    this.clearDraftTimers();
+    this.aboutToDisappear();
+  }
+
   aboutToAppear(): void {
+    this.bridge = this.bridge.bindAudience(true);
+    this.unsubscribeAudience = this.bridge.watchAudience(() => this.invalidateAudience());
     this.draftPageActive = true;
+    this.releaseOverlayBack = this.registerOverlayBack?.(() => this.consumeOverlayBack());
     this.replyFabAlignRules = smartReachBottomAlignRules(this.smartReachLeftHanded);
     if (!this.unsubscribeSessionChanged) {
       this.unsubscribeSessionChanged = SessionEventBus.subscribe((version: number) => {
@@ -506,9 +553,15 @@ export struct TopicDetailPage {
   }
 
   aboutToDisappear(): void {
+    this.releaseOverlayBack?.();
+    this.releaseOverlayBack = undefined;
+    this.unsubscribeAudience?.();
+    this.unsubscribeAudience = undefined;
+    if (!this.draftPageActive) return;
     // 先捕获最后输入；销毁不等待网络，失败快照由 TopicDraftRecovery 保留到再次进入。
     this.draftPageActive = false;
     this.topicRequestEpoch += 1;
+    this.bridge.cancelGuestReads();
     this.invalidateEarlierPrefetch();
     this.isLoading = false;
     this.isRewindowing = false;
@@ -540,23 +593,14 @@ export struct TopicDetailPage {
     }
 
     // 退订实时新楼：总线退订 + 从长轮询循环里删掉本帖频道 + 清掉去抖计时器。
-    // 总线退订必须同步做(留着会让已销毁的页面继续收事件);删频道那步要经 ArkWeb 桥 runJavaScript,
-    // 与已读上报同理推迟到转场之后——期间最多多收几条本帖消息,而总线已退订,不会有人处理。
+    // 同步释放本页的原生频道租约；最后一个持有者才会移除实际订阅。
     if (this.unsubscribeMessageBus) {
       this.unsubscribeMessageBus();
       this.unsubscribeMessageBus = undefined;
     }
-    if (this.detail) {
-      const topicId: number = this.detail.id;
-      const bridge: ArkWebNetworkBridge = this.bridge;
-      setTimeout(() => {
-        bridge.unsubscribeTopicChannel(topicId);
-        // Presence 退订同理经桥 runJavaScript，一并推迟到转场之后。总线已同步退订，此前不会有人处理增量。
-        this.presence.stop();
-      }, CHANNEL_UNSUBSCRIBE_DEFER_MS);
-    } else {
-      this.presence.stop();
-    }
+    this.releaseTopic?.();
+    this.releaseTopic = undefined;
+    this.presence.stop();
     this.resetCreatedPostFetch();
     this.createdPostRefreshNeeded = false;
 
@@ -780,6 +824,9 @@ export struct TopicDetailPage {
     // 楼层含富文本/图片偏重,预创建数平衡快滑白块与内存(与向上预取阈值联动,见常量注释)。
     .cachedCount(POSTS_CACHED_COUNT)
     .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])
+    .onSizeChange((_old: SizeOptions, size: SizeOptions) => {
+      this.postListHeight = typeof size.height === 'number' ? size.height : 0;
+    })
     .onScrollIndex((start: number, end: number) => {
       this.currentStartListIndex = start;
       this.currentEndListIndex = end;
@@ -977,7 +1024,7 @@ export struct TopicDetailPage {
         currentPostNumber: this.currentPostNumber,
         highestPostNumber: this.getHighestPostNumber(),
         onJump: (postNumber: number): Promise<void> => {
-          return this.jumpToPostNumber(postNumber);
+          return this.jumpFromScrubber(postNumber);
         }
       })
     }
@@ -1155,6 +1202,7 @@ export struct TopicDetailPage {
     // 能稳定收到键盘高度事件把输入条顶到键盘上方;窗口常驻全屏布局,遮罩经 expandSafeArea 盖住状态栏。
     if (this.showComposer) {
       CommentInputBar({
+        composerBackTick: this.inlineBackTick,
         placeholder: this.composerPlaceholder,
         // @提及联想:用站内用户搜索(/u/search/users),只取前 6 条。
         searchUsers: (term: string): Promise<User[]> => {
@@ -1688,11 +1736,12 @@ export struct TopicDetailPage {
 
   // 点 FAB:继续本页未发出的回复；没有正文时新开整帖回复。
   private openComposerForTopic(): void {
+    if (!this.draftPageActive) return;
     // 未登录:拦截并弹登录页,不打开输入浮层(回复/评论)。
     if (!LoginGate.ensureLoggedIn()) {
       return;
     }
-    this.beginDraftComposer();
+    if (!this.beginDraftComposer()) return;
     this.resetComposerModes();
     if (this.pendingReplyText.trim().length > 0) {
       this.replyTargetPostNumber = this.pendingReplyTargetPostNumber;
@@ -1709,11 +1758,12 @@ export struct TopicDetailPage {
 
   // 点某楼回复按钮:定向回复该楼,占位文字「回复<作者昵称>」。
   private openComposerForPost(post: TopicPost): void {
+    if (!this.draftPageActive) return;
     // 未登录:拦截并弹登录页,不打开输入浮层(定向回复)。
     if (!LoginGate.ensureLoggedIn()) {
       return;
     }
-    this.beginDraftComposer();
+    if (!this.beginDraftComposer()) return;
     this.resetComposerModes();
     this.replyTargetPostNumber = post.postNumber;
     this.pendingReplyTargetPostNumber = post.postNumber;
@@ -1725,11 +1775,12 @@ export struct TopicDetailPage {
   // 引用回复:定向回复该楼,并把该楼正文按 blockquote 语法(每行前加 "> ")带入回复框。
   // 引用楼主文首/文末夹行都行,Discourse 会把整块渲染成引用块;空楼退化为普通定向回复。
   private quotePost(post: TopicPost): void {
+    if (!this.draftPageActive) return;
     // 未登录:拦截并弹登录页,不打开输入浮层。
     if (!LoginGate.ensureLoggedIn()) {
       return;
     }
-    this.beginDraftComposer();
+    if (!this.beginDraftComposer()) return;
     const quoted: string = (post.plainText ?? '').trim();
     const quoteBody: string = quoted.length > 0
       ? quoted.split('\n').map((line: string): string => {
@@ -1765,16 +1816,21 @@ export struct TopicDetailPage {
    * 反推 Markdown 是做不对的。这一趟要走网络,故先转圈:不给反馈的话用户会以为点了没反应而连点。
    */
   private async openComposerForEdit(post: TopicPost): Promise<void> {
+    if (!this.draftPageActive) return;
     if (!LoginGate.ensureLoggedIn()) {
       return;
     }
-    this.beginDraftComposer();
+    if (!this.beginDraftComposer()) return;
     if (this.editLoadingPostId > 0) {
       return;
     }
+    const owner: TopicDraftOwner = this.bindDraftOwner();
     this.editLoadingPostId = post.id;
     const result: NetworkResult<string> = await new TopicService(this.bridge).getPostRaw(post.id);
     this.editLoadingPostId = 0;
+    if (!this.draftPageActive || this.draftOwner !== owner || !this.isDraftOwnerCurrent(owner)) {
+      return;
+    }
     if (!result.success || result.data === undefined) {
       this.showComposerToast('读取原文失败，请稍后重试', 2000);
       return;
@@ -1798,6 +1854,10 @@ export struct TopicDetailPage {
    * 前者要用户重新打开编辑看最新内容,后者重试即可。
    */
   private async submitEdit(text: string): Promise<boolean> {
+    if (this.localDraftReadFailed) {
+      this.showComposerToast('本机草稿暂时无法读取，请返回后重新进入话题重试', 3000);
+      return false;
+    }
     const postId: number = this.editingPostId;
     const topicId: number = this.detail?.id ?? 0;
     if (postId <= 0 || topicId <= 0) {
@@ -1830,6 +1890,7 @@ export struct TopicDetailPage {
         this.showComposerToast('保存失败，内容已保留，请稍后重试', 2000);
         return false;
       }
+      if (!this.isDraftOwnerCurrent(owner)) return false;
       if (result.success && result.data) {
         // 发布结果已确定，草稿清理失败也不能把这份已发布的正文重新恢复。
         if (publishing) {
@@ -1885,11 +1946,12 @@ export struct TopicDetailPage {
 
   // 点火箭:给该楼发 boost,占位文字「发一个 boost…」。
   private openComposerForBoost(post: TopicPost): void {
+    if (!this.draftPageActive) return;
     // 未登录:拦截并弹登录页,不打开输入浮层(boost)。
     if (!LoginGate.ensureLoggedIn()) {
       return;
     }
-    this.beginDraftComposer();
+    if (!this.beginDraftComposer()) return;
     this.resetComposerModes();
     this.boostTargetPostId = post.id;
     this.composerPlaceholder = '发一个 boost…';
@@ -1939,6 +2001,7 @@ export struct TopicDetailPage {
    * 交替保存时必有一方拿着过期序号被服务端拒。
    */
   private scheduleEditDraftSave(): void {
+    if (this.localDraftReadFailed) return;
     const state: TopicDraftState = this.draftState();
     this.draftInputRevision++;
     if (this.editDraftTimer !== -1) {
@@ -1966,6 +2029,7 @@ export struct TopicDetailPage {
   }
 
   private scheduleReplyDraftSave(): void {
+    if (this.localDraftReadFailed) return;
     const state: TopicDraftState = this.draftState();
     this.draftInputRevision++;
     if (this.replyDraftTimer !== -1) {
@@ -1997,6 +2061,7 @@ export struct TopicDetailPage {
   }
 
   private persistLocalReplyRecovery(edit: boolean): void {
+    if (this.localDraftReadFailed) return;
     const owner: TopicDraftOwner = this.bindDraftOwner();
     if (!this.isDraftOwnerCurrent(owner) || this.boostTargetPostId > 0) return;
     const localOwner: DraftRecoveryOwner = this.localReplyRecoveryOwner(owner);
@@ -2015,6 +2080,7 @@ export struct TopicDetailPage {
   }
 
   private storeLocalReplySnapshot(snapshot: TopicDraftSnapshot): void {
+    if (this.localDraftReadFailed) return;
     const saved = DraftRecoveryStore.save(this.localReplyRecoveryOwner(snapshot.owner), this.localRecoveryInput(snapshot), this.localRecoveryMetadata(snapshot));
     if (!saved && this.draftPageActive && !this.localDraftWarningShown) {
       this.localDraftWarningShown = true;
@@ -2039,18 +2105,80 @@ export struct TopicDetailPage {
     return `${AppConstants.BASE_URL}:${this.currentUser.id}:topic_${this.detail?.id ?? this.param.topicId}`;
   }
 
-  private beginDraftComposer(): void {
-    if (!this.showComposer && !this.showFullComposer) {
+  private beginDraftComposer(): boolean {
+    if (this.localDraftReadFailed) {
+      this.showComposerToast('本机草稿暂时无法读取，原数据已保留，请返回后重新进入话题重试', 3000);
+      return false;
+    }
+    if (!this.draftPageActive || !this.detail || this.currentUser.id <= 0) return false;
+    if (this.draftOwner !== undefined && (!this.isDraftOwnerCurrent(this.draftOwner) ||
+      this.draftOwner.recoveryKey !== this.currentDraftRecoveryKey())) {
       // 只有新的编辑会话可以重绑身份；已打开的草稿始终属于原账号。
-      if (this.draftOwner !== undefined &&
-        (this.draftOwner.baseUrl !== AppConstants.BASE_URL || this.draftOwner.userId !== this.currentUser.id)) {
+      if (this.showComposer || this.showFullComposer) {
+        this.showComposerToast('会话已更新，请返回后重新进入话题继续编辑', 2500);
+        return false;
+      }
+      if (this.draftOwner.recoveryKey !== this.currentDraftRecoveryKey()) {
         this.pendingReplyText = '';
         this.pendingReplyTargetPostNumber = 0;
         this.pendingBoostByPostId.clear();
+        this.resetComposerModes();
       }
       this.draftOwner = undefined;
     }
-    this.bindDraftOwner();
+    const owner: TopicDraftOwner = this.bindDraftOwner();
+    const state: TopicDraftState = this.draftState();
+    if (state.publishPending) {
+      this.showComposerToast('正在提交，请稍候', 1500);
+      return false;
+    }
+    if (this.draftRecoveryOwner === owner) return true;
+    // 先接管同账号的进程内未发快照；没有快照才读本机。失败后本实例不再隐式重读。
+    let snapshot: TopicDraftSnapshot | undefined = TopicDraftRecovery.get(owner.recoveryKey);
+    if (!snapshot) {
+      const recovery: DraftRecoveryReadResult = DraftRecoveryStore.readStatus(this.localReplyRecoveryOwner(owner));
+      if (recovery.status === 'unavailable') {
+        this.localDraftReadFailed = true;
+        this.showComposerToast('本机草稿暂时无法读取，原数据已保留，请返回后重新进入话题重试', 3000);
+        return false;
+      }
+      const stored: StoredDraftRecovery | undefined = recovery.record;
+      if (stored) {
+        snapshot = { owner, recoveryKey: owner.recoveryKey, draftKey: stored.input.draftKey,
+          sequence: stored.input.sequence, categoryId: stored.input.categoryId, reply: stored.input.reply,
+          postId: stored.postId ?? 0, originalText: stored.originalText ?? '',
+          replyToPostNumber: stored.replyToPostNumber ?? 0, generation: state.guard.getGeneration() };
+        TopicDraftRecovery.keep(snapshot);
+      }
+    }
+    this.draftRecoveryOwner = owner;
+    if (snapshot === undefined) return true;
+    this.resetComposerModes();
+    this.replyDraftSequence = snapshot.sequence;
+    if (state.inFlight === null) state.sequence = snapshot.sequence;
+    if (snapshot.postId > 0) {
+      this.editingPostId = snapshot.postId;
+      this.editingOriginalRaw = snapshot.originalText;
+      this.pendingEditText = snapshot.reply;
+      this.composerHeaderTitle = '编辑';
+      this.composerFullPlaceholder = '编辑这条回复';
+    } else {
+      this.pendingReplyText = snapshot.reply;
+      this.replyTargetPostNumber = snapshot.replyToPostNumber;
+      this.pendingReplyTargetPostNumber = snapshot.replyToPostNumber;
+      this.composerHeaderTitle = snapshot.replyToPostNumber > 0 ? `回复 #${snapshot.replyToPostNumber} 楼` : '回复';
+      this.composerFullPlaceholder = snapshot.replyToPostNumber > 0 ? `回复 #${snapshot.replyToPostNumber} 楼…` : '写下你的回复…';
+    }
+    this.draftComposerOpened = true;
+    this.composerInitialText = snapshot.reply;
+    this.composerInitialKb = 0;
+    // 在此直接展示恢复内容，不回调 restore/open/begin；调用入口不能再用新模式覆盖它。
+    this.claimComposerOverlay();
+    this.getUIContext().animateTo({ duration: COMPOSER_ANIM_MS, curve: Curve.Friction }, () => {
+      this.showComposer = false;
+      this.showFullComposer = true;
+    });
+    return false;
   }
 
   private bindDraftOwner(): TopicDraftOwner {
@@ -2074,7 +2202,8 @@ export struct TopicDetailPage {
   }
 
   private isDraftOwnerCurrent(owner: TopicDraftOwner): boolean {
-    return owner.baseUrl === AppConstants.BASE_URL && owner.userId === this.currentUser.id &&
+    return this.bridge.audienceCurrent?.() !== false && owner.baseUrl === AppConstants.BASE_URL &&
+      owner.userId === this.currentUser.id &&
       owner.sessionVersion === SessionEventBus.getCurrentVersion() && owner.siteEpoch === CurrentSite.epoch;
   }
 
@@ -2106,6 +2235,7 @@ export struct TopicDetailPage {
 
   // 回帖与编辑共用一个服务端 key；排队等待上一份序号，不能因 saving=true 丢掉后来的正文。
   private queueDraftSnapshot(snapshot: TopicDraftSnapshot | undefined): Promise<boolean> {
+    if (this.localDraftReadFailed) return Promise.resolve(false);
     if (snapshot === undefined) {
       return Promise.resolve(true);
     }
@@ -2240,45 +2370,11 @@ export struct TopicDetailPage {
   }
 
   private restoreRecoverableDraft(): boolean {
-    const recoveryKey: string = this.currentDraftRecoveryKey();
-    let snapshot: TopicDraftSnapshot | undefined = TopicDraftRecovery.get(recoveryKey);
-    if (!snapshot && this.detail && this.currentUser.id > 0) {
-      const draftKey: string = `topic_${this.detail.id}`;
-      const owner: TopicDraftOwner = { recoveryKey, draftKey, baseUrl: AppConstants.BASE_URL,
-        userId: this.currentUser.id, sessionVersion: SessionEventBus.getCurrentVersion(), siteEpoch: CurrentSite.epoch };
-      if (TopicDraftRecovery.state(recoveryKey, this.replyDraftSequence).publishPending) return false;
-      const stored: StoredDraftRecovery | undefined = DraftRecoveryStore.readStored(this.localReplyRecoveryOwner(owner));
-      if (stored) {
-        const sequence: number = stored.input.sequence;
-        snapshot = { owner, recoveryKey: owner.recoveryKey, draftKey: stored.input.draftKey, sequence,
-          categoryId: stored.input.categoryId, reply: stored.input.reply, postId: stored.postId ?? 0,
-          originalText: stored.originalText ?? '', replyToPostNumber: stored.replyToPostNumber ?? 0,
-          generation: TopicDraftRecovery.state(recoveryKey, sequence).guard.getGeneration() };
-        TopicDraftRecovery.keep(snapshot);
-      }
-    }
-    if (snapshot === undefined) {
-      return false;
-    }
-    this.beginDraftComposer();
-    this.resetComposerModes();
-    this.replyDraftSequence = snapshot.sequence;
-    const state: TopicDraftState = this.draftState();
-    if (state.inFlight === null) state.sequence = snapshot.sequence;
-    if (snapshot.postId > 0) {
-      this.editingPostId = snapshot.postId;
-      this.editingOriginalRaw = snapshot.originalText;
-      this.pendingEditText = snapshot.reply;
-      this.composerHeaderTitle = '编辑';
-      this.composerFullPlaceholder = '编辑这条回复';
-    } else {
-      this.pendingReplyText = snapshot.reply;
-      this.replyTargetPostNumber = snapshot.replyToPostNumber;
-      this.pendingReplyTargetPostNumber = snapshot.replyToPostNumber;
-    }
-    this.draftComposerOpened = true;
-    this.openFullComposer(snapshot.reply, 0);
-    return true;
+    if (this.localDraftReadFailed) return true;
+    if (!this.detail || this.currentUser.id <= 0 || !this.draftPageActive) return false;
+    // false = 入口已被恢复/安全拦截处理，不能继续用路由内容打开另一个编辑器。
+    if (!this.beginDraftComposer()) return true;
+    return false;
   }
 
   // 删掉一次「迟到但已写进服务端」的草稿。用当前 replyDraftSequence(= 刚落地的那条),
@@ -2385,7 +2481,7 @@ export struct TopicDetailPage {
   }
 
   private openFullComposer(currentText: string, keyboardHeight: number): void {
-    this.beginDraftComposer();
+    if (!this.beginDraftComposer()) return;
     this.composerInitialText = currentText;
     this.composerInitialKb = keyboardHeight;
     const replyTo: number = this.replyTargetPostNumber;
@@ -2402,17 +2498,18 @@ export struct TopicDetailPage {
   }
 
   private claimComposerOverlay(): void {
-    this.topicComposerOverlayOwnerId = ++topicComposerOverlaySequence;
-    topicComposerOverlayOwner = this.topicComposerOverlayOwnerId;
+    // 内联展开到全屏仍算同一份编辑器。
+    if (this.ownsComposerOverlay) return;
+    this.ownsComposerOverlay = true;
+    topicComposerOverlayCount++;
     AppStorage.setOrCreate(COMPOSER_OVERLAY_VISIBLE_KEY, true);
   }
 
   private releaseComposerOverlay(): void {
-    if (this.topicComposerOverlayOwnerId > 0 && topicComposerOverlayOwner === this.topicComposerOverlayOwnerId) {
-      AppStorage.setOrCreate(COMPOSER_OVERLAY_VISIBLE_KEY, false);
-      topicComposerOverlayOwner = 0;
-    }
-    this.topicComposerOverlayOwnerId = 0;
+    if (!this.ownsComposerOverlay) return;
+    this.ownsComposerOverlay = false;
+    topicComposerOverlayCount--;
+    AppStorage.setOrCreate(COMPOSER_OVERLAY_VISIBLE_KEY, topicComposerOverlayCount > 0);
   }
 
   // 内联/全屏共用退出收尾。保存失败保留可见输入与原模式，用户可以继续编辑或重试。
@@ -2458,42 +2555,36 @@ export struct TopicDetailPage {
     }
   }
 
-  // 系统返回键(RootTabPage 在详情页 NavDestination.onBackPressed 里 bump tick):浮层开着就关。
-  private onComposerBackTick(): void {
-    if (this.showFullComposer) {
-      this.closeFullComposer();
-      return;
-    }
-    // 通知等级面板同样吃系统返回键:它是自绘浮层,不在 Navigation 栈里,
-    // Index 拦截返回后只会 bump 这个 tick,不主动接就关不掉(表现为"按返回没反应")。
-    if (this.notificationPanelVisible) {
-      this.closeNotificationPanel();
-      return;
-    }
-    // 帖内搜索 / 只看某人浮层同理。
-    if (this.searchPanelVisible) {
-      this.closeSearchPanel();
-      return;
-    }
-    // 顶栏「更多」动作面板同理:自绘浮层不吃 Navigation 栈的返回,不接就是「按返回没反应」。
-    if (this.topicActionsPanelVisible) {
-      this.closeTopicActionsPanel();
-      return;
-    }
-    // 用户卡片浮层在最上层(它可能盖在详情页上),先关它。
+  // 按根 Stack 绘制顺序从上往下，只处理一层。内联输入条仍可优先收起表情键盘。
+  private consumeOverlayBack(): boolean {
+    if (!this.draftPageActive) return false;
     if (this.userCardVisible) {
       this.closeUserCard();
-      return;
-    }
-    // 主题信息面板同理:它是自绘浮层,系统返回键只 bump tick,不接就关不掉。
-    if (this.metaPanelVisible) {
+    } else if (this.topicActionsPanelVisible) {
+      this.closeTopicActionsPanel();
+    } else if (this.searchPanelVisible) {
+      this.closeSearchPanel();
+    } else if (this.notificationPanelVisible) {
+      this.closeNotificationPanel();
+    } else if (this.metaPanelVisible) {
       this.closeMetaPanel();
+    } else if (this.showFullComposer) {
+      this.closeFullComposer();
+    } else if (this.showComposer) {
+      this.inlineBackTick++;
+    } else {
+      return false;
     }
+    return true;
   }
 
   // 发表评论:POST /posts。成功后把新楼层追加到列表底部,返回 true 令浮层关闭。
   // replyTargetPostNumber>0 时定向回复该楼(带 reply_to_post_number),否则回复整个话题。
   private async submitReply(text: string, typingMs: number, composerMs: number): Promise<boolean> {
+    if (this.localDraftReadFailed) {
+      this.showComposerToast('本机草稿暂时无法读取，请返回后重新进入话题重试', 3000);
+      return false;
+    }
     if (!this.detail) {
       return false;
     }
@@ -2530,6 +2621,7 @@ export struct TopicDetailPage {
         return false;
       }
 
+      if (!this.isDraftOwnerCurrent(owner)) return false;
       if (result.success && result.data) {
         // 发布结果已确定，草稿清理失败也不能把这份已发布的正文重新恢复。
         if (publishing) {
@@ -2661,11 +2753,11 @@ export struct TopicDetailPage {
 
   // detail 就位后向长轮询循环订阅本帖频道；循环重启(config-ready)时也会重新订阅。
   private subscribeTopicChannel(): void {
-    if (!this.detail || !this.realtimePostsEnabled) {
+    if (!this.draftPageActive || !this.detail || !this.realtimePostsEnabled) {
       return;
     }
     const position: number = this.detail.messageBusLastId !== undefined ? this.detail.messageBusLastId : -1;
-    this.bridge.subscribeTopicChannel(this.detail.id, position);
+    this.releaseTopic = this.bridge.acquireTopic(this.detail.id, position, this);
   }
 
   // 「帖子内新回复提醒」开关运行中翻转：开⇒订阅本帖频道 + 启动 Presence；关⇒退订、停 Presence、清提示条。
@@ -2676,7 +2768,8 @@ export struct TopicDetailPage {
         this.presence.start(this.detail.id);
       }
     } else if (this.detail) {
-      this.bridge.unsubscribeTopicChannel(this.detail.id);
+      this.releaseTopic?.();
+      this.releaseTopic = undefined;
       this.presence.stop();
       this.resetCreatedPostFetch();
       this.createdPostRefreshNeeded = false;
@@ -2917,6 +3010,42 @@ export struct TopicDetailPage {
     if (target > 0) {
       this.jumpToPostNumber(target);
     }
+  }
+
+  private async jumpFromScrubber(postNumber: number): Promise<void> {
+    if (!this.draftPageActive || !this.detail || this.isLoading || this.isRewindowing) {
+      return;
+    }
+    const highest: number = this.getHighestPostNumber();
+    if (!Number.isInteger(postNumber) || postNumber < 1 || postNumber > highest || highest <= 1) {
+      return;
+    }
+    if (postNumber === 1) {
+      return this.jumpToFirstPost();
+    }
+    // 只有真实末楼已经入屏时才区分长短。摘要占第 0 项，末楼的 List 下标是已加载楼数而非楼号。
+    const tail: number = this.dataSource.totalCount();
+    if (postNumber !== highest || this.hasMorePosts || tail === 0 || tail !== this.postCount ||
+      tail < this.currentStartListIndex || tail > this.currentEndListIndex ||
+      this.dataSource.getData(tail - 1).postNumber !== postNumber) {
+      return this.jumpToPostNumber(postNumber);
+    }
+    let rect: RectResult;
+    try {
+      rect = this.scroller.getItemRect(tail);
+    } catch {
+      return; // 换窗时控制器可能已经解绑。
+    }
+    // 末楼和尾行能一起放在标题栏下才到底；长楼、尺寸未知或有待审区时从楼头读起，避免 AUTO 遮住开头。
+    const available: number = this.postListHeight - immersiveTitleBarBottomOffset(this.sysTopInset) -
+      POST_LIST_FOOTER_HEIGHT - POST_LIST_BOTTOM_SPACER - this.sysBottomInset;
+    if (this.pendingPosts.length === 0 && Number.isFinite(available) && rect && rect.height > 0 &&
+      rect.height <= available && rect.y < this.postListHeight && rect.y + rect.height > 0) {
+      this.scrollToPageBottom();
+      return;
+    }
+    this.armTargetFlash(this.dataSource.getData(tail - 1).id);
+    this.scrollToListIndexBelowTitleBar(tail, true);
   }
 
   // 按 postNumber 滚动定位到对应楼层。List index 0 是 TopicSummary,楼层从 index 1 起 → 目标 index = 楼序 + 1。
@@ -4331,7 +4460,7 @@ export struct TopicDetailPage {
   private async loadSiteMetadataIfNeeded(): Promise<void> {
     const loaded: TopicCategory[] | null = await this.categoryIndex.loadIfNeeded(
       this.bridge, this.isArkWebReady, this.categories.length > 0, LOG_TAG);
-    if (loaded) {
+    if (loaded && this.draftPageActive) {
       this.categories = loaded;
     }
   }
@@ -4377,5 +4506,67 @@ export struct TopicDetailPage {
       return '无';
     }
     return this.param.slug;
+  }
+}
+
+// Navigation retains covered destinations. Bind each rendered reader (including all its
+// closures) to one audience; a fresh one may load the public ID, never a carried title.
+@Component
+export struct TopicAudiencePage {
+  bridge: ArkWebNetworkBridge = new ArkWebNetworkBridge();
+  param: TopicDetailRouteParam = { topicId: 0, title: '' };
+  @Prop isArkWebReady: boolean = false;
+  readUser: () => User = () => ({ id: 0, username: '' });
+  registerOverlayBack?: (handler: () => boolean) => () => void;
+  onBack: () => void = () => {};
+  onOpenChallenge: () => void = () => {};
+  onOpenImages: (images: ViewerImage[], startIndex: number) => void = () => {};
+  onOpenLink: (url: string) => void = () => {};
+  onOpenUser: (user: User) => void = () => {};
+  @State private revision: number = 0;
+  private unsubscribe?: () => void;
+
+  aboutToAppear(): void {
+    this.unsubscribe = this.bridge.watchAudience(() => {
+      // A covered route may not have a mounted child when its transport changes.
+      this.param.title = '';
+      this.param.slug = undefined;
+      this.param.draftReply = undefined;
+      this.param.draftEditOriginalText = undefined;
+      this.revision++;
+    });
+  }
+
+  aboutToDisappear(): void {
+    this.unsubscribe?.();
+    this.unsubscribe = undefined;
+    this.revision++;
+  }
+
+  build() {
+    ForEach([this.revision], (generation: number) => {
+      if (this.param.topicId > 0 && this.bridge.canFetch()) {
+        TopicDetailPage({
+          param: this.param, bridge: this.bridge, isArkWebReady: this.isArkWebReady,
+          registerOverlayBack: (handler: () => boolean) => {
+            if (generation !== this.revision || !this.registerOverlayBack) return () => {};
+            return this.registerOverlayBack(() => generation === this.revision && handler());
+          },
+          currentUser: LoginGate.isLoggedIn() ? this.readUser() : { id: 0, username: '' },
+          onBack: () => { if (generation === this.revision) this.onBack(); },
+          onOpenChallenge: () => { if (generation === this.revision) this.onOpenChallenge(); },
+          onOpenImages: (images: ViewerImage[], startIndex: number) => {
+            if (generation === this.revision) this.onOpenImages(images, startIndex);
+          },
+          onOpenLink: (url: string) => { if (generation === this.revision) this.onOpenLink(url); },
+          onOpenUser: (user: User) => { if (generation === this.revision) this.onOpenUser(user); }
+        })
+      } else {
+        Column({ space: 16 }) {
+          Text('当前无法查看此话题').fontColor($r('app.color.text_secondary'))
+          Button('返回').onClick(() => { if (generation === this.revision) this.onBack(); })
+        }.width('100%').height('100%').justifyContent(FlexAlign.Center)
+      }
+    }, (generation: number) => String(generation))
   }
 }

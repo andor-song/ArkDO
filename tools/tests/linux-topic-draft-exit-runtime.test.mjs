@@ -29,7 +29,6 @@ function fixture(disk = new Map()) {
     COMPOSER_ANIM_MS: 220, CHANNEL_UNSUBSCRIBE_DEFER_MS: 600, COMPOSER_OVERLAY_VISIBLE_KEY: 'composer',
     AppConstants: site, CurrentSite: site, SessionEventBus: { getCurrentVersion: () => session.version }, Curve: { Friction: 1 },
     AppStorage: { setOrCreate: (key, value) => storage.set(key, value), get: key => storage.get(key) },
-    COMPOSER_OVERLAY_BACK_TICK_KEY: "back-tick", bumpTick() {},
     DraftEventBus: { notifyDeleted() {} }, LoginGate: { ensureLoggedIn: () => true },
     friendlyFailure: () => '保存失败，请重试', rawFailure: () => 'offline',
     setTimeout(fn, delay) { timers.set(++nextId, { fn, at: now + delay }); return nextId; },
@@ -61,9 +60,9 @@ function fixture(disk = new Map()) {
     const page = vm.runInContext('new Page()', context);
     Object.assign(page, {
       detail: { id: 123, categoryId: 9 }, currentUser: { id: 7, username: 'tester' },
-      param: { topicId: 123, title: 'example' }, bridge: { unsubscribeTopicChannel() {} },
+      param: { topicId: 123, title: 'example' }, bridge: { unsubscribeTopicChannel() {}, cancelGuestReads() {} },
       replyDraftSequence: 4, replyDraftTimer: -1, editDraftTimer: -1, replyDraftSaving: false,
-      topicComposerOverlayOwnerId: 0, draftCloseInFlight: false, draftPageActive: true, draftComposerOpened: false, draftInputRevision: 0,
+      ownsComposerOverlay: false, draftCloseInFlight: false, draftPageActive: true, draftComposerOpened: false, draftInputRevision: 0,
       topicRequestEpoch: 0, earlierEpoch: 0, pendingEarlier: [],
       showComposer: false, showFullComposer: true, editingPostId: 456, editingOriginalRaw: 'original',
       pendingBoostByPostId: new Map(),
@@ -79,12 +78,7 @@ function fixture(disk = new Map()) {
     return page;
   }
   const page = make();
-  const rootSource = readFileSync(new URL('views/pages/RootTabPage.ets', root), 'utf8');
-  const rootStart = rootSource.indexOf('  private consumeTopicDetailBack():');
-  const rootMethod = rootSource.slice(rootStart, rootSource.indexOf('\n  }', rootStart) + 4);
-  const Root = vm.runInContext(stripTypeScriptTypes(`(class { ${rootMethod} })`), context);
-  const rootPage = Object.assign(new Root(), { consumeViewerBack: () => false });
-  return { page, make, rootPage, saves, deletes, toasts, publication, storage, site, session, failDeletion: () => { deletionThrows = true; },
+  return { page, make, saves, deletes, toasts, publication, storage, site, session, failDeletion: () => { deletionThrows = true; },
     async advance(ms) {
       const end = now + ms;
       for (;;) {
@@ -451,10 +445,19 @@ for (const mode of ['edit', 'reply']) {
 test('page disposal releases its composer overlay flag before its draft save settles', async () => {
   const f = fixture(); f.page.showFullComposer = false; f.page.resetComposerModes(); f.page.openComposerForTopic();
   f.page.pendingReplyText = 'leaving reply'; f.page.scheduleReplyDraftSave();
-  assert.equal(f.rootPage.consumeTopicDetailBack(), true);
+  assert.equal(f.storage.get('composer'), true);
   f.page.aboutToDisappear(); await settle();
-  assert.equal(f.rootPage.consumeTopicDetailBack(), false, 'Back must fall through after overlay disposal');
+  assert.equal(f.storage.get('composer'), false, 'disposed editor must no longer block quick compose');
   assert.equal(f.saves.length, 1); f.saves[0].resolve(success(5)); await settle();
+});
+
+test('closing a nested topic editor keeps the underlying editor protected until it leaves', async () => {
+  const f = fixture(); const second = f.make();
+  for (const page of [f.page, second]) {
+    page.showFullComposer = false; page.resetComposerModes(); page.openComposerForTopic();
+  }
+  second.aboutToDisappear(); await settle(); assert.equal(f.storage.get('composer'), true);
+  f.page.aboutToDisappear(); assert.equal(f.storage.get('composer'), false);
 });
 
 test('old page disposal and delayed close cannot release a newer page composer flag', async () => {
@@ -462,11 +465,11 @@ test('old page disposal and delayed close cannot release a newer page composer f
   f.page.pendingReplyText = 'old page reply'; f.page.scheduleReplyDraftSave(); f.page.closeFullComposer(); await settle();
   const newer = f.make(); newer.detail = { id: 124, categoryId: 9 }; newer.param.topicId = 124;
   newer.showFullComposer = false; newer.resetComposerModes(); newer.openComposerForTopic();
-  f.page.aboutToDisappear(); assert.equal(f.rootPage.consumeTopicDetailBack(), true);
+  f.page.aboutToDisappear(); assert.equal(f.storage.get('composer'), true);
   f.saves[0].resolve(success(5)); await settle();
   if (f.saves[1]) { f.saves[1].resolve(success(6)); await settle(); }
-  assert.equal(f.rootPage.consumeTopicDetailBack(), true);
-  newer.aboutToDisappear(); await settle(); assert.equal(f.rootPage.consumeTopicDetailBack(), false);
+  assert.equal(f.storage.get('composer'), true);
+  newer.aboutToDisappear(); await settle(); assert.equal(f.storage.get('composer'), false);
 });
 
 test('active old page delayed close cannot clear a newer composer overlay owner', async () => {
@@ -475,6 +478,6 @@ test('active old page delayed close cannot clear a newer composer overlay owner'
   const newer = f.make(); newer.detail = { id: 124, categoryId: 9 }; newer.param.topicId = 124;
   newer.showFullComposer = false; newer.resetComposerModes(); newer.openComposerForTopic();
   f.saves[0].resolve(success(5)); await settle();
-  assert.equal(f.rootPage.consumeTopicDetailBack(), true);
-  newer.aboutToDisappear(); await settle(); assert.equal(f.rootPage.consumeTopicDetailBack(), false);
+  assert.equal(f.storage.get('composer'), true);
+  newer.aboutToDisappear(); await settle(); assert.equal(f.storage.get('composer'), false);
 });

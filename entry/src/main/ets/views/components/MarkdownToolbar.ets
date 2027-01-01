@@ -11,27 +11,28 @@ export enum ToolbarSpecial {
 // 工具栏单个按钮:图标 id + 语义。action 有值走格式插入;special 有值走对应的上传回调。
 interface ToolbarButton {
   iconId: string;
+  label: string;
   action?: MdAction;
   special?: ToolbarSpecial;
 }
 
 // 工具栏按钮清单(顺序即展示顺序)。上传类按钮带 special 标记,其余携带 MdAction 由父级统一 apply。
 const TOOLBAR_BUTTONS: ToolbarButton[] = [
-  { iconId: 'image', special: ToolbarSpecial.Image },
-  { iconId: 'video', special: ToolbarSpecial.Media },
-  { iconId: 'file-arrow-up', special: ToolbarSpecial.Attachment },
-  { iconId: 'bold', action: { kind: MdActionKind.Wrap, before: '**', after: '**', placeholder: '粗体' } },
-  { iconId: 'italic', action: { kind: MdActionKind.Wrap, before: '_', after: '_', placeholder: '斜体' } },
-  { iconId: 'quote-left', action: { kind: MdActionKind.LinePrefix, prefix: '> ' } },
-  { iconId: 'code', action: { kind: MdActionKind.Wrap, before: '`', after: '`', placeholder: '代码' } },
-  { iconId: 'file-code', action: { kind: MdActionKind.InsertCursor, snippet: '```\n\n```', cursorOffset: 4, selectLength: 0 } },
-  { iconId: 'list-ul', action: { kind: MdActionKind.LinePrefix, prefix: '- ' } },
-  { iconId: 'list-ol', action: { kind: MdActionKind.LinePrefix, ordered: true } },
-  { iconId: 'hashtag', action: { kind: MdActionKind.LinePrefix, prefix: '# ' } },
-  { iconId: 'link', action: { kind: MdActionKind.Wrap, before: '[', after: '](url)', placeholder: '链接文字' } },
+  { iconId: 'image', label: '上传图片', special: ToolbarSpecial.Image },
+  { iconId: 'video', label: '上传视频', special: ToolbarSpecial.Media },
+  { iconId: 'file-arrow-up', label: '上传文件', special: ToolbarSpecial.Attachment },
+  { iconId: 'bold', label: '粗体', action: { kind: MdActionKind.Wrap, before: '**', after: '**', placeholder: '粗体' } },
+  { iconId: 'italic', label: '斜体', action: { kind: MdActionKind.Wrap, before: '_', after: '_', placeholder: '斜体' } },
+  { iconId: 'quote-left', label: '引用', action: { kind: MdActionKind.LinePrefix, prefix: '> ' } },
+  { iconId: 'code', label: '行内代码', action: { kind: MdActionKind.Wrap, before: '`', after: '`', placeholder: '代码' } },
+  { iconId: 'file-code', label: '代码块', action: { kind: MdActionKind.InsertCursor, snippet: '```\n\n```', cursorOffset: 4, selectLength: 0 } },
+  { iconId: 'list-ul', label: '无序列表', action: { kind: MdActionKind.LinePrefix, prefix: '- ' } },
+  { iconId: 'list-ol', label: '有序列表', action: { kind: MdActionKind.LinePrefix, ordered: true } },
+  { iconId: 'hashtag', label: '一级标题', action: { kind: MdActionKind.LinePrefix, prefix: '# ' } },
+  { iconId: 'link', label: '插入链接', action: { kind: MdActionKind.Wrap, before: '[', after: '](url)', placeholder: '链接文字' } },
   // 投票(discourse-poll 插件):插入 BBCode 模板并把光标落在第一个选项文本上,直接输入覆盖可选文字。
   // 发布后由服务端煮熟成 va.poll 卡片再渲染;预览(markdown-it 无 poll 插件)会显示为字面文本属正常。
-  { iconId: 'check-to-slot', action: { kind: MdActionKind.InsertCursor, snippet: '[poll]\n* 选项文字\n* 选项文字\n[/poll]', cursorOffset: 8, selectLength: 4 } }
+  { iconId: 'check-to-slot', label: '插入投票', action: { kind: MdActionKind.InsertCursor, snippet: '[poll]\n* 选项文字\n* 选项文字\n[/poll]', cursorOffset: 8, selectLength: 4 } }
 ];
 
 // Markdown 快捷工具栏:一排图标,点击插入对应语法。横向可滚,轻量态与全屏态复用同一组件。
@@ -105,6 +106,8 @@ export struct MarkdownToolbar {
           .height(40)
           .backgroundColor(Color.Transparent)
           .borderRadius(8)
+          .accessibilityText(button.label)
+          .enabled(button.special === undefined || !this.disabled)
           .opacity(button.special !== undefined && this.disabled ? 0.4 : 1)
           .onClick(() => {
             this.handleTap(button);

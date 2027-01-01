@@ -1,4 +1,5 @@
 import { readEts, lower, uiFixture } from './arkui-vm.mjs';
+import { draftStorage, privateDraftDatabase } from './draft-disk.mjs';
 export const deferredEdit = () => { let resolve, reject; const promise = new Promise((a, b) => { resolve = a; reject = b; }); return { promise, resolve, reject }; };
 export const flushEdit = () => new Promise(setImmediate);
 export const editOk = data => ({ success: true, statusCode: 200, challengeState: 'none', data });
@@ -37,11 +38,26 @@ export function editPageFixture(name, options = {}) {
     requiresHdsComponentSafeArea: () => true, buildImmersiveTitleBarStyle: () => ({})
   });
   f.load('common/theme/ThemeAccent');
+  f.load('models/User');
   f.load('common/theme/Metrics');
   for (const key of ['HdsNavigationTitleMode', 'NavigationMode', 'LayoutSafeAreaType', 'LayoutSafeAreaEdge', 'ImmersiveLightArea',
     'HitTestMode', 'ImageFit', 'FlexWrap']) f.context[key] = new Proxy({}, { get: (_, k) => k });
   for (const key of ['HdsNavigation', 'Image', 'Circle', 'TextInput', 'TextArea', 'ChoiceChip', 'Flex']) f.context[key] = f.component(key);
   const source = readEts(`views/pages/${name}`);
+  const dialogs = [];
+  let db, receipts;
+  if (name === 'PrivateMessageComposePage') {
+    const disk = options.disk ?? new Map();
+    db = privateDraftDatabase(disk);
+    receipts = draftStorage(disk);
+    Object.assign(f.context, db.platform, { preferences: receipts.preferences, AppConstants: { BASE_URL: 'https://linux.do' },
+      ComposerPage: f.component('ComposerPage'), DialogAlignment: { Center: 1 } });
+    f.load('services/session/NativeAccountContext');
+    f.load('services/draft/PrivateDraftReceiptStore');
+    f.load('services/draft/PrivateDraftRecovery');
+    f.load('services/draft/NewPrivateDraft');
+    if (options.account !== null) f.run(`NativeAccountContext.publish(${options.account ?? 7}, 'tester', () => true)`);
+  }
   const code = source.replace(/^import\s+[\s\S]*?\s+from\s+['"][^'"]+['"];\s*$/gm, '')
     .replace(/  @Styles\s+[\s\S]*?\n  }\n/g, '')
     .replace(/@(?:Component|Builder)\s*/g, '')
@@ -49,9 +65,10 @@ export function editPageFixture(name, options = {}) {
     .replace(/\$\$this\./g, 'this.').replace(`export struct ${name}`, `class ${name}`);
   const Page = f.run(`(() => {${lower(code)}\nreturn ${name};})()`);
   const page = Object.assign(new Page(), { bridge: {}, username: 'alice', initialRecipient: 'bob',
-    isRouteActive: () => routeActive, getUIContext: () => ({}), onBack: () => backs++, onSaved: () => saved++, ...options.props });
+    isRouteActive: () => routeActive, getUIContext: () => ({ getHostContext: () => ({}), showAlertDialog: d => dialogs.push(d) }),
+    onBack: () => backs++, onSaved: () => saved++, ...options.props });
   const render = () => { f.nodes.length = 0; page.build(); return f.nodes; };
-  return { ...f, page, calls, toasts, caches, timers, handlers, render,
+  return { ...f, page, calls, toasts, caches, timers, handlers, render, dialogs, db, receipts,
     mount: async () => { page.aboutToAppear(); await flushEdit(); },
     changeSession: () => { session++; for (const fn of sessionListeners) fn(session); }, changeSite: () => site++, hideRoute: () => { routeActive = false; },
     showRoute: () => { routeActive = true; },

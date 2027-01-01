@@ -1,4 +1,5 @@
 import { Draft, DraftAction, DraftPage, DraftTagRef } from '../../models/Draft';
+import { normalizeMessageRecipients } from '../../models/User';
 import { AppConstants } from '../../common/constants/AppConstants';
 import { ChallengeState, JsonNetworkClient, NetworkResult } from '../network/NetworkTypes';
 import { forwardFailure, unexpectedResponse } from '../network/NetworkResults';
@@ -152,13 +153,15 @@ interface DiscourseDraftData {
   original_text?: string;
   // 新主题草稿里 tags 是对象数组 {id,name};其余类型多为空数组。兼容字符串数组。
   tags?: (DiscourseDraftTag | string)[];
-  // 私信草稿收件人:通常是 [{username:'xxx'}] 对象数组,兼容纯字符串数组。
+  // Discourse composer 的 recipients 是逗号分隔的名称，兼容旧版 to 数组。
+  recipients?: string;
   to?: (DiscourseDraftTo | string)[];
 }
 
 // 私信草稿 data.to 数组里的一人(对象形态常见字段是 username)。
 interface DiscourseDraftTo {
   username?: string;
+  type?: string;
 }
 
 interface DiscourseDraftTag {
@@ -175,7 +178,15 @@ export class DraftService {
   }
 
   async getPage(offset: number): Promise<NetworkResult<DraftPage>> {
-    return this.fetchPage(`/drafts.json?offset=${offset}&limit=${DRAFTS_PAGE_LIMIT}`);
+    // 整页都是坏行时列表没有可触发 onReachEnd 的行，跳过至多两页，避免持续拉取异常数据。
+    let result = await this.fetchPage(offset);
+    for (let skipped = 0; result.success && result.data && result.data.hasMore && result.data.drafts.length === 0; skipped++) {
+      if (skipped >= 2) {
+        return unexpectedResponse<DraftPage>(result.statusCode, result.challengeState, '连续多页草稿无法识别。');
+      }
+      result = await this.fetchPage(result.data.nextOffset);
+    }
+    return result;
   }
 
   // 保存回帖草稿:draft_key 固定为 topic_<主题id>,故同一主题只会有一条草稿(不像新主题每开一次新建一条)。
@@ -391,8 +402,8 @@ export class DraftService {
     return DraftService.owner;
   }
 
-  private async fetchPage(path: string): Promise<NetworkResult<DraftPage>> {
-    const response: NetworkResult<string> = await this.bridge.getJson(path);
+  private async fetchPage(offset: number): Promise<NetworkResult<DraftPage>> {
+    const response: NetworkResult<string> = await this.bridge.getJson(`/drafts.json?offset=${offset}&limit=${DRAFTS_PAGE_LIMIT}`);
     if (!response.success) {
       return forwardFailure<DraftPage>(response);
     }
@@ -402,7 +413,10 @@ export class DraftService {
 
     try {
       const payload: DiscourseDraftListResponse = JSON.parse(response.data) as DiscourseDraftListResponse;
-      const source: DiscourseDraft[] = payload.drafts ? payload.drafts : [];
+      if (!Array.isArray(payload.drafts)) {
+        return unexpectedResponse<DraftPage>(response.statusCode, response.challengeState, '站点草稿列表格式异常。');
+      }
+      const source: DiscourseDraft[] = payload.drafts;
       const drafts: Draft[] = [];
       for (let index: number = 0; index < source.length; index++) {
         const mapped: Draft | undefined = this.mapDraft(source[index]);
@@ -412,6 +426,7 @@ export class DraftService {
       }
       const page: DraftPage = {
         drafts: drafts,
+        nextOffset: offset + source.length,
         // 本页拿满 limit 才可能还有下一页。
         hasMore: source.length >= DRAFTS_PAGE_LIMIT
       };
@@ -427,7 +442,7 @@ export class DraftService {
   }
 
   private mapDraft(source: DiscourseDraft): Draft | undefined {
-    if (typeof source.draft_key !== 'string' || source.draft_key.length === 0) {
+    if (!source || typeof source.draft_key !== 'string' || source.draft_key.length === 0) {
       return undefined;
     }
     const data: DiscourseDraftData = this.parseData(source.data);
@@ -451,11 +466,14 @@ export class DraftService {
       tags: this.mapTags(data.tags),
       reply: typeof data.reply === 'string' ? data.reply : ''
     };
-    // 私信草稿:取 data.to 里第一个收件人用户名(对象/字符串形态都认)。没有则续写入口缺收件人,
-    // 由页面判断后仍兜底网页。
-    const firstTo: string = this.firstRecipientUsername(data.to);
-    if (firstTo.length > 0) {
-      draft.recipientUsername = firstTo;
+    if (action === DraftAction.PRIVATE_MESSAGE) {
+      // 私信冲突核对需要精确的远端基线，不能用列表标题或占位文字覆盖空标题。
+      draft.title = typeof data.title === 'string' ? data.title : '';
+      // 0 是真实的首存版本。缺失或异常的版本只供预览，不能拿 0 去删稿。
+      if (typeof source.sequence !== 'number' || !Number.isSafeInteger(source.sequence) || source.sequence < 0) {
+        draft.sequence = -1;
+      }
+      draft.recipientUsernames = this.messageRecipients(data);
     }
     if (typeof source.topic_id === 'number') {
       draft.topicId = source.topic_id;
@@ -479,18 +497,24 @@ export class DraftService {
     return draft;
   }
 
-  private firstRecipientUsername(to?: (DiscourseDraftTo | string)[]): string {
-    if (!to || to.length === 0) {
-      return '';
+  private messageRecipients(data: DiscourseDraftData): string[] {
+    const current = typeof data.recipients === 'string' ? normalizeMessageRecipients(data.recipients.split(',')) : [];
+    if (data.to === undefined) return current;
+    if (!Array.isArray(data.to)) return [];
+    const names: string[] = [];
+    for (const entry of data.to) {
+      if (typeof entry === 'string') {
+        names.push(entry);
+      } else if (entry && typeof entry.username === 'string' && (entry.type === undefined || entry.type === 'user')) {
+        names.push(entry.username);
+      } else {
+        return [];
+      }
     }
-    const first: DiscourseDraftTo | string = to[0];
-    if (typeof first === 'string') {
-      return first;
-    }
-    if (first && typeof first.username === 'string' && first.username.length > 0) {
-      return first.username;
-    }
-    return '';
+    const legacy = normalizeMessageRecipients(names);
+    if (data.recipients === undefined) return legacy;
+    // 两份名单同时出现时必须一致，不猜哪一份更新。
+    return current.join(',').toLowerCase() === legacy.join(',').toLowerCase() ? current : [];
   }
 
   private parseData(raw?: string): DiscourseDraftData {
@@ -498,7 +522,8 @@ export class DraftService {
       return {};
     }
     try {
-      return JSON.parse(raw) as DiscourseDraftData;
+      const data = JSON.parse(raw) as DiscourseDraftData;
+      return data && typeof data === 'object' && !Array.isArray(data) ? data : {};
     } catch (error) {
       return {};
     }
